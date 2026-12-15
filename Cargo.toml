@@ -1,0 +1,35 @@
+[package]
+name = "wisp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+egui = "0.38"
+egui_glow = { version = "0.38", features = ["winit", "clipboard"] }
+libservo = { package = "servo", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", default-features = false, features = ["aws-lc-rs", "bundled", "js_jit", "media-gstreamer", "webgl"] }
+euclid = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+url = "2.5"
+winit = "0.30.13"
+
+[target.'cfg(windows)'.dependencies]
+surfman = { version = "0.14", default-features = false }
+
+[build-dependencies]
+resvg = { version = "0.50", default-features = false }
+
+[dev-dependencies]
+xml5ever = "0.40"
+resvg = { version = "0.50", default-features = false }
+
+[profile.dev]
+debug = 0
+
+[patch.crates-io]
+surfman = { path = "vendor/surfman" }
+xml5ever = { path = "vendor/xml5ever" }

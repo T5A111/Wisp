@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Waiting for frames</title>
+<style>
+  body { margin:0; background:#111; }
+  #fade, #slide { height:50vh; }
+  #fade { background:#24a86b; animation:reveal 600ms linear both; }
+  @keyframes reveal { from {opacity:0} to {opacity:1} }
+  #slide { background:#386ade; transform:translateX(-100%); transition:transform 500ms linear; }
+</style>
+<div id="fade"></div><div id="slide"></div>
+<script>
+  let frames=0, ended=0;
+  const slide=document.querySelector('#slide');
+  function report() {
+    if (frames===24 && ended===2) document.title='Done 24';
+  }
+  document.querySelector('#fade').onanimationend=()=>{ended++;report()};
+  slide.ontransitionend=()=>{ended++;report()};
+  function tick() {
+    frames++;
+    if (frames===2) slide.style.transform='translateX(0)';
+    if (frames<24) requestAnimationFrame(tick);
+    report();
+  }
+  requestAnimationFrame(tick);
+</script>

@@ -1,0 +1,106 @@
+mod browser;
+mod engine;
+mod ui;
+
+// SAFETY: This executable defines the GPU driver exports exactly once. Only
+// surfman initializes their values, on the event thread before creating GL.
+#[cfg(target_os = "windows")]
+surfman::declare_surfman!();
+
+use std::error::Error;
+
+use engine::delegate::{Event, Waker};
+use engine::servo_host::ServoHost;
+use url::Url;
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::WindowId;
+
+struct App {
+    url: Url,
+    waker: Waker,
+    host: Option<ServoHost>,
+    error: Option<Box<dyn Error>>,
+}
+
+impl ApplicationHandler<Event> for App {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.host.is_none() {
+            match ServoHost::new(events, self.waker.clone(), self.url.clone()) {
+                Ok(host) => self.host = Some(host),
+                Err(error) => {
+                    self.error = Some(error);
+                    events.exit();
+                }
+            }
+        }
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
+        match event {
+            Event::Repaint(when) => {
+                if let Some(host) = &mut self.host {
+                    host.schedule(when);
+                }
+            }
+            Event::Wake => {
+                self.waker.acknowledge();
+                if let Some(host) = &self.host {
+                    host.pump();
+                }
+            }
+            Event::Disconnected => {
+                self.error = Some("Servo backend disconnected".into());
+                events.exit();
+            }
+            other => {
+                if let Some(host) = &mut self.host
+                    && host.tab_event(other)
+                {
+                    events.exit();
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(host) = self.host.as_mut().filter(|host| host.id() == id) else {
+            return;
+        };
+        if host.handle(&event) {
+            events.exit();
+        }
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if let Some(host) = &mut self.host {
+            events.set_control_flow(host.wait());
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.host = None;
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let url = Url::parse(
+        &std::env::args()
+            .nth(1)
+            .unwrap_or_else(|| "wisp:home".into()),
+    )?;
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| "Could not set TLS provider")?;
+    let events = EventLoop::<Event>::with_user_event().build()?;
+    events.set_control_flow(ControlFlow::Wait);
+    let mut app = App {
+        url,
+        waker: Waker::new(events.create_proxy()),
+        host: None,
+        error: None,
+    };
+    events.run_app(&mut app)?;
+    app.error.map_or(Ok(()), Err)
+}

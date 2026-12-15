@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<title>Wisp Layout</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #f4f5ef; color: #112f36; font: 18px/1.6 system-ui }
+  header { position: sticky; top: 0; background: #112f36; color: white;
+           display: flex; justify-content: space-between; padding: 1rem 6vw }
+  main { margin: 6vw; display: grid; gap: 1rem; grid-template-columns: 1fr 1fr }
+  h1 { font-size: clamp(2rem, 6vw, 5rem); letter-spacing: -.04em; margin: 0; grid-column: 1 / -1 }
+  section { background: #d6eae1; padding: 2rem; min-height: 48vh; border-radius: 1rem }
+  section:nth-child(odd) { background: #fce4ae }
+  @media (max-width: 720px) { main { grid-template-columns: 1fr } }
+</style>
+<header><b>Wisp / Servo</b><output></output></header>
+<main>
+  <h1>版面與捲動測試</h1>
+  <section>01　視窗寬度超過 720 CSS px 時，卡片排成兩欄。</section>
+  <section>02　縮小視窗至 720 CSS px 以下，卡片改為單欄。</section>
+  <section>03　向下捲動時，頁首應固定在頂端。</section>
+  <section>04　觀察頁首的垂直捲動位置，向上捲動時應逐漸減少。</section>
+  <section>05　最小化後再還原，應能繼續捲動。</section>
+  <section>06　測試頁底部</section>
+</main>
+<script>
+  function report() {
+    const width = innerWidth;
+    const cards = document.querySelectorAll('section');
+    const columns = cards[0].offsetTop === cards[1].offsetTop ? 2 : 1;
+    const ok = columns === (width > 720 ? 2 : 1) && document.body.scrollHeight > innerHeight;
+    const text = (ok ? 'PASS' : 'FAIL') + ' / ' + width + 'px / ' + columns + ' col / y=' + Math.round(scrollY);
+    document.querySelector('output').textContent = text;
+    document.title = text;
+  }
+  addEventListener('load', report);
+  addEventListener('resize', report);
+  addEventListener('scroll', report);
+</script>
+</html>

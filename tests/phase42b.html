@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Waiting for observer</title>
+<style>
+body { margin:0; background:#141414; height:400vh }
+#card { position:absolute; top:200vh; width:100%; height:50vh; opacity:0 }
+#preview { width:100%; height:100% }
+</style>
+<div id="card"><img id="preview" alt="Deferred preview"></div>
+<script>
+const card = document.getElementById('card');
+const preview = document.getElementById('preview');
+let loads = 0;
+preview.onload = () => {
+    loads++;
+    document.title = preview.naturalWidth === 4 ? 'Loaded' : 'Bad size';
+};
+preview.onerror = () => document.title='Decode failed';
+const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+        if (!entry.isIntersecting) {
+            document.title = loads ? 'Exited' : preview.hasAttribute('src') ? 'Early' : 'Deferred';
+        } else if (entry.intersectionRatio >= 0.5) {
+            card.style.opacity = '1';
+            if (!preview.hasAttribute('src')) {
+                const canvas=document.createElement('canvas');
+                canvas.width=canvas.height=4;
+                const ctx=canvas.getContext('2d');
+                ctx.fillStyle='#37a879';
+                ctx.fillRect(0,0,4,4);
+                preview.src=canvas.toDataURL();
+            } else if (loads === 1) {
+                observer.disconnect();
+                document.title='Reentered';
+            }
+        }
+    }
+}, {threshold:[0,0.5]});
+observer.observe(card);
+</script>
