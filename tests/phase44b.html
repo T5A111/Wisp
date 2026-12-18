@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG paint</title>
+<style>
+  body { margin:0; background:white; display:grid; grid-template-columns:1fr 1fr 1fr 1fr; --ink:#e03030 }
+  body.ready { --ink:#107040 }
+  svg { width:25vw; height:50vh }
+  .line { fill:none; stroke-width:20px }
+  .solid { fill:var(--ink) }
+  .muted { fill:#004488; fill-opacity:.5 }
+  .old { fill:red }
+  .fade { opacity:.5 }
+</style>
+<svg viewBox="0 0 100 100"><rect width="100" height="100" fill="var(--ink)"/></svg>
+<svg viewBox="0 0 100 100"><path class="line" d="M0 50H100" stroke="var(--ink)"/></svg>
+<svg viewBox="0 0 100 100"><rect class="solid" width="100" height="100"/></svg>
+<svg viewBox="0 0 100 100"><rect class="muted" width="100" height="100"/></svg>
+<svg viewBox="0 0 100 100"><rect width="50" height="100" fill="black"/><rect id="reset" class="old" x="50" width="50" height="100"/></svg>
+<svg viewBox="0 0 100 100"><rect width="100" height="100" fill="var(--missing, #107040)"/></svg>
+<svg viewBox="0 0 100 100"><rect id="switch" class="old" width="100" height="100"/></svg>
+<svg viewBox="0 0 100 100"><g class="fade"><rect width="100" height="100" fill="#004488"/></g></svg>
+<script>
+addEventListener('load', () => {
+    let ticks = 0;
+    requestAnimationFrame(function tick() {
+        if (++ticks === 8) {
+            document.body.className='ready';
+            document.querySelector('#switch').setAttribute('class','solid');
+            document.querySelector('#reset').removeAttribute('class');
+        }
+        if (ticks < 18) requestAnimationFrame(tick);
+        else document.title='Ready';
+    });
+});
+</script>

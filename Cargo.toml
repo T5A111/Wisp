@@ -5,10 +5,16 @@ edition = "2024"
 publish = false
 
 [dependencies]
+dirs = "7"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+adblock = "0.13"
+content-security-policy = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+quick_cache = { version = "0.7", default-features = false, features = ["custom-hasher"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "io-util", "net"] }
 egui = "0.38"
 egui_glow = { version = "0.38", features = ["winit", "clipboard"] }
 libservo = { package = "servo", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", default-features = false, features = ["aws-lc-rs", "bundled", "js_jit", "media-gstreamer", "webgl"] }
@@ -18,12 +24,23 @@ url = "2.5"
 winit = "0.30.13"
 
 [target.'cfg(windows)'.dependencies]
+wry = { version = '0.58', default-features = false }
 surfman = { version = "0.14", default-features = false }
 
+[features]
+video-interop-test = ["dep:cc"]
+
 [build-dependencies]
+cc = { version = "1", optional = true }
 resvg = { version = "0.50", default-features = false }
 
 [dev-dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+paint_api = { package = "servo-paint-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+webrender_api = "0.70"
+windows-sys = { version = "0.61.2", features = ["Win32_System_Memory", "Win32_System_SystemServices"] }
+servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
 xml5ever = "0.40"
 resvg = { version = "0.50", default-features = false }
 
@@ -33,3 +50,12 @@ debug = 0
 [patch.crates-io]
 surfman = { path = "vendor/surfman" }
 xml5ever = { path = "vendor/xml5ever" }
+
+[patch."https://github.com/servo/stylo"]
+stylo = { path = "vendor/stylo/style" }
+
+[patch."https://github.com/servo/servo.git"]
+servo-net = { path = "vendor/servo-net" }
+servo-layout = { path = "vendor/servo-layout" }
+servo-pixels = { path = "vendor/servo-pixels" }
+servo-media-player = { path = "vendor/servo-media-player" }

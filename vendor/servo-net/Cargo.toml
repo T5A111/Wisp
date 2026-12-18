@@ -1,0 +1,102 @@
+[package]
+name = "servo-net"
+version = "0.9.0"
+authors = ["The Servo Project Developers"]
+license = "MPL-2.0"
+edition = "2024"
+publish = false
+rust-version = "1.88.0"
+repository = "https://github.com/servo/servo"
+description = "A component of the servo web-engine."
+autotests = false
+
+[lib]
+name = "net"
+path = "lib.rs"
+test = false
+doctest = false
+
+[features]
+aws-lc-rs = ["dep:aws-lc-rs", "rustls/aws-lc-rs"]
+devtools = ["dep:devtools_traits"]
+test-util = ["hyper-util/server-graceful", "dep:servo-default-resources", "net_traits/test-util"]
+tracing = ["dep:tracing"]
+
+[dependencies]
+aws-lc-rs = { version = "1.17", default-features = false, features = ["aws-lc-sys"], optional = true }
+async-compression = { version = "0.4.12", default-features = false, features = ["brotli", "gzip", "tokio", "zlib", "zstd"] }
+async-recursion = { version = "1.1" }
+async-tungstenite = { version = "0.35", features = ["tokio-rustls-webpki-roots"] }
+base64 = { version = "0.23.0" }
+bytes = { version = "1.0", features = ["serde"] }
+content-security-policy = { version = "0.9", features = ["serde"] }
+cookie = { package = "cookie", version = "0.18" }
+crossbeam-channel = { version = "0.5" }
+data-url = { version = "0.3" }
+devtools_traits = { package = "servo-devtools-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", optional = true }
+embedder_traits = { package = "servo-embedder-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+fst = { version = "0.4" }
+fonts = { package = "servo-fonts", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+futures = { version = "0.3", default-features = false }
+futures-core = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+headers = { version = "0.4" }
+http = { version = "1.4" }
+http-body-util = { version = "0.1" }
+hyper = { version = "1.10", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http2", "tokio"] }
+hyper_serde = { package = "servo-hyper-serde", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+imsz = { version = "0.4" }
+ipc-channel = { version = "0.23" }
+itertools = { version = "0.15" }
+jiff = { version = "1.0.0" }
+log = { version = "0.4.32" }
+malloc_size_of = { package = "servo-malloc-size-of", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+malloc_size_of_derive = { version = "0.1" }
+mime = { version = "0.3.13" }
+mime_guess = { version = "2.0.5" }
+net_traits = { package = "servo-net-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+nom = { version = "8.0.0" }
+paint_api = { package = "servo-paint-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+parking_lot = { version = "0.12", features = ["serde"] }
+pixels = { package = "servo-pixels", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+profile_traits = { package = "servo-profile-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
+quick_cache = { version = "0.7.0", default-features = false, features = ["custom-hasher"] }
+rand = { version = "0.10" }
+regex = { version = "1.12" }
+resvg = { version = "0.50.0" }
+rustc-hash = { version = "2.1.2" }
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+rustls-pki-types = { version = "1.14" }
+rustls-platform-verifier = { version = "0.7.0" }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1.0.228" }
+servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-config = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-default-resources = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", optional = true }
+servo-tracing = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-url = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo_arc = { git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+sea-query = { version = "1.0.1", default-features = false, features = ["backend-sqlite", "derive"] }
+sea-query-rusqlite = { version = "0.8.0" }
+sha1 = { version = "0.11" }
+sha2 = { version = "0.11" }
+smallvec = { version = "1.15", features = ["serde", "union"] }
+tempfile = { version = "3" }
+time = { package = "time", version = "0.3", features = ["large-dates", "local-offset", "serde"] }
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging"] }
+tokio-stream = { version = "0.1" }
+tokio-util = { version = "0.7.18", default-features = false, features = ["codec", "io"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tracing = { version = "0.1.44", optional = true }
+tungstenite = { version = "0.30" }
+url = { version = "2.5" }
+uuid = { version = "1.23.3", features = ["v4", "v5"] }
+walkdir = { version = "2.5" }
+webpki-roots = { version = "1.0" }
+webrender_api = { version = "0.70" }
+
+svgtypes = "0.16.2"

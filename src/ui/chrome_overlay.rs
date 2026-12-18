@@ -13,6 +13,8 @@ pub enum Action {
     WebMenu(Pos2, Option<Url>, Option<Url>),
     OpenUrl(Url),
     CopyLink(Url),
+    Download(Url),
+    Downloads,
     Spaces,
     Space(usize),
     MoveSpace(u64, usize),
@@ -21,6 +23,8 @@ pub enum Action {
     Ratio(f32),
     Promote,
     Center,
+    Drm,
+    Filter(bool),
     Engine(usize),
     Delay(u64),
     Clear(bool),
@@ -60,6 +64,7 @@ pub enum Action {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Dialog {
+    Downloads,
     Web(Pos2),
     Spaces,
     Center(bool),
@@ -248,6 +253,8 @@ impl Chrome {
             Action::Clear(false) => self.dialog = Some(Dialog::Center(true)),
             Action::Match(_)
             | Action::Clear(true)
+            | Action::Drm
+            | Action::Filter(_)
             | Action::Engine(_)
             | Action::Delay(_)
             | Action::Zoom(_)
@@ -281,6 +288,8 @@ impl Chrome {
                 self.dialog = Some(Dialog::Site);
             }
             Action::History => self.dialog = Some(Dialog::History),
+            Action::Downloads => self.dialog = Some(Dialog::Downloads),
+            Action::Download(_) => unreachable!("host download"),
             Action::TabMenu(id, at) => self.dialog = Some(Dialog::Tab(id, at)),
             Action::NameFolder(id, rename, name) => {
                 self.name = name;
@@ -328,7 +337,11 @@ impl Chrome {
         let layout = &mut self.layout;
         let before = *layout;
         let address = &mut self.address;
-        let url = view.url();
+        let url = if tabs.current().native() {
+            Some(tabs.current().url.clone())
+        } else {
+            view.url()
+        };
         let is_home = tabs.current().home;
         if !is_home && !tabs.items.iter().any(|t| t.home && t.live().is_some()) {
             self.home.release_wallpaper();
@@ -507,7 +520,7 @@ impl Chrome {
                     y,
                     Icon::Back,
                     "上一頁  Alt+←",
-                    view.can_go_back(),
+                    tabs.current().native() || view.can_go_back(),
                     false,
                 ) {
                     action = Some(Action::Back);
@@ -517,7 +530,7 @@ impl Chrome {
                     y,
                     Icon::Forward,
                     "下一頁  Alt+→",
-                    view.can_go_forward(),
+                    tabs.current().native() || view.can_go_forward(),
                     false,
                 ) {
                     action = Some(Action::Forward);
@@ -864,6 +877,7 @@ impl Chrome {
                         let label = if i == 0 { "連結" } else { "圖片" };
                         rows.push((format!("在新分頁開啟{label}"), Action::OpenUrl(u.clone())));
                         rows.push((format!("複製{label}網址"), Action::CopyLink(u.clone())));
+                        rows.push((format!("下載{label}"), Action::Download(u.clone())));
                         if i == 0 {
                             rows.push(("在右側開啟連結".into(), Action::Pane(u.clone(), false)));
                             rows.push(("快速預覽連結".into(), Action::Pane(u.clone(), true)));
@@ -907,6 +921,8 @@ impl Chrome {
                     },
                     rows,
                 );
+            } else if modal == Some(Dialog::Downloads) {
+                action = super::tools::downloads(root, &pal, tabs);
             } else if let Some(Dialog::Center(confirm)) = modal {
                 action = super::tools::settings(root, &pal, tabs, self.engine, confirm);
             } else if modal == Some(Dialog::Find) {

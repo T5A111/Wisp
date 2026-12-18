@@ -17,6 +17,7 @@ pub struct Home {
     wallpaper: Option<TextureHandle>,
     sites: Vec<Site>,
     images: Vec<Option<Favicon>>,
+    pub icons: favicon::IconCache,
     pub focus: bool,
     edit: Option<usize>,
     name: String,
@@ -30,6 +31,9 @@ impl Home {
     pub(super) fn cached_icon(&self, url: &Url) -> Option<&Favicon> {
         if !matches!(url.scheme(), "http" | "https") {
             return None;
+        }
+        if let Some(icon) = self.icons.get(url) {
+            return Some(icon);
         }
         self.sites
             .iter()
@@ -51,6 +55,9 @@ impl Home {
         Ok(())
     }
     pub fn refresh(&mut self, ctx: &egui::Context, color: bool) {
+        if self.color != color {
+            self.icons.clear();
+        }
         self.color = color;
         self.images = self
             .sites
@@ -64,17 +71,17 @@ impl Home {
                 };
                 let data = s.rgba.clone().filter(|v| favicon::usable(v)).or_else(|| {
                     let img = image::load_from_memory(builtin).ok()?.into_rgba8();
-                    Some(favicon::thumbnail(&img))
+                    favicon::thumbnail(img)
                 })?;
-                Some(Favicon::new(ctx, data, color))
+                Some(self.icons.upload(ctx, &s.url, data.into(), color))
             })
             .collect();
     }
     pub fn update(&mut self, db: &Storage, url: &Url, icon: &Favicon) {
         let mut changed = false;
         for (s, image) in self.sites.iter_mut().zip(&mut self.images) {
-            if s.url.origin() == url.origin() && s.rgba.as_ref() != Some(&icon.rgba) {
-                s.rgba = Some(icon.rgba.clone());
+            if s.url.origin() == url.origin() && s.rgba.as_deref() != Some(icon.rgba.as_ref()) {
+                s.rgba = Some(icon.rgba.to_vec());
                 *image = Some(icon.clone());
                 changed = true;
             }
@@ -236,7 +243,7 @@ impl Home {
             };
             let rgba = icon
                 .filter(|(u, _)| u.origin() == url.origin())
-                .map(|(_, i)| i.rgba.clone())
+                .map(|(_, i)| i.rgba.to_vec())
                 .or_else(|| {
                     next.iter()
                         .find(|s| s.url.origin() == url.origin())

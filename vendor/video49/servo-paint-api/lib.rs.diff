@@ -1,0 +1,55 @@
+--- a/lib.rs
++++ b/lib.rs
+@@ -4,6 +4,7 @@
+ 
+ //! The interface to the `paint` crate, which helps to break dependency cycles.
+ 
++pub mod wisp_video;
+ use std::collections::HashMap;
+ use std::fmt::{Debug, Error, Formatter};
+ 
+@@ -581,6 +582,7 @@
+     pub fn next_id(&mut self, handler_type: WebRenderImageHandlerType) -> ExternalImageId {
+         let mut inner = self.0.write();
+         inner.next_image_id += 1;
++        assert!(inner.next_image_id < wisp_video::VIDEO);
+         let key = ExternalImageId(inner.next_image_id);
+         inner.external_images.insert(key, handler_type);
+         key
+@@ -597,6 +599,7 @@
+ 
+ /// WebRender External Image Handler implementation.
+ pub struct WebRenderExternalImageHandlers {
++    wisp: wisp_video::Images,
+     /// WebGL handler.
+     webgl_handler: Option<Box<dyn WebRenderExternalImageApi>>,
+     /// Media player handler.
+@@ -612,6 +615,7 @@
+ impl WebRenderExternalImageHandlers {
+     pub fn new(id_manager: WebRenderExternalImageIdManager) -> Self {
+         Self {
++            wisp: Default::default(),
+             webgl_handler: Default::default(),
+             media_handler: Default::default(),
+             webgpu_handler: Default::default(),
+@@ -647,6 +651,9 @@
+         _channel_index: u8,
+         _is_composited: bool,
+     ) -> ExternalImage<'_> {
++        if key.0 >= wisp_video::VIDEO {
++            return self.wisp.lock(key.0);
++        }
+         let handler_type = self
+             .id_manager()
+             .get(&key)
+@@ -687,6 +694,10 @@
+     /// Unlock the external image. The WR should not read the image
+     /// content after this call.
+     fn unlock(&mut self, key: ExternalImageId, _channel_index: u8) {
++        if key.0 >= wisp_video::VIDEO {
++            self.wisp.unlock(key.0);
++            return;
++        }
+         let handler_type = self
+             .id_manager()
+             .get(&key)

@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; }
+  .row { display: flex; justify-content: center; }
+  .frame { display: inline-grid; flex-shrink: 0; }
+  .card { --gap: 48px; width: calc(min(100cqw - var(--gap), 960px) - 2px); }
+  .preview { display: block; width: 100%; height: auto; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .tile { aspect-ratio: 16 / 9; }
+  .units { width: 10cqi; height: 10cqb; margin-left: 10cqmin; padding-top: 10cqmax; }
+  .physical { width: 10cqw; height: 10cqh; }
+  .crop { width: 120px; height: 60px; overflow: hidden; }
+  .container { container-type: size; width: 40vw; height: 100px; }
+  .nested { width: calc(100cqw - 16px); height: 50cqh; }
+</style>
+<div class="row"><div class="frame"><div class="card">
+  <img class="preview" width="3840" height="2160" alt=""
+       src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='3840' height='2160'%3E%3C/svg%3E">
+</div></div></div>
+<div class="grid"><div class="tile"></div><div class="tile"></div></div>
+<div class="units"></div><div class="physical"></div>
+<div class="crop"><canvas width="600" height="300"></canvas></div>
+<div class="container"><div class="nested"><canvas width="1" height="1"></canvas></div></div>
+<script>
+function measure() {
+    const failures = [];
+    const box = selector => document.querySelector(selector).getBoundingClientRect();
+    function check(name, actual, expected) {
+        if (!(Math.abs(actual - expected) < 1)) failures.push(name + '=' + actual + '/' + expected);
+    }
+    const w = innerWidth, h = innerHeight;
+    const width = Math.min(w - 48, 960) - 2;
+    check('grid', box('.tile').width, (w - 16) / 2);
+    check('ratio', box('.tile').height, (w - 16) / 2 * 9 / 16);
+    check('flex', box('.frame').left, (w - width) / 2);
+    check('media', box('.preview').width, width);
+    check('physical width', box('.physical').width, w / 10);
+    check('physical height', box('.physical').height, h / 10);
+    const style = getComputedStyle(document.querySelector('.units'));
+    check('inline', parseFloat(style.width), w / 10);
+    check('block', parseFloat(style.height), h / 10);
+    check('min', parseFloat(style.marginLeft), Math.min(w,h) / 10);
+    check('max', parseFloat(style.paddingTop), Math.max(w,h) / 10);
+    check('intentional crop', box('canvas').width, 600);
+    check('nested width', box('.nested').width, w * .4 - 16);
+    check('nested height', box('.nested').height, 50);
+    document.title = w + 'x' + h + ' ' + (failures.join(',') || 'OK');
+}
+function settled() {
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(measure)));
+}
+addEventListener('load', settled);
+addEventListener('resize', settled);
+</script>

@@ -7,6 +7,14 @@ use winit::event_loop::EventLoop;
 use winit::platform::pump_events::EventLoopExtPumpEvents;
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
+#[cfg(all(
+    target_os = "windows",
+    target_env = "msvc",
+    feature = "video-interop-test"
+))]
+#[path = "video_interop.rs"]
+mod video_interop;
+
 fn capture_overlay(host: &mut ServoHost, name: &str) {
     host.draw();
     std::thread::sleep(Duration::from_millis(190));
@@ -85,6 +93,44 @@ fn click(host: &mut ServoHost, pos: egui::Pos2) {
     }
 }
 
+#[cfg(all(
+    target_os = "windows",
+    target_env = "msvc",
+    feature = "video-interop-test"
+))]
+#[test]
+#[ignore = "run scripts/video-interop.py to generate fixtures and select the staged plugins"]
+fn video_d3d11_wgl() {
+    let mut events = EventLoop::<Event>::with_user_event()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let mut app = App {
+        url: Url::parse("about:blank").unwrap(),
+        waker: Waker::new(events.create_proxy()),
+        host: None,
+        error: None,
+    };
+    pump_until(&mut events, &mut app, "interop", |h| {
+        h.view.load_status() == libservo::LoadStatus::Complete
+    });
+    let host = app.host.as_ref().unwrap();
+    host.context.make_current().unwrap();
+    // SAFETY: linked only with our C probe. The no-argument function
+    // returns a C int and retains no references to the window.
+    unsafe extern "C" {
+        fn wisp_video_probe() -> std::ffi::c_int;
+    }
+    // SAFETY: on the event thread with the live surfman context current.
+    // No other GL work runs until the synchronous probe has returned.
+    let result = unsafe { wisp_video_probe() };
+    assert_eq!(
+        result, 0,
+        "D3D11/WGL probe failed at C source line {result}"
+    );
+    video_interop::exercise();
+}
+
 #[test]
 #[ignore = "requires a Windows desktop and an OpenGL driver"]
 fn render_scroll_resize() {
@@ -105,6 +151,293 @@ fn render_scroll_resize() {
         host: None,
         error: None,
     };
+    if std::env::var_os("WISP_TEST_MEMORY46").is_some() {
+        memory_lifecycle(&mut events, &mut app);
+        return;
+    }
+    if std::env::var_os("WISP_TEST_DPI45").is_some() {
+        let data =
+            url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase45d.html"))
+                .collect::<String>()
+                .replace('+', "%20");
+        app.url = Url::parse(&format!("data:text/html,{data}")).unwrap();
+        pump_until(&mut events, &mut app, "initial DPI", |h| {
+            h.view.page_title().is_some_and(|s| s.starts_with("DPI "))
+        });
+        let mut failures = Vec::new();
+        for percent in [100, 125, 150, 200] {
+            let scale = percent as f32 / 100.;
+            let host = app.host.as_mut().unwrap();
+            host.view.set_hidpi_scale_factor(Scale::new(scale));
+            host.window.request_redraw();
+            let title = format!("DPI {scale}");
+            let start = Instant::now();
+            pump_until(&mut events, &mut app, &title, |h| {
+                h.view.page_title().as_deref() == Some(title.as_str())
+                    && start.elapsed() > Duration::from_millis(350)
+            });
+            let h = app.host.as_mut().unwrap();
+            capture_overlay(h, &format!("dpi45-{percent}"));
+            let img = image::open(format!("target/dpi45-{percent}.png"))
+                .unwrap()
+                .to_rgb8();
+            // The box snaps to an even device width. Its two halves should
+            // meet on a pixel boundary without bleeding into each other.
+            for (kind, left) in [("img", 32), ("background", 64), ("inline", 96)] {
+                let x = h.viewport.x + (left + 4) * percent / 100;
+                let y = h.viewport.y + 36 * percent / 100;
+                let a = img.get_pixel(x - 1, y).0;
+                let b = img.get_pixel(x, y).0;
+                if a[0] < 245 || a[2] > 10 || b[2] < 245 || b[0] > 10 {
+                    failures.push((percent, kind, a, b));
+                }
+            }
+        }
+        rss("dpi");
+        assert!(failures.is_empty(), "Unexpected center colors {failures:?}");
+        return;
+    }
+    if std::env::var_os("WISP_TEST_SPRITE45").is_some() {
+        let data =
+            url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase45c.html"))
+                .collect::<String>()
+                .replace('+', "%20");
+        app.url = Url::parse(&format!("data:text/html,{data}")).unwrap();
+        pump_until(&mut events, &mut app, "sprite", |h| {
+            h.view.page_title().as_deref() == Some("Ready")
+        });
+        let h = app.host.as_mut().unwrap();
+        capture_overlay(h, "sprite45");
+        let img = image::open("target/sprite45.png").unwrap().to_rgb8();
+        let p = h.viewport;
+        let device = |v: u32| (v as f64 * h.window.scale_factor()).round() as u32;
+        let red = [223u8, 48, 48];
+        let green = [16, 112, 64];
+        let blue = [0, 68, 136];
+        let yellow = [252, 192, 0];
+        let white = [255; 3];
+        let mut failures = vec![];
+        for (tile, x, y, color) in [
+            (0, 10, 10, red),
+            (1, 10, 10, green),
+            (2, 10, 10, blue),
+            (3, 10, 10, yellow),
+            (4, 8, 3, red),
+            (4, 40, 44, yellow),
+            (5, 3, 8, red),
+            (5, 44, 40, yellow),
+            (6, 6, 20, white),
+            (6, 30, 29, red),
+            (6, 42, 41, yellow),
+            (7, 20, 6, white),
+            (7, 29, 30, red),
+            (7, 41, 42, yellow),
+            (8, 8, 6, white),
+            (8, 8, 19, red),
+            // Centering two 24px rows puts the seam at y=12, not y=0.
+            (9, 8, 4, blue),
+            (9, 40, 44, green),
+            (10, 4, 4, white),
+            (10, 18, 18, yellow),
+            (10, 30, 30, white),
+            (11, 5, 5, yellow),
+            (11, 13, 5, white),
+            (12, 8, 21, white),
+            (12, 8, 25, red),
+            (12, 40, 45, green),
+            (13, 20, 8, white),
+            (13, 43, 8, red),
+            (13, 43, 40, green),
+        ] {
+            let got = img
+                .get_pixel(
+                    p.x + device(24 + 64 * (tile % 4) + x),
+                    p.y + device(24 + 64 * (tile / 4) + y),
+                )
+                .0;
+            if got.iter().zip(color).any(|(a, b)| a.abs_diff(b) > 3) {
+                failures.push((tile, x, y, got, color));
+            }
+        }
+        assert!(failures.is_empty(), "Sprite mismatches {failures:?}");
+        rss("sprite");
+        return;
+    }
+    if std::env::var_os("WISP_TEST_MASK45").is_some() {
+        let data =
+            url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase45b.html"))
+                .collect::<String>()
+                .replace('+', "%20");
+        app.url = Url::parse(&format!("data:text/html,{data}")).unwrap();
+        pump_until(&mut events, &mut app, "CSS mask", |h| {
+            h.view.page_title().is_some_and(|s| s.starts_with("Ready "))
+        });
+        let h = app.host.as_mut().unwrap();
+        println!("{}", h.view.page_title().unwrap());
+        capture_overlay(h, "mask45");
+        let img = image::open("target/mask45.png").unwrap().to_rgb8();
+        let p = h.viewport;
+        let device = |v: u32| (v as f64 * h.window.scale_factor()).round() as u32;
+        for (row, expected) in [
+            "1010101010",
+            "0011000000",
+            "1010101000",
+            "1111111111",
+            "1000000000",
+            "1111122200",
+            "1110000111",
+            "1111100000",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (i, bit) in expected.bytes().enumerate() {
+                let x = if row == 2 && i == 6 {
+                    50
+                } else {
+                    4 + i as u32 * 8
+                };
+                let pixel = img
+                    .get_pixel(
+                        p.x + device(24 + x),
+                        p.y + device(24 + row as u32 * 32 + 12),
+                    )
+                    .0;
+                let color = match bit {
+                    b'1' => [16u8, 112, 64],
+                    b'2' => [0, 68, 136],
+                    _ => [255; 3],
+                };
+                assert!(
+                    pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 3),
+                    "mask row {row} x {x}: {pixel:?}"
+                );
+            }
+        }
+        assert_ne!(
+            h.view.page_title().as_deref(),
+            Some("Ready hit-test failure")
+        );
+        rss("CSS mask");
+        return;
+    }
+    if std::env::var_os("WISP_TEST_ASPECT45").is_some() {
+        let data =
+            url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase45a.html"))
+                .collect::<String>()
+                .replace('+', "%20");
+        app.url = Url::parse(&format!("data:text/html,{data}")).unwrap();
+        pump_until(&mut events, &mut app, "SVG aspect", |h| {
+            h.view.page_title().is_some_and(|s| s.starts_with("Boxes"))
+        });
+        let h = app.host.as_mut().unwrap();
+        assert_eq!(
+            h.view.page_title().as_deref(),
+            Some("Boxes 12x24 24x12 12x24 24x12 12x24 12x24 16x16 12x24")
+        );
+        capture_overlay(h, "aspect45");
+        let img = image::open("target/aspect45.png").unwrap().to_rgb8();
+        let p = h.viewport;
+        let mut boxes = Vec::new();
+        // Stay clear of the rounded content corners. Compare in CSS pixels.
+        let scale = h.window.scale_factor();
+        let device = |css: u32| (css as f64 * scale).round() as u32;
+        for i in 0..8 {
+            let mut rect = [device(48), device(48), 0, 0];
+            for x in 0..device(48) {
+                for y in 0..device(48) {
+                    let px = img.get_pixel(p.x + device(24 + i * 64) + x, p.y + device(24) + y);
+                    if px[0] < 128 {
+                        rect = [
+                            rect[0].min(x),
+                            rect[1].min(y),
+                            rect[2].max(x + 1),
+                            rect[3].max(y + 1),
+                        ];
+                    }
+                }
+            }
+            boxes.push(rect.map(|v| (v as f64 / scale).round() as u32));
+        }
+        println!("Ink {boxes:?}");
+        assert_eq!(
+            boxes,
+            [
+                [0, 6, 12, 18],
+                [6, 0, 18, 12],
+                [0, 0, 12, 24],
+                [12, 0, 24, 12],
+                [0, 0, 12, 24],
+                [0, 6, 12, 18],
+                [0, 0, 16, 16],
+                [0, 6, 12, 18]
+            ]
+        );
+        rss("aspect");
+        return;
+    }
+    let components = std::env::var_os("WISP_TEST_COMPONENTS44").is_some();
+    if components || std::env::var_os("WISP_TEST_CONTAINERS").is_some() {
+        let (name, html): (&str, &[u8]) = if components {
+            ("components", include_bytes!("../../tests/phase44f.html"))
+        } else {
+            ("containers", include_bytes!("../../tests/phase44a.html"))
+        };
+        let encoded = url::form_urlencoded::byte_serialize(html)
+            .collect::<String>()
+            .replace('+', "%20");
+        app.url = Url::parse(&format!("data:text/html;charset=utf-8,{encoded}")).unwrap();
+        pump_until(&mut events, &mut app, name, |h| {
+            h.view
+                .page_title()
+                .is_some_and(|s| s.starts_with("PASS") || s.starts_with("FAIL"))
+        });
+        let h = app.host.as_mut().unwrap();
+        let result = h.view.page_title().unwrap();
+        println!("{name} fixture {result}");
+        assert_eq!(result, format!("PASS {name}"));
+        rss(name);
+        return;
+    }
+    let font_layout = std::env::var_os("WISP_TEST_LAYOUT44").is_some();
+    if font_layout || std::env::var_os("WISP_TEST_LAYOUT43").is_some() {
+        let html = if font_layout {
+            let font =
+                url::form_urlencoded::byte_serialize(include_bytes!("../../tests/valid-001.woff2"))
+                    .collect::<String>()
+                    .replace('+', "%20");
+            include_str!("../../tests/phase44e.html").replace("WOFFDATA", &font)
+        } else {
+            include_str!("../../tests/phase43a.html").to_owned()
+        };
+        let encoded = url::form_urlencoded::byte_serialize(html.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20");
+        app.url = Url::parse(&format!("data:text/html;charset=utf-8,{encoded}")).unwrap();
+        pump_until(&mut events, &mut app, "layout fixture", |h| {
+            h.view
+                .page_title()
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        });
+        let first = app.host.as_ref().unwrap().view.page_title().unwrap();
+        println!("Initial layout {first}");
+        assert!(first.ends_with(" OK"), "{first}");
+        for (width, height) in [(820, 850), (1400, 720)] {
+            let h = app.host.as_ref().unwrap();
+            let previous = h.view.page_title();
+            let _ = h.window.request_inner_size(LogicalSize::new(width, height));
+            pump_until(&mut events, &mut app, "responsive layout", |h| {
+                h.view
+                    .page_title()
+                    .is_some_and(|s| previous.as_ref() != Some(&s))
+            });
+            let title = app.host.as_ref().unwrap().view.page_title().unwrap();
+            println!("Layout {title}");
+            assert!(title.ends_with(" OK"), "{title}");
+        }
+        rss("responsive layout");
+        return;
+    }
     if std::env::var_os("WISP_TEST_IME").is_some() {
         use winit::event::Ime;
         let fixture = r#"<input inputmode="numeric" autocomplete="one-time-code" maxlength="6">
@@ -149,6 +482,82 @@ fn render_scroll_resize() {
         assert_eq!(ok.get(), Some(true));
         return;
     }
+    let composite = std::env::var_os("WISP_TEST_COMPOSITE44").is_some();
+    let effects = std::env::var_os("WISP_TEST_EFFECTS44").is_some();
+    if effects || composite || std::env::var_os("WISP_TEST_SVG_PAINT").is_some() {
+        let (name, html): (&str, &[u8]) = if effects {
+            ("effects44d", include_bytes!("../../tests/phase44d.html"))
+        } else if composite {
+            ("alpha44c", include_bytes!("../../tests/phase44c.html"))
+        } else {
+            ("svg44b", include_bytes!("../../tests/phase44b.html"))
+        };
+        let encoded = url::form_urlencoded::byte_serialize(html)
+            .collect::<String>()
+            .replace('+', "%20");
+        app.url = Url::parse(&format!("data:text/html;charset=utf-8,{encoded}")).unwrap();
+        pump_until(&mut events, &mut app, "SVG paint", |h| {
+            h.view.page_title().as_deref() == Some("Ready")
+        });
+        let h = app.host.as_mut().unwrap();
+        capture_overlay(h, name);
+        let pixels = image::open(format!("target/{name}.png")).unwrap().to_rgb8();
+        let p = h.viewport;
+        let green = [16u8, 112, 64];
+        let faded = [128, 162, 196];
+        let expected = if effects {
+            let white = [255; 3];
+            [green, white, white, faded, green, white, green, white]
+        } else if composite {
+            let white = [255; 3];
+            [
+                faded,
+                faded,
+                faded,
+                faded,
+                white,
+                white,
+                [191, 208, 225],
+                faded,
+            ]
+        } else {
+            [green, green, green, faded, [0, 0, 0], green, green, faded]
+        };
+        let actual = std::array::from_fn::<_, 8, _>(|i| {
+            pixels
+                .get_pixel(
+                    p.x + p.size.width * (2 * (i as u32 % 4) + 1) / 8,
+                    p.y + p.size.height * (2 * (i as u32 / 4) + 1) / 4,
+                )
+                .0
+        });
+        println!("SVG samples {actual:?}");
+        if effects {
+            // The left 20% stays painted. A fully missing image would
+            // otherwise pass the white center checks for these four tiles.
+            let side = (p.size.width / 4).min(p.size.height / 2);
+            for i in [1, 2, 5, 7] {
+                let x = p.x + p.size.width * (2 * (i % 4) + 1) / 8 - side * 2 / 5;
+                let y = p.y + p.size.height * (2 * (i / 4) + 1) / 4;
+                assert_eq!(pixels.get_pixel(x, y).0, green, "visible edge {i}");
+            }
+        }
+        let center = p.x + p.size.width / 8;
+        for x in [center - 12, center + 12] {
+            assert_eq!(
+                pixels.get_pixel(x, p.y + 3 * p.size.height / 4).0,
+                expected[4]
+            );
+        }
+        for (i, (got, want)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2),
+                "SVG tile {i}: {got:?}"
+            );
+        }
+        rss("SVG paint");
+        return;
+    }
     if std::env::var_os("WISP_TEST_IMAGES").is_some() {
         let encode = |bytes: &[u8]| {
             url::form_urlencoded::byte_serialize(bytes)
@@ -160,6 +569,10 @@ fn render_scroll_resize() {
             .write_to(&mut buf, image::ImageFormat::WebP)
             .unwrap();
         let page = include_str!("../../tests/phase42c.html")
+            .replace(
+                "WOFFDATA",
+                &encode(include_bytes!("../../tests/valid-001.woff2")),
+            )
             .replace("WEBP", &encode(buf.get_ref()))
             .replace("AVIF", &encode(include_bytes!("../../tests/green.avif")));
         app.url = Url::parse(&format!("data:text/html,{}", encode(page.as_bytes()))).unwrap();
@@ -173,7 +586,10 @@ fn render_scroll_resize() {
         let h = app.host.as_mut().unwrap();
         let title = h.view.page_title().unwrap();
         println!("Images {title}");
-        assert!(title.starts_with("Ready 8,8,"));
+        assert!(
+            title.starts_with("Ready 8,8,2,8 data:image/webp"),
+            "{title}"
+        );
         assert_eq!(
             title
                 .matches(" xmlns=\"http://www.w3.org/2000/svg\"")
@@ -183,6 +599,30 @@ fn render_scroll_resize() {
         capture_overlay(h, "images42");
         let pixels = image::open("target/images42.png").unwrap().to_rgb8();
         let p = h.viewport;
+        let scale = h.window.scale_factor();
+        let px = |n: u32| (n as f64 * scale).round() as u32;
+        let probe = |x, y| pixels.get_pixel(p.x + p.size.width - px(x), p.y + px(y)).0;
+        assert_eq!(probe(68, 20), [60, 90, 200], "SVG stroke");
+        assert_eq!(probe(116, 20), [171, 66, 204], "explicit SVG color");
+        assert_eq!(probe(20, 10), [55, 168, 121], "vertical mask upper");
+        assert_eq!(probe(20, 30), [255, 0, 0], "vertical mask lower");
+        for offset in [144, 192] {
+            assert_eq!(probe(offset + 30, 20), [18, 52, 171], "URL mask interior");
+            assert_eq!(probe(offset + 10, 20), [55, 168, 121], "URL mask exterior");
+        }
+        // WPT valid-001 maps P to PASS. A fallback monospace P has no
+        // white pixels in the last two letters' area.
+        let ink = (px(60)..px(106))
+            .flat_map(|x| (px(3)..px(40)).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                pixels
+                    .get_pixel(p.x + x, p.y + y)
+                    .0
+                    .iter()
+                    .all(|v| *v > 180)
+            })
+            .count();
+        assert!(ink > 40, "WOFF2 glyph missing, white pixels: {ink}");
         for (i, name) in [
             "svg", "color", "use", "dynamic", "svg-img", "mask", "webp", "avif", "picture",
         ]
@@ -198,9 +638,18 @@ fn render_scroll_resize() {
                     .0
             };
             println!("{name} {:?} {:?}", sample(1), sample(3));
+            if *name == "mask" {
+                assert_eq!([sample(1), sample(3)], [[55, 168, 121], [20, 20, 20]]);
+            }
+            if *name == "avif" {
+                // WPT green.avif is lossy. Allow modest decoder rounding.
+                for [r, g, b] in [sample(1), sample(3)] {
+                    assert!(r < 10 && (100..=135).contains(&g) && b < 10, "AVIF pixel");
+                }
+            }
             if matches!(
                 *name,
-                "svg" | "use" | "dynamic" | "svg-img" | "webp" | "picture"
+                "svg" | "color" | "use" | "dynamic" | "svg-img" | "webp" | "picture"
             ) {
                 assert_eq!([sample(1), sample(3)], [[55, 168, 121]; 2], "{name}");
             }
@@ -208,7 +657,9 @@ fn render_scroll_resize() {
         rss("images");
         return;
     }
-    if std::env::var_os("WISP_TEST_OBSERVER").is_some() {
+    if std::env::var_os("WISP_TEST_OBSERVER").is_some()
+        || std::env::var_os("WISP_TEST_LAZY").is_some()
+    {
         let data =
             url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase42b.html"))
                 .collect::<String>();
@@ -251,28 +702,77 @@ fn render_scroll_resize() {
     if let Ok(site) = std::env::var("WISP_TEST_SITE") {
         app.url = Url::parse(match site.as_str() {
             "github" => "https://github.com/",
+            "ratings" => "https://www.google.com/search?q=Taipei+Zoo&hl=zh-TW",
+            "youtube-home" => "https://www.youtube.com/",
             "youtube" => "https://www.youtube.com/results?search_query=big+buck+bunny",
             _ => panic!("unknown test site"),
         })
         .unwrap();
+        if site == "youtube"
+            && let Ok(query) = std::env::var("WISP_TEST_SEARCH_QUERY")
+        {
+            app.url
+                .query_pairs_mut()
+                .clear()
+                .append_pair("search_query", &query);
+        }
         let start = Instant::now();
         let mut last_status = None;
+        let mut next_sample = 2;
         pump_until(&mut events, &mut app, "site startup", |_| true);
         let window = &app.host.as_ref().unwrap().window;
         if window.is_minimized() == Some(true) {
             window.set_minimized(false);
         }
-        let _ = window.request_inner_size(LogicalSize::new(1200, 800));
+        let size = if std::env::var_os("WISP_TEST_WIDE").is_some() {
+            LogicalSize::new(1920, 1032)
+        } else {
+            LogicalSize::new(1200, 800)
+        };
+        let _ = window.request_inner_size(size);
+        let top_sample = std::env::var_os("WISP_TEST_TOP").is_some();
+        let mut positioned = None;
         pump_until(&mut events, &mut app, "site", |h| {
+            if site == "github" && start.elapsed().as_secs() >= next_sample {
+                next_sample += 2;
+                h.view
+                    .evaluate_javascript("window.__wispMediaReport?.()", |value| {
+                        if let Ok(libservo::JSValue::String(report)) = value {
+                            println!("Media {report}");
+                        }
+                    });
+            }
             let status = h.view.load_status();
             if last_status != Some(status) {
                 println!("Host {:?} at {} ms", status, start.elapsed().as_millis());
                 last_status = Some(status);
             }
+            // A separate, opt-in top-of-page capture for the heading check.
+            // Keep the ordinary 15s performance run free of scripted scrolls.
+            if top_sample && start.elapsed() >= Duration::from_secs(5) {
+                if positioned.is_none() {
+                    if h.viewport.size.height <= 250 || h.window.is_minimized() == Some(true) {
+                        h.window.set_minimized(false);
+                        let _ = h.window.request_inner_size(size);
+                    }
+                    h.view.evaluate_javascript("scrollTo(0,0)", |_| {});
+                    positioned = Some(Instant::now());
+                }
+                return positioned.is_some_and(|t| t.elapsed() >= Duration::from_millis(800))
+                    && h.viewport.size.height > 250;
+            }
             start.elapsed() > Duration::from_secs(15)
         });
+        rss("site sample");
         let h = app.host.as_mut().unwrap();
+        println!(
+            "HostPerf pump={:?} draw={:?} paints={}",
+            h.pump_stats.get(),
+            h.draw_stats.get(),
+            h.page_paints
+        );
         println!("Site viewport {:?}", h.viewport.size);
+        println!("Site origin {} {}", h.viewport.x, h.viewport.y);
         assert!(h.viewport.size.height > 250, "site viewport minimized");
         h.view
             .evaluate_javascript("window.__wispSiteReport?.()", |v| {
@@ -309,6 +809,32 @@ fn render_scroll_resize() {
             "before"
         };
         capture_overlay(app.host.as_mut().unwrap(), &format!("{site}-{mode}"));
+        if std::env::var_os("WISP_TEST_SCRIPT_COST").is_some() {
+            memory_sample(&mut events, &mut app, "scripts");
+        }
+        if site == "youtube-home" && std::env::var_os("WISP_TEST_ICON_AB").is_some() {
+            // Isolate layout suppression after the unmodified capture. Only
+            // affect the disposable test document, never real browsing.
+            let ready = Rc::new(std::cell::Cell::new(false));
+            let signal = ready.clone();
+            app.host.as_ref().unwrap().view.evaluate_javascript(
+                r#"(() => {
+                    const icons = document.querySelectorAll('ytd-mini-guide-entry-renderer yt-icon');
+                    for (const icon of icons) icon.style.setProperty('display','inline-flex','important');
+                    return icons.length;
+                })()"#,
+                move |v| {
+                    println!("Icon display experiment {v:?}");
+                    signal.set(true);
+                },
+            );
+            pump_until(&mut events, &mut app, "icon display", |_| ready.get());
+            let changed = Instant::now();
+            pump_until(&mut events, &mut app, "icon paint", |_| {
+                changed.elapsed() >= Duration::from_millis(700)
+            });
+            capture_overlay(app.host.as_mut().unwrap(), "youtube-home-display");
+        }
         rss("before host drop");
         drop(app.host.take());
         println!("Host dropped");
@@ -648,21 +1174,292 @@ fn live(h: &ServoHost) -> usize {
     h.tabs.items.iter().filter(|t| t.live().is_some()).count()
 }
 fn rss(label: &str) {
-    let result = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("(Get-Process -Id {}).WorkingSet64", std::process::id()),
-        ])
-        .output()
-        .unwrap();
-    let bytes = String::from_utf8(result.stdout)
-        .unwrap()
-        .trim()
-        .parse::<u64>()
-        .unwrap();
+    let [bytes, private, handles, threads] = process_counters();
     println!("RSS {label} {:.2} MiB", bytes as f64 / 1048576.);
+    if std::env::var_os("WISP_TEST_VIDEO").is_some() {
+        println!(
+            "MediaMemory {label} rss_bytes={bytes} private_bytes={private} handles={handles} threads={threads}"
+        );
+    }
 }
+fn memory_lifecycle(events: &mut EventLoop<Event>, app: &mut App) {
+    let wait = |events: &mut EventLoop<Event>, app: &mut App, seconds| {
+        let start = Instant::now();
+        pump_until(events, app, "settle", |_| {
+            start.elapsed() >= Duration::from_secs(seconds)
+        });
+    };
+    let blank = Url::parse("about:blank").unwrap();
+    let site = Url::parse("https://github.com/").unwrap();
+    let startup = std::env::var("WISP_TEST_MEMORY46").as_deref() == Ok("startup");
+    app.url = if startup { site.clone() } else { blank.clone() };
+    pump_until(events, app, "baseline", |_| true);
+    let h = app.host.as_ref().unwrap();
+    let original = h.tabs.active;
+    h.window.set_minimized(false);
+    let _ = h.window.request_inner_size(LogicalSize::new(1920, 1032));
+    if startup {
+        // Match 4.5E's single initial view and avoid profiling during load.
+        let opened = Instant::now();
+        pump_until(events, app, "startup viewport", |h| {
+            if h.viewport.size.height <= 250 || h.window.is_minimized() == Some(true) {
+                h.window.set_minimized(false);
+                let _ = h.window.request_inner_size(LogicalSize::new(1920, 1032));
+                return false;
+            }
+            opened.elapsed() >= Duration::from_secs(15)
+        });
+        assert!(
+            app.host
+                .as_ref()
+                .unwrap()
+                .view
+                .page_title()
+                .is_some_and(|s| s.contains("GitHub"))
+        );
+        memory_sample(events, app, "startup");
+        let h = app.host.as_mut().unwrap();
+        let viewport = h.viewport.size;
+        let replacement = h.open_tab(blank, false);
+        assert!(!h.action(Action::CloseTab(original)));
+        assert_eq!(h.tabs.active, replacement);
+        assert_eq!(live(h), 1);
+        let repeat = std::env::var_os("WISP_TEST_REPEAT46").is_some();
+        let mut closed = Instant::now();
+        for cycle in 1..=if repeat { 3 } else { 1 } {
+            if cycle > 1 {
+                let id = app.host.as_mut().unwrap().open_tab(site.clone(), false);
+                wait(events, app, 15);
+                memory_sample(events, app, &format!("repeat{cycle}"));
+                let h = app.host.as_mut().unwrap();
+                assert!(h.view.page_title().is_some_and(|s| s.contains("GitHub")));
+                assert!(!h.action(Action::CloseTab(id)));
+                assert_eq!(h.tabs.active, replacement);
+                assert_eq!(live(h), 1);
+                closed = Instant::now();
+            }
+            for (seconds, suffix) in [(5, "closed"), (17, "settled")] {
+                if repeat && cycle < 3 && seconds == 17 {
+                    continue;
+                }
+                let label = if cycle == 1 {
+                    format!("startup-{suffix}")
+                } else {
+                    format!("repeat{cycle}-{suffix}")
+                };
+                pump_until(events, app, &label, |h| {
+                    if h.viewport.size != viewport || h.window.is_minimized() == Some(true) {
+                        h.window.set_minimized(false);
+                        let _ = h.window.request_inner_size(LogicalSize::new(1920, 1032));
+                        return false;
+                    }
+                    closed.elapsed() >= Duration::from_secs(seconds)
+                });
+                println!("Sample {label} at {} ms", closed.elapsed().as_millis());
+                memory_sample(events, app, &label);
+            }
+        }
+        if repeat {
+            // Run once after all comparison samples, never during browsing.
+            native_memory("before-lfh");
+            probe_idle_heap();
+            memory_sample(events, app, "after-lfh");
+        }
+        return;
+    }
+    wait(events, app, 2);
+    memory_sample(events, app, "blank");
+    for cycle in 1..=2 {
+        let id = app.host.as_mut().unwrap().open_tab(site.clone(), false);
+        // A pending subresource can delay load well past first paint.
+        let opened = Instant::now();
+        for seconds in [5, 15] {
+            pump_until(events, app, "site sample", |_| {
+                opened.elapsed() >= Duration::from_secs(seconds)
+            });
+            memory_sample(events, app, &format!("cycle{cycle}-{seconds}s"));
+        }
+        assert!(
+            app.host
+                .as_ref()
+                .unwrap()
+                .view
+                .page_title()
+                .is_some_and(|s| s.contains("GitHub"))
+        );
+        if cycle == 1 {
+            app.host.as_mut().unwrap().action(Action::Go(blank.clone()));
+            pump_until(events, app, "navigate away", |h| {
+                h.view.url().as_ref() == Some(&blank)
+                    && h.view.load_status() == libservo::LoadStatus::Complete
+            });
+            wait(events, app, 3);
+            memory_sample(events, app, "away");
+        }
+        let h = app.host.as_mut().unwrap();
+        assert!(!h.action(Action::CloseTab(id)));
+        assert_eq!(h.tabs.active, original);
+        assert_eq!(live(h), 1);
+        wait(events, app, 5);
+        memory_sample(events, app, &format!("closed-{cycle}"));
+    }
+    wait(events, app, 12);
+    memory_sample(events, app, "settled");
+}
+
+fn probe_idle_heap() {
+    use windows_sys::Win32::System::{
+        Memory::{HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+    };
+    let options = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    let start = Instant::now();
+    // SAFETY: NULL selects this test process's heaps for HeapOptimizeResources.
+    // The SDK structure is initialized, correctly sized and live for the call.
+    // No allocation or heap handle is passed across the FFI boundary.
+    let ok = unsafe {
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            HeapOptimizeResources,
+            std::ptr::from_ref(&options).cast(),
+            std::mem::size_of_val(&options),
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    println!("LFH elapsed_us={}", start.elapsed().as_micros());
+}
+
+fn native_memory(label: &str) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    let mut cursor = 0usize;
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let mut totals = [0usize; 4];
+    let trace_regions = std::env::var_os("WISP_TEST_GPU46").is_some();
+    loop {
+        let len = std::mem::size_of_val(&info);
+        // SAFETY: VirtualQuery only queries address metadata in this process.
+        // No queried address is dereferenced. The output is an aligned, exclusive
+        // MEMORY_BASIC_INFORMATION, and only a complete result is consumed.
+        if unsafe { VirtualQuery(cursor as *const _, &mut info, len) } != len {
+            break;
+        }
+        if info.State == MEM_COMMIT {
+            match info.Type {
+                MEM_PRIVATE => {
+                    totals[0] += info.RegionSize;
+                    if info.RegionSize >= 4 * 1024 * 1024 {
+                        totals[1] += info.RegionSize;
+                        if trace_regions {
+                            println!(
+                                "Region {label} base={:p} start={:p} bytes={} protect={}",
+                                info.AllocationBase,
+                                info.BaseAddress,
+                                info.RegionSize,
+                                info.Protect
+                            );
+                        }
+                    }
+                }
+                MEM_MAPPED => totals[2] += info.RegionSize,
+                MEM_IMAGE => totals[3] += info.RegionSize,
+                _ => {}
+            }
+        }
+        let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize) else {
+            break;
+        };
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+    assert!(totals[0] > 0);
+    let [private, large, mapped, image] = totals.map(|n| n as f64 / 1048576.);
+    println!(
+        "Native {label} private={private:.1} large={large:.1} mapped={mapped:.1} image={image:.1}"
+    );
+}
+
+fn process_counters() -> [u64; 4] {
+    let result = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &format!(
+            "$p=Get-Process -Id {}; '{{0}} {{1}} {{2}} {{3}}' -f $p.WorkingSet64,$p.PrivateMemorySize64,$p.HandleCount,$p.Threads.Count",
+            std::process::id())]).output().unwrap();
+    assert!(result.status.success());
+    let counters: Vec<u64> = std::str::from_utf8(&result.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    counters.try_into().expect("expected four process counters")
+}
+
+fn memory_sample(events: &mut EventLoop<Event>, app: &mut App, label: &str) {
+    use libservo::profile_traits::mem::MemoryReportResult;
+    use servo_base::generic_channel::GenericCallback;
+    native_memory(label);
+    let counters = process_counters();
+    let h = app.host.as_ref().unwrap();
+    assert!(
+        h.viewport.size.height > 250,
+        "memory sample invalid: minimized viewport"
+    );
+    println!(
+        "Memory {label} live={} rss={:.1} private={:.1} handles={} threads={} status={:?} viewport={:?}",
+        live(h),
+        counters[0] as f64 / 1048576.,
+        counters[1] as f64 / 1048576.,
+        counters[2],
+        counters[3],
+        h.view.load_status(),
+        h.viewport.size
+    );
+    let (tx, rx) = std::sync::mpsc::channel::<MemoryReportResult>();
+    h.view.evaluate_javascript(
+        "JSON.stringify(Array.from(document.querySelectorAll('video'), v => [v.readyState, v.paused, Math.round(v.currentTime)]))",
+        |value| if let Ok(libservo::JSValue::String(media)) = value { println!("Videos {media}"); },
+    );
+    let callback = GenericCallback::new(move |result| {
+        if let Ok(report) = result {
+            let _ = tx.send(report);
+        }
+    })
+    .unwrap();
+    h.servo.create_memory_report(callback);
+    let mut report = None;
+    pump_until(events, app, "memory report", |_| {
+        report = rx.try_recv().ok();
+        report.is_some()
+    });
+    let mut sizes = std::collections::BTreeMap::new();
+    for r in report.unwrap().results.into_iter().flat_map(|p| p.reports) {
+        // Only publish fixed component names, never URL-bearing report paths.
+        for key in [
+            "memory-cache",
+            "image-cache",
+            "webrender",
+            "display-list",
+            "images",
+            "js",
+            "dom",
+            "layout",
+            "font-cache",
+        ] {
+            if r.path.iter().any(|s| s == key) {
+                *sizes.entry(key).or_insert(0usize) += r.size;
+            }
+        }
+    }
+    println!("Components {label} {sizes:?}");
+}
+
 fn phase_three(events: &mut EventLoop<Event>, app: &mut App) {
     let h = app.host.as_mut().unwrap();
     h.chrome.layout.theme = crate::ui::layout::Theme::Dark;
@@ -952,6 +1749,7 @@ fn media_test(events: &mut EventLoop<Event>, app: &mut App) {
     let id = h.tabs.active;
     let view = h.view.clone();
     capture_overlay(h, "media");
+    let initial_viewport = h.viewport;
     let state = |app: &mut App, events: &mut EventLoop<Event>| {
         let out = Rc::new(RefCell::new(None));
         let sink = out.clone();
@@ -1009,6 +1807,42 @@ fn media_test(events: &mut EventLoop<Event>, app: &mut App) {
     println!("Video advanced {}s in {:?}", after - before, now.elapsed());
     assert!(after - before > 2.5);
     capture_overlay(app.host.as_mut().unwrap(), "media-later");
+    // The fixture uses a blue background behind a moving white ball. A
+    // progressing media clock alone does not prove the compositor drew it.
+    let later_viewport = app.host.as_ref().unwrap().viewport;
+    for (name, viewport) in [("media", initial_viewport), ("media-later", later_viewport)] {
+        let image = image::open(format!("target/{name}.png")).unwrap().to_rgb8();
+        if std::env::var_os("WISP_VIDEO49").is_some() {
+            // The generated fixture has a red band only at the top.
+            let x = viewport.x + viewport.size.width / 2;
+            let red = (0..viewport.size.height / 8)
+                .filter(|offset| {
+                    let [r, g, b] = image.get_pixel(x, viewport.y + offset).0;
+                    r > 180 && g < 80 && b < 80
+                })
+                .count();
+            assert!(
+                red >= 4,
+                "Missing orientation marker in {name}: {viewport:?}"
+            );
+        }
+        let mut blue = 0;
+        for x in 1..=4 {
+            for y in 1..=3 {
+                let [r, g, b] = image
+                    .get_pixel(
+                        viewport.x + viewport.size.width * x / 6,
+                        viewport.y + viewport.size.width.min(viewport.size.height) * y / 10,
+                    )
+                    .0;
+                if b > 135 && g > 60 && b > g.saturating_add(30) && r < 80 {
+                    blue += 1;
+                }
+            }
+        }
+        println!("Video pixels {name}: {blue}/12");
+        assert!(blue >= 8, "Missing video in {name}");
+    }
     // Measure either the actual home UI or a static page to isolate media CPU.
     let home = std::env::var("WISP_TEST_DESTINATION").as_deref() == Ok("home");
     let destination = app
@@ -1062,7 +1896,11 @@ fn media_test(events: &mut EventLoop<Event>, app: &mut App) {
     let h = app.host.as_mut().unwrap();
     h.tabs.delay = Duration::from_secs(300);
     assert!(!h.action(Action::CloseTab(id)));
-    for cycle in 1..=4 {
+    let cycles = std::env::var("WISP_MEDIA_CYCLES")
+        .map(|v| v.parse::<u32>().expect("invalid WISP_MEDIA_CYCLES"))
+        .unwrap_or(4);
+    assert!((1..=100).contains(&cycles));
+    for cycle in 1..=cycles {
         let movie = app.host.as_mut().unwrap().open_tab(app.url.clone(), false);
         pump_until(events, app, "reopen 1080p", |h| {
             h.view.page_title().as_deref() == Some("Playing 1920x1080")
@@ -1075,5 +1913,15 @@ fn media_test(events: &mut EventLoop<Event>, app: &mut App) {
             h.tabs.active == destination && live(h) == 1 && start.elapsed() > Duration::from_secs(1)
         });
         rss(&format!("close {cycle}"));
+    }
+    if std::env::var_os("WISP_MEDIA_SETTLE").is_some() {
+        let closed = Instant::now();
+        for seconds in [5, 15, 30] {
+            pump_until(events, app, "media idle", |h| {
+                assert_eq!(live(h), 1);
+                closed.elapsed() >= Duration::from_secs(seconds)
+            });
+            rss(&format!("idle {seconds}s"));
+        }
     }
 }

@@ -1,0 +1,47 @@
+--- a/video.rs
++++ b/video.rs
+@@ -10,6 +10,7 @@
+ #[derive(Clone, MallocSizeOf)]
+ pub enum VideoFrameData {
+     Raw(#[conditional_malloc_size_of] Arc<Vec<u8>>),
++    Deferred(#[ignore_malloc_size_of = "GStreamer owns the sample"] gstreamer::Sample),
+     Texture(u32),
+     OESTexture(u32),
+ }
+@@ -35,7 +36,7 @@
+         // A texture ID borrows storage until the last frame clone is dropped.
+         let texture_owner = match &data {
+             VideoFrameData::Raw(_) => None,
+-            VideoFrameData::Texture(_) | VideoFrameData::OESTexture(_) => Some(buffer),
++            VideoFrameData::Deferred(_) | VideoFrameData::Texture(_) | VideoFrameData::OESTexture(_) => Some(buffer),
+         };
+         Some(VideoFrame {
+             width,
+@@ -53,9 +54,27 @@
+         self.height
+     }
+ 
++    pub fn deferred(width: i32, height: i32, sample: gstreamer::Sample, reader: Arc<dyn Buffer>) -> Self {
++        Self { width, height, data: VideoFrameData::Deferred(sample), _texture_owner: Some(reader) }
++    }
++
++    pub fn sample(&self) -> Option<&gstreamer::Sample> {
++        match &self.data {
++            VideoFrameData::Deferred(sample) => Some(sample),
++            _ => None,
++        }
++    }
++
+     pub fn get_data(&self) -> Arc<Vec<u8>> {
+         match self.data {
+             VideoFrameData::Raw(ref data) => data.clone(),
++            VideoFrameData::Deferred(_) => {
++                if let Some(VideoFrameData::Raw(data)) = self._texture_owner.as_ref().and_then(|reader| reader.to_vec()) {
++                    data
++                } else {
++                    Arc::new(vec![0; self.width as usize * self.height as usize * 4])
++                }
++            },
+             _ => unreachable!("invalid raw data request for texture frame"),
+         }
+     }

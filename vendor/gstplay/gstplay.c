@@ -163,10 +163,13 @@ struct _GstPlay
   GCond cond;
   GMainContext *context;
   GMainLoop *loop;
+  gboolean dispose_deferred;    /* Only accessed from the GstPlay thread */
 
   GstBus *api_bus;
 
   GstElement *playbin;
+  GstPad *video_sink_pad;
+  gulong video_sink_caps_handler;
   GstBus *bus;
   GstState target_state, current_state;
   gboolean is_live, is_eos;
@@ -470,10 +473,19 @@ gst_play_dispose (GObject * object)
 
   GST_TRACE_OBJECT (self, "Stopping main thread");
 
-  /* Wisp 2026-12-15: dispose can run again after Servo's run_dispose.
-   * The first call already released the bus via gst_clear_object. */
   if (self->api_bus)
     gst_bus_set_flushing (self->api_bus, TRUE);
+
+  /* The last reference was dropped from the GstPlay thread itself, which is
+   * still running one of our callbacks. Keep the object alive until
+   * gst_play_main() is done with it and drops this reference. */
+  if (self->thread == g_thread_self () && !self->dispose_deferred) {
+    GST_DEBUG_OBJECT (self, "Disposed from the GstPlay thread, deferring");
+    self->dispose_deferred = TRUE;
+    g_main_loop_quit (self->loop);
+    gst_object_ref (self);
+    return;
+  }
 
   if (self->loop) {
     g_main_loop_quit (self->loop);
@@ -1388,6 +1400,22 @@ notify_caps_cb (G_GNUC_UNUSED GObject * object,
   check_video_dimensions_changed (self);
 }
 
+/* Only called on the GstPlay main thread. */
+static void
+watch_video_sink_pad (GstPlay * self, GstPad * pad)
+{
+  if (self->video_sink_pad == pad)
+    return;
+
+  if (self->video_sink_pad)
+    g_clear_signal_handler (&self->video_sink_caps_handler,
+        self->video_sink_pad);
+  gst_object_replace ((GstObject **) & self->video_sink_pad, GST_OBJECT (pad));
+  if (pad)
+    self->video_sink_caps_handler = g_signal_connect (pad, "notify::caps",
+        (GCallback) notify_caps_cb, self);
+}
+
 static void
 on_duration_changed (GstPlay * self, GstClockTime duration)
 {
@@ -1450,7 +1478,7 @@ state_changed_cb (G_GNUC_UNUSED GstBus * bus, GstMessage * msg,
     if (old_state == GST_STATE_READY && new_state == GST_STATE_PAUSED
         && pending_state == GST_STATE_VOID_PENDING) {
       GstElement *video_sink;
-      GstPad *video_sink_pad;
+      GstPad *video_sink_pad = NULL;
       gint64 duration = -1;
 
       GST_DEBUG_OBJECT (self, "Initial PAUSED - pre-rolled");
@@ -1466,15 +1494,11 @@ state_changed_cb (G_GNUC_UNUSED GstBus * bus, GstMessage * msg,
 
       if (video_sink) {
         video_sink_pad = gst_element_get_static_pad (video_sink, "sink");
-
-        if (video_sink_pad) {
-          g_signal_connect (video_sink_pad, "notify::caps",
-              (GCallback) notify_caps_cb, self);
-          gst_object_unref (video_sink_pad);
-        }
         gst_object_unref (video_sink);
       }
 
+      watch_video_sink_pad (self, video_sink_pad);
+      gst_clear_object (&video_sink_pad);
       check_video_dimensions_changed (self);
       if (gst_element_query_duration (self->playbin, GST_FORMAT_TIME,
               &duration)) {
@@ -2598,6 +2622,30 @@ about_to_finish_cb (GstElement * playbin, GstPlay * self)
   g_free (uri);
 }
 
+/* Wisp: Servo pulls preroll and samples in its appsink callbacks. Avoid a
+ * second last-sample reference and draining an abandoned queue at EOS.
+ * Safety invariants: the signal borrows element for this call only. No
+ * object pointer escapes. Check the factory before setting typed properties. */
+static void
+wisp_element_setup (GstElement * playbin, GstElement * element, gpointer data)
+{
+  GstElementFactory *factory = gst_element_get_factory (element);
+  if (factory && g_str_equal (GST_OBJECT_NAME (factory), "appsink")) {
+    g_object_set (element, "enable-last-sample", FALSE, "max-buffers", 2u,
+        "wait-on-eos", FALSE, NULL);
+    GST_DEBUG_OBJECT (element, "Wisp bounded appsink queue");
+  } else if (factory && g_str_equal (GST_OBJECT_NAME (factory), "appsrc")) {
+    /* Servo's byte source is nonblocking. Lower the enough-data watermark
+     * without changing the seek protocol or dropping compressed buffers. */
+    guint64 bytes = 0;
+    g_object_get (element, "max-bytes", &bytes, NULL);
+    if (bytes > 8 * 1024 * 1024) {
+      g_object_set (element, "max-bytes", (guint64) (8 * 1024 * 1024), NULL);
+      GST_DEBUG_OBJECT (element, "Wisp reduced appsrc watermark");
+    }
+  }
+}
+
 static gpointer
 gst_play_main (gpointer data)
 {
@@ -2623,6 +2671,8 @@ gst_play_main (gpointer data)
   }
 
   gst_object_ref_sink (self->playbin);
+  g_signal_connect (self->playbin, "element-setup",
+      G_CALLBACK (wisp_element_setup), NULL);
 
   if (self->video_renderer) {
     gst_play_set_playbin_video_sink (self);
@@ -2709,6 +2759,7 @@ gst_play_main (gpointer data)
 
   self->target_state = GST_STATE_NULL;
   self->current_state = GST_STATE_NULL;
+  watch_video_sink_pad (self, NULL);
   if (self->playbin) {
     gst_element_set_state (self->playbin, GST_STATE_NULL);
     gst_object_unref (self->playbin);
@@ -2717,6 +2768,9 @@ gst_play_main (gpointer data)
 
   GST_TRACE_OBJECT (self, "Stopped main thread");
 
+  if (self->dispose_deferred)
+    gst_object_unref (self);
+
   return NULL;
 }
 
@@ -2724,6 +2778,24 @@ static gpointer
 gst_play_init_once (G_GNUC_UNUSED gpointer user_data)
 {
   gst_init (NULL, NULL);
+
+#ifdef G_OS_WIN32
+  /* Wisp: d3d12av1dec can stall on PAUSED -> READY during teardown.
+   * Keep hardware acceleration and leave user-defined ranks untouched.
+   * Safety invariants: GOnce serializes initialization. Both factory lookups
+   * own one reference, released here even if the other plugin is missing. */
+  if (!g_getenv ("GST_PLUGIN_FEATURE_RANK")) {
+    GstElementFactory *av11 = gst_element_factory_find ("d3d11av1dec");
+    GstElementFactory *av12 = gst_element_factory_find ("d3d12av1dec");
+    if (av11 && av12 &&
+        gst_plugin_feature_get_rank (GST_PLUGIN_FEATURE (av11)) == GST_RANK_PRIMARY + 1 &&
+        gst_plugin_feature_get_rank (GST_PLUGIN_FEATURE (av12)) == GST_RANK_PRIMARY + 2) {
+      gst_plugin_feature_set_rank (GST_PLUGIN_FEATURE (av11), GST_RANK_PRIMARY + 3);
+    }
+    gst_clear_object (&av11);
+    gst_clear_object (&av12);
+  }
+#endif
 
   return NULL;
 }
@@ -2939,7 +3011,11 @@ gst_play_stop_internal (GstPlay * self, gboolean transient)
 
   GST_DEBUG_OBJECT (self, "Stop (transient %d)", transient);
 
-  tick_cb (self);
+  /* Wisp: a final position query can wait on a paused upstream source
+   * while Servo is joining this thread. A full stop resets the position.
+   * Keep the update for transient state changes that resume playback. */
+  if (transient || self->current_state == GST_STATE_PLAYING)
+    tick_cb (self);
   remove_tick_source (self);
 
   g_list_free_full (self->missing_plugin_messages,
@@ -2953,7 +3029,9 @@ gst_play_stop_internal (GstPlay * self, gboolean transient)
   self->is_live = FALSE;
   self->is_eos = FALSE;
   gst_bus_set_flushing (self->bus, TRUE);
+  GST_TRACE_OBJECT (self, "Stopping playbin");
   gst_element_set_state (self->playbin, GST_STATE_READY);
+  GST_TRACE_OBJECT (self, "Stopped playbin");
   gst_bus_set_flushing (self->bus, FALSE);
   change_state (self, transient
       && self->app_state !=

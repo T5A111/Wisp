@@ -1,0 +1,96 @@
+use super::{delegate::Event, router};
+use crate::ui::layout::Viewport;
+use url::Url;
+use winit::{event_loop::EventLoopProxy, window::Window};
+
+pub struct DrmHost {
+    pub token: u64,
+    #[cfg(windows)]
+    child: wry::WebView,
+    bounds: Viewport,
+    visible: bool,
+}
+
+#[cfg(windows)]
+fn rect(v: Viewport) -> wry::Rect {
+    wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(v.x as i32, v.y as i32).into(),
+        size: wry::dpi::PhysicalSize::new(v.size.width.max(1), v.size.height.max(1)).into(),
+    }
+}
+
+impl DrmHost {
+    pub fn mount(
+        window: &Window,
+        url: &Url,
+        v: Viewport,
+        token: u64,
+        proxy: EventLoopProxy<Event>,
+    ) -> Result<Self, String> {
+        if !router::eligible(url) {
+            return Err("Outside DRM policy".into());
+        }
+        #[cfg(windows)]
+        {
+            let child = wry::WebViewBuilder::new()
+                .with_bounds(rect(v))
+                .with_visible(false)
+                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                .with_navigation_handler(move |raw| {
+                    let Ok(url) = Url::parse(&raw) else {
+                        return false;
+                    };
+                    let allowed = router::eligible(&url);
+                    // Never destroy a controller reentrantly inside its own callback.
+                    // Reject off-list navigations before commit and transfer HTTP(S)
+                    // to the event loop. Stale events cannot affect a later mount.
+                    if matches!(url.scheme(), "https" | "http") {
+                        let _ = proxy.send_event(Event::Native(token, url));
+                    }
+                    allowed
+                })
+                .with_url(url.as_str())
+                .build_as_child(window)
+                .map_err(|e| e.to_string())?;
+            Ok(Self {
+                child,
+                token,
+                bounds: v,
+                visible: false,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (window, v, token, proxy);
+            Err("Unsupported platform".into())
+        }
+    }
+    pub fn sync(&mut self, v: Viewport, visible: bool) {
+        if self.bounds.x != v.x || self.bounds.y != v.y || self.bounds.size != v.size {
+            #[cfg(windows)]
+            if self.child.set_bounds(rect(v)).is_err() {
+                let _ = self.child.set_visible(false);
+                self.visible = false;
+                return;
+            }
+            self.bounds = v;
+        }
+        if self.visible != visible {
+            #[cfg(windows)]
+            if self.child.set_visible(visible).is_err() {
+                return;
+            }
+            self.visible = visible;
+        }
+    }
+    pub fn history(&self, step: i8) {
+        #[cfg(windows)]
+        let _ = match step {
+            -1 => self.child.go_back(),
+            1 => self.child.go_forward(),
+            _ => self.child.reload(),
+        };
+        #[cfg(not(windows))]
+        let _ = step;
+    }
+}

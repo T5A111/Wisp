@@ -1,0 +1,80 @@
+[package]
+name = "servo-layout"
+version = "0.9.0"
+authors = ["The Servo Project Developers"]
+license = "MPL-2.0"
+edition = "2024"
+publish = false
+rust-version = "1.88.0"
+repository = "https://github.com/servo/servo"
+description = "A component of the servo web-engine."
+
+[lib]
+name = "layout"
+path = "lib.rs"
+test = false
+doctest = false
+
+[features]
+tracing = ["dep:tracing"]
+
+[dependencies]
+accesskit = { version = "0.25", features = ["serde"] }
+app_units = { version = "0.7" }
+arrayvec = { version = "0.7" }
+atomic_refcell = { version = "0.1.14" }
+bitflags = { version = "2.11" }
+data-url = { version = "0.3" }
+embedder_traits = { package = "servo-embedder-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+encoding_rs = { version = "0.8", features = ["serde"] }
+euclid = { version = "0.22" }
+font-types = { version = "0.12" }
+fonts = { package = "servo-fonts", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+fonts_traits = { package = "servo-fonts-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+icu_casemap = { version = "2.1.0" }
+icu_locale_core = { version = "2.1.0" }
+icu_properties = { version = "2.1.0", features = ["compiled_data"] }
+icu_segmenter = { version = "2.1.0" }
+itertools = { version = "0.15" }
+kurbo = { version = "0.13.1", features = ["euclid"] }
+layout_api = { package = "servo-layout-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+log = { version = "0.4.32" }
+malloc_size_of = { package = "servo-malloc-size-of", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+malloc_size_of_derive = { version = "0.1" }
+net_traits = { package = "servo-net-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+num-derive = { version = "0.4.2" }
+num-traits = { version = "0.2" }
+once_cell = { version = "1.21.4" }
+paint_api = { package = "servo-paint-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+parking_lot = { version = "0.12", features = ["serde"] }
+phf = { version = "0.14", features = ["macros"] }
+pixels = { package = "servo-pixels", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+profile_traits = { package = "servo-profile-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+rayon = { version = "1" }
+rustc-hash = { version = "2.1.2" }
+script = { package = "servo-script", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+script_traits = { package = "servo-script-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+selectors = { git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+serde = { version = "1.0.228" }
+servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-config = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-geometry = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-tracing = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-url = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo_arc = { git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+smallvec = { version = "1.15", features = ["serde", "union"] }
+strum = { version = "0.28", features = ["derive"] }
+stylo = { git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+stylo_atoms = { git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+stylo_traits = { git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+taffy = { version = "0.16.1", default-features = false, features = ["calc", "grid", "std"] }
+tracing = { version = "0.1.44", optional = true }
+unicode-bidi = { version = "0.3.18" }
+unicode-script = { version = "0.5" }
+unicode_categories = { version = "0.1.1" }
+url = { version = "2.5" }
+uuid = { version = "1.23.3", features = ["v4", "v5"] }
+web_atoms = { version = "0.3.0" }
+webrender_api = { version = "0.70" }
+writeable = { version = "0.6" }
+

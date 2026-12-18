@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
 mod browser;
 mod engine;
 mod ui;
@@ -85,6 +87,19 @@ impl ApplicationHandler<Event> for App {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    if let Some(dir) = std::env::current_exe()?.parent() {
+        let plugins = dir.join("gst-plugins");
+        let scanner = dir.join("gst-plugin-scanner.exe");
+        if plugins.is_dir() && scanner.is_file() {
+            // SAFETY: Windows-only, before Servo/GStreamer or worker threads
+            // start. Both paths belong to this executable's runtime directory.
+            unsafe {
+                std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", plugins);
+                std::env::set_var("GST_PLUGIN_SCANNER_1_0", scanner);
+            }
+        }
+    }
     let url = Url::parse(
         &std::env::args()
             .nth(1)

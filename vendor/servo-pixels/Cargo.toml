@@ -1,0 +1,21 @@
+[package]
+name = "servo-pixels"
+version = "0.9.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "pixels"
+path = "lib.rs"
+
+[dependencies]
+euclid = "0.22"
+ico = "0.6"
+image = { version = "0.25.10", default-features = false, features = ["avif-native", "bmp", "gif", "ico", "jpeg", "png", "rayon", "webp"] }
+log = "0.4.32"
+malloc_size_of_derive = "0.1"
+serde = { version = "1", features = ["derive"] }
+servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+malloc_size_of = { package = "servo-malloc-size-of", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+webrender_api = "0.70"

@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Aspect</title>
+<style>
+body{display:flex;margin:24px;background:white}
+div{width:64px;height:64px;flex:none}
+svg,img{display:block;width:12px;height:24px}
+.wide{width:24px;height:12px}
+.square{width:16px;height:16px}
+</style>
+<div><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="12"/></svg></div>
+<div><svg class="wide" viewBox="-12 -12 24 24"><circle r="12"/></svg></div>
+<div><svg viewBox="0 0 24 24" preserveAspectRatio="none"><circle cx="12" cy="12" r="12"/></svg></div>
+<div><svg class="wide" viewBox="0 0 24 24" preserveAspectRatio="xMaxYMin meet"><circle cx="12" cy="12" r="12"/></svg></div>
+<div><svg viewBox="0 0 24 24" preserveAspectRatio="xMidYMid slice"><circle cx="12" cy="12" r="12"/></svg></div>
+<div><svg width="48" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12"/></svg></div>
+<div><svg class="square" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12"/></svg></div>
+<div><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='12'/%3E%3C/svg%3E"></div>
+<script>
+addEventListener('load',()=>{
+    let frames=0;
+    requestAnimationFrame(function tick(){
+        if (++frames<16) return requestAnimationFrame(tick);
+        document.title='Boxes '+[...document.querySelectorAll('svg,img')].map(e=>{
+            const r=e.getBoundingClientRect();
+            return r.width+'x'+r.height;
+        }).join(' ');
+    });
+});
+</script>

@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Alpha compositing</title>
+<style>
+  body { margin:0; background:white; display:grid; grid-template-columns:repeat(4,25vw); --alpha:0 }
+  body.ready { --alpha:50% }
+  svg,div { width:25vw; height:50vh }
+  .half { opacity:.5 }
+  div { background:#004488 }
+</style>
+<svg viewBox="0 0 100 100"><rect width="100" height="100" fill="#004488" fill-opacity="var(--alpha)"/></svg>
+<svg viewBox="0 0 100 100"><path stroke="#004488" stroke-width="30" stroke-opacity="var(--missing, .5)" d="M0 50H100"/></svg>
+<svg viewBox="0 0 100 100"><g opacity="var(--alpha)"><rect width="100" height="100" fill="red"/><rect width="100" height="100" fill="#004488"/></g></svg>
+<svg class="half" viewBox="0 0 100 100"><rect width="100" height="100" fill="#004488"/></svg>
+<section><div hidden></div></section>
+<svg viewBox="0 0 100 100"><rect width="100" height="100" opacity="var(--missing, 0)"/></svg>
+<svg class="half" viewBox="0 0 100 100"><rect width="100" height="100" fill="#004488" fill-opacity="var(--alpha)"/></svg>
+<div class="half"></div>
+<script>
+addEventListener('load', () => {
+    let ticks = 0;
+    requestAnimationFrame(function tick() {
+        if (++ticks === 8) document.body.className='ready';
+        if (ticks < 18) requestAnimationFrame(tick);
+        else document.title='Ready';
+    });
+});
+</script>

@@ -3,6 +3,85 @@ use crate::browser::tab_manager::Tabs;
 use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 use url::Url;
 
+pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs) -> Option<Action> {
+    use crate::browser::downloads::State;
+    let panel = Rect::from_center_size(
+        ui.max_rect().center(),
+        vec2(530., 410.).min(ui.max_rect().size()),
+    );
+    ui.painter()
+        .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
+    pal.pane(ui.painter(), panel, 16, pal.start);
+    if pal.button(
+        ui,
+        panel.right_top() + vec2(-26., 26.),
+        Icon::Close,
+        "關閉下載管理",
+        true,
+        false,
+    ) || ui.input(|i| {
+        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
+    }) {
+        return Some(Action::Dismiss);
+    }
+    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
+    list.visuals_mut().override_text_color = Some(pal.ink);
+    list.heading("下載管理");
+    list.add_space(10.);
+    list.label("本次工作階段　·　儲存到系統下載資料夾");
+    if let Some(message) = &tabs.downloads.notice {
+        list.label(message);
+    }
+    if tabs.downloads.jobs.is_empty() {
+        list.add_space(24.);
+        list.label("尚無下載。右鍵點選公開連結或圖片即可下載。");
+    }
+    egui::ScrollArea::vertical().show(&mut list, |ui| {
+        for job in tabs.downloads.jobs.iter().rev() {
+            ui.separator();
+            ui.add(egui::Label::new(egui::RichText::new(&job.name).strong()).truncate())
+                .on_hover_text(&job.name);
+            match job.state() {
+                State::Running(bytes, total) => {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{:.2} MiB", bytes as f64 / 1048576.));
+                        if let Some(size) = total.filter(|n| *n > 0) {
+                            ui.add(
+                                egui::ProgressBar::new(bytes as f32 / size as f32)
+                                    .desired_width(155.)
+                                    .show_percentage(),
+                            );
+                        }
+                        if ui.button("取消").clicked() {
+                            job.cancel();
+                        }
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                State::Saving => {
+                    ui.label("正在儲存…");
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                State::Done(path) => {
+                    ui.label(format!("已完成　{}", path.display()));
+                    if ui.button("複製路徑").clicked() {
+                        ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                    }
+                }
+                State::Failed(reason) => {
+                    ui.label(format!("下載失敗　{reason}"));
+                }
+                State::Cancelled => {
+                    ui.label("已取消");
+                }
+            }
+        }
+    });
+    None
+}
+
 pub(super) fn suggestions(
     tabs: &Tabs,
     bookmarks: &[(Url, String)],
@@ -113,7 +192,7 @@ pub(super) fn settings(
     engine: usize,
     confirm: bool,
 ) -> Option<Action> {
-    let panel = Rect::from_center_size(ui.max_rect().center(), vec2(490., 350.));
+    let panel = Rect::from_center_size(ui.max_rect().center(), vec2(490., 416.));
     ui.painter()
         .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
     pal.pane(ui.painter(), panel, 16, pal.start);
@@ -134,6 +213,34 @@ pub(super) fn settings(
     list.heading("設定中心");
     list.add_space(12.);
     let mut a = None;
+    list.horizontal(|ui| {
+        let filter = &tabs.filter;
+        if !filter.easylist {
+            ui.label("尚未安裝 EasyList");
+            return;
+        }
+        if ui
+            .selectable_label(filter.enabled.get(), "攔截廣告 · EasyList")
+            .clicked()
+        {
+            a = Some(Action::Filter(false));
+        }
+        let url = &tabs.current().url;
+        if url.host_str().is_some()
+            && ui
+                .selectable_label(filter.excepted(url), "本次允許此站")
+                .clicked()
+        {
+            a = Some(Action::Filter(true));
+        }
+    });
+    if cfg!(windows)
+        && list
+            .selectable_label(tabs.drm.get(), "DRM 白名單使用系統 WebView")
+            .clicked()
+    {
+        a = Some(Action::Drm);
+    }
     if list.button("外觀、圖示與網址列　›").clicked() {
         a = Some(Action::Settings);
     }

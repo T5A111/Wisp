@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Mask tiles</title>
+<style>
+/* An 8px black PNG with an opaque left half and transparent right half. */
+body { margin:24px; background:white;
+  --tile:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAE0lEQVR4nGNgYGD4j4YxwAhQAABAtx/h8yrPhAAAAABJRU5ErkJggg==);
+}
+div { width:80px; height:24px; margin-bottom:8px; background:#107040 }
+.repeat { --stripe:var(--tile) 0 0/16px 24px; mask:var(--stripe) }
+.offset { -webkit-mask-image:var(--tile); -webkit-mask-size:32px 24px;
+          -webkit-mask-position:16px 0; -webkit-mask-repeat:no-repeat }
+.partial { width:52px; mask:var(--tile) 0 0/16px 24px repeat-x }
+.plain { mask:none }
+.vertical { mask:var(--tile) 0 0/16px 8px repeat-y }
+.poly { clip-path:polygon(0 0,80% 0,80% 100%,0 100%);
+        background:linear-gradient(to right,#107040 40px,#004488 0%) }
+.hole { clip-path:polygon(evenodd,0 0,80px 0,80px 24px,0 24px,0 0,24px 4px,56px 4px,56px 20px,24px 20px,24px 4px,0 0) }
+.solid { clip-path:polygon(0 0,50% 0,50% 100%,0 100%) }
+</style>
+<div class="repeat"></div><div class="offset"></div><div class="partial"></div>
+<div class="plain"></div><div class="vertical"></div>
+<div class="poly"></div><div class="hole"></div><div class="solid"></div>
+<script>
+addEventListener('load',()=>{
+    let frames=0;
+    requestAnimationFrame(function tick(){
+        if (++frames<24) return requestAnimationFrame(tick);
+        const hole=document.querySelector('.hole'), rect=hole.getBoundingClientRect();
+        if (document.elementFromPoint(rect.x+40,rect.y+12)===hole ||
+            document.elementFromPoint(rect.x+8,rect.y+12)!==hole) {
+            document.title='Ready hit-test failure'; return;
+        }
+        document.title='Ready '+[...document.querySelectorAll('div')].map(e=>{
+            const s=getComputedStyle(e);
+            return [s.maskSize,s.maskRepeat,s.backgroundImage.startsWith('url')].join('/');
+        }).join(' ');
+    });
+});
+</script>

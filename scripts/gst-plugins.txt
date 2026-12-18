@@ -1,0 +1,17 @@
+# Playback, Servo sources and media type detection
+coreelements app playback typefindfunctions autodetect autoconvert
+# Containers and adaptive streaming
+isomp4 matroska ogg avi flv mpegtsdemux mpegpsdemux asf wavparse aiff
+adaptivedemux2 dash hls soup curl icydemux id3demux apetag
+# Audio, video, parsers and software fallback
+audioparsers videoparsersbad opusparse ivfparse jpegformat codecalpha
+libav dav1d vpx openh264 theora vorbis opus flac mpg123 alaw mulaw
+png jpeg gif
+# Windows hardware, presentation and video conversion
+d3d11 d3d12 mediafoundation nvcodec opengl videoconvertscale videorate
+videofilter videocrop deinterlace overlaycomposition compositor alpha
+audioconvert audioresample audiorate audiomixer volume audiofx soundtouch
+wasapi wasapi2 directsound
+# Captions and real-time media
+subparse pango dwrite closedcaption webrtc webrtcdsp nice dtls srtp
+rtp rtpmanager sctp udp tcp

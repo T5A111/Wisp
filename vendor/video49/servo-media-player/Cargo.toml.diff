@@ -1,0 +1,10 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -10,6 +10,7 @@
+ path = "lib.rs"
+ 
+ [dependencies]
++gstreamer = "0.25"
+ malloc_size_of = { package = "servo-malloc-size-of", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+ malloc_size_of_derive = "0.1"
+ serde = { version = "1", features = ["derive"] }

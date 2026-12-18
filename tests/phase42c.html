@@ -5,6 +5,15 @@ body{margin:0;background:#141414;color:#37a879;display:flex;flex-wrap:wrap}
 body>*{width:33.333333vw;height:33.333333vh}
 picture img{width:100%;height:100%}
 #mask{background:currentColor;mask-image:linear-gradient(to right,black 50%,transparent 50%)}
+@font-face{font-family:WispGlyph;src:url(data:font/woff2,WOFFDATA) format('woff2')}
+#glyph{position:absolute;left:0;top:0;width:auto;height:auto;font:48px/1 WispGlyph,monospace;color:white;background:black}
+#vertical{position:absolute;top:0;right:0;width:40px;height:40px;background:red;mask-image:linear-gradient(to bottom,transparent 50%,black 50%)}
+#stroke,#fixed{position:absolute;top:0;width:40px;height:40px}
+#stroke{right:48px;color:rgb(60,90,200)}
+#fixed{right:96px}
+#urlmask,#localmask{position:absolute;top:0;width:40px;height:40px}
+#urlmask{right:144px;background-color:#1234ab}
+#localmask{right:192px}
 </style>
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" preserveAspectRatio="none"><path fill="#37a879" d="M0 0H24V24H0Z"/></svg>
 <svg fill="currentColor"><path d="M0 0H2000V2000H0Z"/></svg>
@@ -15,9 +24,14 @@ picture img{width:100%;height:100%}
 <img src="data:image/webp,WEBP">
 <img src="data:image/avif,AVIF">
 <picture><source type="image/avif" srcset="data:image/avif,AVIF"><img src="data:image/webp,WEBP"></picture>
+<span id="glyph">P</span><div id="vertical"></div>
+<svg id="stroke" viewBox="0 0 40 40"><path stroke="currentColor" stroke-width="12" d="M0 20H40"/></svg>
+<svg id="fixed" color="#ab42cc" fill="currentColor" viewBox="0 0 40 40"><rect width="40" height="40"/></svg>
+<span id="urlmask" style="mask-image:url('data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2240%22 height=%2240%22%3E%3Crect width=%2220%22 height=%2240%22/%3E%3C/svg%3E')"></span>
+<svg id="localmask" viewBox="0 0 40 40"><defs><mask id="half"><rect width="20" height="40" fill="white"/></mask></defs><rect width="40" height="40" mask="url(#half)" fill="#1234ab"/></svg>
 <script>
 window.onload=()=>requestAnimationFrame(()=>{
-    document.querySelector('#dynamic').innerHTML='<path fill="#37a879" d="M0 0H2000V2000H0Z"/>';
+    document.querySelector('#dynamic').innerHTML='<path fill="currentColor" d="M0 0H2000V2000H0Z"/>';
     document.title='Ready '+[...document.images].map(i=>i.naturalWidth).join(',')+' '+document.images[3].currentSrc.slice(0,15)+' '+new XMLSerializer().serializeToString(document.querySelector('svg')).split('>')[0];
 });
 </script>

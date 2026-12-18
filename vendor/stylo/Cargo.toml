@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["style"]
+default-members = ["style"]
+
+[workspace.package]
+version = "0.26.0"
+
+[workspace.dependencies]
+# in-repo dependencies (separately versioned)
+selectors       = { version = "0.44.0", git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+servo_arc       = { version = "0.7.0",  git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+to_shmem        = { version = "0.9.0",  git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846", features = ["servo"] }
+to_shmem_derive = { version = "0.3.0",  git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+
+# in-repo dependencies (main version)
+malloc_size_of  = { version = "0.26.0", git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846", package = "stylo_malloc_size_of", features = ["servo"] }
+static_prefs    = { version = "0.26.0", git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846", package = "stylo_static_prefs" }
+stylo_atoms     = { version = "0.26.0", git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+dom             = { version = "0.26.0", git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846", package = "stylo_dom" }
+style_traits    = { version = "0.26.0", git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846", features = ["servo"], package = "stylo_traits"}
+style_derive    = { version = "0.26.0", git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846", package = "stylo_derive"}
+
+# Note: external dependencies not specified here because this file isn’t synchronized with Gecko

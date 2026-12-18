@@ -1,0 +1,14 @@
+/* Servo shares user sheets across documents. Require GitHub's homepage
+   metadata and logged-out hero structure. Never override inline opacity,
+   dialogs, hidden subtrees, or controls. */
+html:has(> head > :is(meta[property="og:url"][content="https://github.com/"],
+                      meta[property="og:url"][content="https://github.com"],
+                      link[rel="canonical"][href="https://github.com/"]))
+  > body.logged-out main.font-mktg
+  [class^="Intro__content__"]:has(> [class^="Intro__header__"] h1):not(
+    [style*="opacity" i], [hidden], [inert], [aria-hidden="true"], [role="dialog"], [aria-modal="true"],
+    :is([hidden], [inert], [aria-hidden="true"], dialog, [role="dialog"], [aria-modal="true"]) *,
+    :has(input[type="password"], dialog, [role="dialog"], [aria-modal="true"])
+  ) {
+    opacity: 1 !important;
+}

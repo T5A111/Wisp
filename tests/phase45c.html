@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sprite positioning</title>
+<style>
+/* 40x40 PNG, four 20px squares: red/green above blue/yellow. */
+body { margin:24px; display:grid; grid-template-columns:repeat(4,64px);
+       grid-auto-rows:64px; background:white }
+div { width:20px; height:20px; background:no-repeat
+  url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAIAAAADnC86AAAAQUlEQVR4nO3NMQ0AIAwAsElAChI4EIQMZOEEIxx42Lsm/Ru397S2RlqIxWKxWCwWF4pj7rR3Ik0sFovFYrG4UPwBya0TWowcBdMAAAAASUVORK5CYII=) }
+.area { width:48px; height:48px; background-position:center }
+.across { background-repeat:round no-repeat; background-size:34px auto }
+.down { background-repeat:no-repeat round; background-size:auto 34px }
+.bottom { background-repeat:round no-repeat; background-size:30px auto; background-position:left bottom }
+.right { background-repeat:no-repeat round; background-size:auto 30px; background-position:right top }
+.landscape { background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20' viewBox='0 0 40 20'%3E%3Cpath fill='%23df3030' d='M0 0H20V20H0Z'/%3E%3Cpath fill='%23107040' d='M20 0H40V20H20Z'/%3E%3C/svg%3E");
+  background-repeat:round no-repeat; background-position:left bottom }
+.portrait { background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='40' viewBox='0 0 20 40'%3E%3Cpath fill='%23df3030' d='M0 0H20V20H0Z'/%3E%3Cpath fill='%23107040' d='M0 20H20V40H0Z'/%3E%3C/svg%3E");
+  background-repeat:no-repeat round; background-position:right top }
+</style>
+<div></div>
+<div style="background-position:-20px 0"></div>
+<div style="background-position:0 100%"></div>
+<div style="background-position:calc(100% + 0px) bottom;background-size:200% auto"></div>
+<div class="area across"></div><div class="area down"></div>
+<div class="area bottom"></div><div class="area right"></div>
+<div class="area across" style="background-size:34px 16px"></div>
+<div class="area" style="background-size:34px 30px;background-repeat:round"></div>
+<div style="padding:8px;background-origin:content-box;background-clip:content-box;background-position:right bottom"></div>
+<div style="width:10px;height:10px;background-size:auto 20px;background-position:-10px -10px"></div>
+<div class="area landscape"></div><div class="area portrait"></div>
+<script>
+addEventListener('load',()=>{
+    let n=0;
+    requestAnimationFrame(function tick(){
+        if (++n<16) requestAnimationFrame(tick);
+        else document.title='Ready';
+    });
+});
+</script>

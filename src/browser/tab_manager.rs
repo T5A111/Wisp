@@ -8,6 +8,7 @@ use winit::event_loop::EventLoopProxy;
 pub const SPACES: [&str; 3] = ["個人", "工作", "娛樂"];
 enum TabEngineBackend {
     Servo(WebView),
+    NativeDrm(WebView), // hidden Servo return context, never the native controller
     Hibernated,
 }
 pub struct Tab {
@@ -28,9 +29,31 @@ pub struct Tab {
 impl Tab {
     pub fn live(&self) -> Option<&WebView> {
         match &self.backend {
-            TabEngineBackend::Servo(v) => Some(v),
+            TabEngineBackend::Servo(v) | TabEngineBackend::NativeDrm(v) => Some(v),
             TabEngineBackend::Hibernated => None,
         }
+    }
+    pub fn native(&self) -> bool {
+        matches!(self.backend, TabEngineBackend::NativeDrm(_))
+    }
+    pub fn enter_native(&mut self, url: Url) {
+        debug_assert!(crate::engine::router::eligible(&url));
+        if !self.native() {
+            let Some(view) = self.live().cloned() else {
+                return;
+            };
+            self.cancel();
+            view.set_focused(false);
+            view.hide();
+            media_policy::background(&view);
+            self.backend = TabEngineBackend::NativeDrm(view);
+            self.pending_url = None;
+            self.restore = None;
+            self.home = false;
+            self.icon = None;
+        }
+        self.title = url.host_str().unwrap_or_default().into();
+        self.url = url;
     }
     fn cancel(&mut self) {
         self.generation += 1;
@@ -76,6 +99,9 @@ pub struct Closed {
     pub index: usize,
 }
 pub struct Tabs {
+    pub downloads: super::downloads::Downloads,
+    pub drm: std::rc::Rc<std::cell::Cell<bool>>,
+    pub filter: std::rc::Rc<crate::engine::net_interceptor::Filter>,
     pub space: usize,
     pub last: [u64; 3],
     pub collapsed: [std::collections::HashSet<String>; SPACES.len()],
@@ -98,6 +124,11 @@ impl Tabs {
             .unwrap_or(300)
             .clamp(1, 86400);
         Ok(Self {
+            downloads: Default::default(),
+            drm: std::rc::Rc::new(std::cell::Cell::new(db.option("drm").unwrap_or(1) != 0)),
+            filter: std::rc::Rc::new(crate::engine::net_interceptor::Filter::load(
+                db.option("block").unwrap_or(1) != 0,
+            )),
             items: vec![],
             space: 0,
             last: [0; 3],
@@ -110,9 +141,13 @@ impl Tabs {
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_time()
+                .enable_io()
                 .build()?,
             proxy,
         })
+    }
+    pub fn download(&mut self, url: Url) {
+        self.downloads.start(&self.runtime, url);
     }
     pub fn index(&self, id: u64) -> usize {
         self.items
@@ -259,7 +294,9 @@ impl Tabs {
             media_policy::background(v);
             v.set_focused(false);
             v.hide();
-            self.arm(old, self.delay);
+            if !self.items[old].native() {
+                self.arm(old, self.delay);
+            }
         }
         self.active = id;
         self.space = self.current().space;
@@ -279,6 +316,9 @@ impl Tabs {
             self.db.forget(id);
         }
         let v = t.live().unwrap();
+        if t.native() {
+            return v.clone();
+        }
         if returning {
             media_policy::foreground(v);
         }
@@ -307,6 +347,14 @@ impl Tabs {
     pub fn navigate(&mut self, url: Url) {
         let i = self.index(self.active);
         let tab = &mut self.items[i];
+        if tab.native() {
+            let view = tab.live().unwrap().clone();
+            tab.url = view
+                .url()
+                .unwrap_or_else(|| Url::parse("about:blank").unwrap());
+            view.show();
+            tab.backend = TabEngineBackend::Servo(view);
+        }
         tab.restore = None;
         tab.home = false;
         let view = tab.live().unwrap();
@@ -321,6 +369,9 @@ impl Tabs {
     pub fn changed(&mut self, id: WebViewId, complete: bool) {
         let Some(i) = self.find(id) else { return };
         let t = &mut self.items[i];
+        if t.native() {
+            return;
+        }
         let navigated = t.refresh();
         if t.id != self.active && (complete || navigated) {
             media_policy::background(t.live().unwrap());

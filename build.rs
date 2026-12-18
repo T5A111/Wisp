@@ -5,7 +5,45 @@ use resvg::{
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    #[cfg(feature = "video-interop-test")]
+    if env::var("TARGET").unwrap().ends_with("-windows-msvc") {
+        let root = "GSTREAMER_1_0_ROOT_MSVC_X86_64";
+        println!("cargo:rerun-if-env-changed={root}");
+        println!("cargo:rerun-if-changed=tests/video_interop.c");
+        let sdk = PathBuf::from(env::var_os(root).expect("Run scripts/dev-env.ps1 first"));
+        cc::Build::new()
+            .compiler("clang-cl.exe")
+            .include(sdk.join("lib/gstreamer-1.0/include"))
+            .include(sdk.join("include/orc-0.4"))
+            .include(sdk.join("include/gstreamer-1.0"))
+            .include(sdk.join("include/glib-2.0"))
+            .include(sdk.join("lib/glib-2.0/include"))
+            .file("tests/video_interop.c")
+            .compile("wisp_video_probe");
+        println!(
+            "cargo:rustc-link-search=native={}",
+            sdk.join("lib").display()
+        );
+        for lib in [
+            "gstapp-1.0",
+            "gstvideo-1.0",
+            "gstd3d11-1.0",
+            "gstreamer-1.0",
+            "glib-2.0",
+            "opengl32",
+        ] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
     println!("cargo:rerun-if-changed=assets");
+    // GStreamer's Windows scanner command includes the ANSI executable
+    // path and expects UTF-8, including when Wisp lives under a CJK path.
+    if env::var("TARGET").unwrap().ends_with("-windows-msvc") {
+        let manifest =
+            PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("assets/wisp.manifest");
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    }
     let sources = [
         ("Layout", "assets/line/layout.svg"),
         ("Back", "assets/line/back.svg"),
@@ -14,6 +52,7 @@ fn main() {
         ("Star", "assets/line/star.svg"),
         ("Saved", "assets/line/saved.svg"),
         ("Books", "assets/line/books.svg"),
+        ("Download", "assets/line/download.svg"),
         ("Fold", "assets/line/fold.svg"),
         ("Unfold", "assets/line/unfold.svg"),
         ("Close", "assets/line/close.svg"),

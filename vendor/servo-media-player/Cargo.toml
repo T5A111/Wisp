@@ -1,0 +1,18 @@
+[package]
+name = "servo-media-player"
+version = "0.9.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "servo_media_player"
+path = "lib.rs"
+
+[dependencies]
+malloc_size_of = { package = "servo-malloc-size-of", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+malloc_size_of_derive = "0.1"
+serde = { version = "1", features = ["derive"] }
+servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-streams = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-traits = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }

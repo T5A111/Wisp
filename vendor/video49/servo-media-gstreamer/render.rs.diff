@@ -1,0 +1,49 @@
+--- a/render.rs
++++ b/render.rs
+@@ -112,6 +112,20 @@
+     render: Option<platform::Render>,
+ }
+ 
++// Keep an on-demand readback for canvas snapshots without mapping every displayed frame.
++#[derive(MallocSizeOf)]
++struct Snapshot(#[ignore_malloc_size_of = "GStreamer"] gstreamer::Sample);
++
++impl Buffer for Snapshot {
++    fn to_vec(&self) -> Option<VideoFrameData> {
++        let info = gstreamer_video::VideoInfo::from_caps(self.0.caps()?).ok()?;
++        let frame = gstreamer_video::VideoFrame::from_buffer_readable(self.0.buffer_owned()?, &info).ok()?;
++        let row_bytes = info.width() as usize * 4;
++        let stride = usize::try_from(*frame.plane_stride().first()?).ok().filter(|s| *s >= row_bytes)?;
++        GStreamerBuffer { frame, stride, row_bytes }.to_vec()
++    }
++}
++
+ impl GStreamerRender {
+     pub fn new(gl_context: Box<dyn PlayerGLContext>) -> Self {
+         GStreamerRender {
+@@ -134,6 +148,11 @@
+             let buffer = sample.buffer_owned()?;
+             let caps = sample.caps()?;
+             let info = gstreamer_video::VideoInfo::from_caps(caps).ok()?;
++            if caps.features(0).is_some_and(|f| f.contains("memory:D3D11Memory")) &&
++                info.format() == gstreamer_video::VideoFormat::Bgra {
++                return Some(VideoFrame::deferred(info.width() as i32, info.height() as i32,
++                    sample.clone(), Arc::new(Snapshot(sample))));
++            }
+             let frame = gstreamer_video::VideoFrame::from_buffer_readable(buffer, &info).ok()?;
+             let row_bytes = info.width() as usize * 4; // BGRA => 4
+             // This comes from the mapped frame, that respects GstVideoMeta.
+@@ -159,6 +178,13 @@
+         &self,
+         pipeline: &gstreamer::Element,
+     ) -> Result<gstreamer_app::AppSink, PlayerError> {
++        if self.render.is_none() && std::env::var_os("WISP_VIDEO49").is_some() &&
++            let Ok(bin) = gstreamer::parse::bin_from_description(
++                "d3d11upload ! d3d11convert ! video/x-raw(memory:D3D11Memory),format=BGRA,pixel-aspect-ratio=1/1 ! appsink name=wisp_frames max-buffers=2 enable-last-sample=false wait-on-eos=false", true) &&
++            let Some(sink) = bin.by_name("wisp_frames").and_then(|e| e.downcast::<gstreamer_app::AppSink>().ok()) {
++            pipeline.set_property("video-sink", &bin);
++            return Ok(sink);
++        }
+         let appsink = gstreamer::ElementFactory::make("appsink")
+             .build()
+             .map_err(|error| PlayerError::Backend(format!("appsink creation failed: {error:?}")))?

@@ -12,6 +12,8 @@ use winit::window::Window;
 
 #[derive(Debug)]
 pub enum Event {
+    Route(WebViewId, url::Url),
+    Native(u64, url::Url),
     Wake,
     Created,
     Context(WebViewId, Option<url::Url>, Option<url::Url>),
@@ -63,13 +65,21 @@ pub struct Delegate {
     pub main_dirty: Cell<bool>,
     pub side_dirty: Cell<bool>,
     pub secondary: Cell<Option<WebViewId>>,
+    pub drm: std::rc::Rc<Cell<bool>>,
+    pub filter: std::rc::Rc<super::net_interceptor::Filter>,
     pub primary: Weak<libservo::OffscreenRenderingContext>,
     pub active: Cell<Option<WebViewId>>,
     pub pending: Weak<RefCell<Vec<WebView>>>,
 
     pub window: Weak<Window>,
     pub waker: Waker,
-    pub ime: std::cell::Cell<Option<(libservo::EmbedderControlId, libservo::DeviceIntRect)>>,
+    pub ime: std::cell::Cell<
+        Option<(
+            WebViewId,
+            libservo::EmbedderControlId,
+            libservo::DeviceIntRect,
+        )>,
+    >,
 }
 
 impl ServoDelegate for Delegate {
@@ -82,10 +92,57 @@ impl ServoDelegate for Delegate {
 }
 
 impl WebViewDelegate for Delegate {
-    #[cfg(test)]
-    fn load_web_resource(&self, _: WebView, load: libservo::WebResourceLoad) {
+    fn load_web_resource(&self, view: WebView, load: libservo::WebResourceLoad) {
+        let request = load.request();
+        // Only top-level GETs can cross engines. Never replay a form body,
+        // frame load or subresource as a top-level navigation.
+        if self.drm.get()
+            && request.is_for_main_frame
+            && request.method.as_str() == "GET"
+            && self.active.get() == Some(view.id())
+            && super::router::eligible(request.url.as_url())
+        {
+            let url = request.url.as_url().clone();
+            if self
+                .waker
+                .proxy
+                .send_event(Event::Route(view.id(), url.clone()))
+                .is_ok()
+            {
+                load.intercept(libservo::WebResourceResponse::new(url))
+                    .cancel();
+                return;
+            }
+        }
+        if !request.is_for_main_frame
+            && self.filter.enabled.get()
+            && let Some(site) = view.url()
+            && self.filter.blocks(
+                &site,
+                request.referrer_url.as_ref().map_or(&site, |u| u.as_url()),
+                request.url.as_url(),
+                &request.destination,
+                request.method.as_str(),
+            )
+        {
+            let response = libservo::WebResourceResponse::new(request.url.as_url().clone());
+            load.intercept(response).cancel();
+            return;
+        }
+        #[cfg(test)]
+        // Test-only control group: suppress video bytes, keeping page scripts,
+        // layout, and other requests on their ordinary paths.
+        if load.request().destination == content_security_policy::Destination::Video
+            && std::env::var_os("WISP_TEST_NO_VIDEO46").is_some()
+        {
+            let response = libservo::WebResourceResponse::new(load.request().url.as_url().clone());
+            load.intercept(response).cancel();
+            println!("Media46 video request cancelled");
+            return;
+        }
         // Observe only the public test sites. Drop the responder immediately
         // to continue the original request without retaining URLs or headers.
+        #[cfg(test)]
         if std::env::var_os("WISP_TEST_SITE").is_some() {
             let request = load.request();
             if let Some(host) = request.url.host_str()
@@ -150,12 +207,17 @@ impl WebViewDelegate for Delegate {
             ));
         }
         if let libservo::EmbedderControl::InputMethod(input) = control {
-            self.ime.set(Some((input.id(), input.position())));
+            self.ime
+                .set(Some((view.id(), input.id(), input.position())));
             self.notify_new_frame_ready(view);
         }
     }
     fn hide_embedder_control(&self, view: WebView, id: libservo::EmbedderControlId) {
-        if self.ime.get().is_some_and(|(active, _)| active == id) {
+        if self
+            .ime
+            .get()
+            .is_some_and(|(owner, active, _)| owner == view.id() && active == id)
+        {
             self.ime.set(None);
             self.notify_new_frame_ready(view);
         }

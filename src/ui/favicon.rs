@@ -1,5 +1,41 @@
 use egui::{ColorImage, Context, TextureHandle};
 use libservo::{PixelFormat, WebView};
+use std::rc::Rc;
+use url::{Origin, Url};
+
+pub struct IconCache(quick_cache::unsync::Cache<Origin, Favicon>);
+
+impl Default for IconCache {
+    fn default() -> Self {
+        Self(quick_cache::unsync::Cache::new(128))
+    }
+}
+
+impl IconCache {
+    pub fn get(&self, url: &Url) -> Option<&Favicon> {
+        self.0.get(&url.origin())
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn upload(&mut self, ctx: &Context, url: &Url, bytes: Rc<[u8]>, color: bool) -> Favicon {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Favicon::new(ctx, bytes, color);
+        }
+        let origin = url.origin();
+        // A page can change its favicon (e.g. unread count) without navigating.
+        if let Some(icon) = self.0.get(&origin)
+            && icon.rgba == bytes
+        {
+            return icon.clone();
+        }
+        let icon = Favicon::new(ctx, bytes, color);
+        self.0.insert(origin, icon.clone());
+        icon
+    }
+}
 
 pub fn pixels(view: &WebView) -> Option<Vec<u8>> {
     let icon = view.favicon()?;
@@ -14,6 +50,11 @@ pub fn pixels(view: &WebView) -> Option<Vec<u8>> {
         PixelFormat::RGBA8 | PixelFormat::BGRA8 => 4,
     };
     let data = icon.data().get(..size[0] * size[1] * channels)?;
+    if matches!(icon.format, PixelFormat::RGBA8) {
+        let bitmap =
+            image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(icon.width, icon.height, data)?;
+        return from_servo(&bitmap);
+    }
     let mut pixels = Vec::with_capacity(size[0] * size[1] * 4);
     for bytes in data.chunks_exact(channels) {
         let [r, g, b, a] = match bytes {
@@ -27,21 +68,76 @@ pub fn pixels(view: &WebView) -> Option<Vec<u8>> {
         pixels.extend([r, g, b, a]);
     }
     let bitmap = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, pixels)?;
-    let rgba = thumbnail(&bitmap);
+    from_servo(&bitmap)
+}
+
+fn from_servo(img: &impl image::GenericImageView<Pixel = image::Rgba<u8>>) -> Option<Vec<u8>> {
+    // Servo delivers premultiplied pixels. Filter in that space, then convert
+    // only the 32x32 result to straight alpha for SQLite and egui.
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let longest = u64::from(w.max(h));
+    let fit = |v: u32| ((u64::from(v) * 32 + longest / 2) / longest).max(1) as u32;
+    let (x, y) = (fit(w), fit(h));
+    let scaled = image::imageops::resize(img, x, y, image::imageops::FilterType::Triangle);
+    let mut rgba = if x == y {
+        scaled.into_raw()
+    } else {
+        let mut canvas = image::RgbaImage::new(32, 32);
+        image::imageops::replace(
+            &mut canvas,
+            &scaled,
+            i64::from((32 - x) / 2),
+            i64::from((32 - y) / 2),
+        );
+        canvas.into_raw()
+    };
+    for [r, g, b, a] in rgba.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(*a);
+        if alpha != 0 && alpha != 255 {
+            for c in [r, g, b] {
+                *c = ((u16::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
     usable(&rgba).then_some(rgba)
+}
+
+#[test]
+fn rectangular_icons_preserve_shape_and_alpha() {
+    for (w, h, x, y) in [(64, 32, 0, 8), (16, 32, 8, 0)] {
+        let pixels = thumbnail(image::RgbaImage::from_pixel(
+            w,
+            h,
+            image::Rgba([255, 0, 0, 128]),
+        ))
+        .unwrap();
+        for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+            let inside = (x..32 - x).contains(&(i % 32)) && (y..32 - y).contains(&(i / 32));
+            assert_eq!(pixel, if inside { &[255, 0, 0, 128] } else { &[0; 4] });
+        }
+    }
 }
 
 pub fn usable(rgba: &[u8]) -> bool {
     rgba.len() == 32 * 32 * 4 && rgba.as_chunks::<4>().0.iter().any(|p| p[3] >= 16)
 }
 
-pub fn thumbnail(img: &image::RgbaImage) -> Vec<u8> {
-    image::imageops::resize(img, 32, 32, image::imageops::FilterType::Triangle).into_raw()
+pub fn thumbnail(mut bitmap: image::RgbaImage) -> Option<Vec<u8>> {
+    for pixel in bitmap.pixels_mut() {
+        let a = u16::from(pixel[3]);
+        for c in &mut pixel.0[..3] {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+    from_servo(&bitmap)
 }
 
 #[derive(Clone)]
 pub struct Favicon {
-    pub rgba: Vec<u8>,
+    pub rgba: Rc<[u8]>,
     pub texture: TextureHandle,
     backing: Option<egui::Color32>,
 }
@@ -51,10 +147,10 @@ impl Favicon {
             .filter(|color| (color.r() > 128) == (ink.r() > 128))
     }
 
-    pub fn new(ctx: &Context, rgba: Vec<u8>, color: bool) -> Self {
-        let mut display = rgba.clone();
+    fn new(ctx: &Context, rgba: Rc<[u8]>, color: bool) -> Self {
+        let mut display = std::borrow::Cow::Borrowed(rgba.as_ref());
         if !color {
-            for p in display.as_chunks_mut::<4>().0 {
+            for p in display.to_mut().as_chunks_mut::<4>().0 {
                 let gray = ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32) >> 8) as u8;
                 p[..3].fill(gray);
             }

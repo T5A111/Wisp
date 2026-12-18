@@ -42,7 +42,31 @@ struct Secondary {
     ratio: f32,
     focused: bool,
 }
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct LoopStats {
+    calls: u64,
+    total_us: u128,
+    max_us: u128,
+    over_50ms: u64,
+}
+
+#[cfg(test)]
+impl LoopStats {
+    fn record(cell: &std::cell::Cell<Self>, start: Instant) {
+        let us = start.elapsed().as_micros();
+        let mut s = cell.get();
+        s.calls += 1;
+        s.total_us += us;
+        s.max_us = s.max_us.max(us);
+        s.over_50ms += u64::from(us >= 50_000);
+        cell.set(s);
+    }
+}
+
 pub struct ServoHost {
+    native: Option<super::drm_host::DrmHost>,
+    mount_token: u64,
     secondary: Option<Secondary>,
     capture_side: bool,
     skip_release: bool,
@@ -65,6 +89,10 @@ pub struct ServoHost {
     site_content: Rc<libservo::UserContentManager>,
     #[cfg(test)]
     page_paints: usize,
+    #[cfg(test)]
+    pump_stats: std::cell::Cell<LoopStats>,
+    #[cfg(test)]
+    draw_stats: std::cell::Cell<LoopStats>,
     servo: Servo,
     context: Rc<WindowRenderingContext>,
     window: Rc<Window>,
@@ -100,6 +128,21 @@ impl ServoHost {
         context
             .make_current()
             .map_err(|e| format!("Cannot activate GL context: {e:?}"))?;
+        #[cfg(test)]
+        if std::env::var_os("WISP_TEST_GPU46").is_some() {
+            use egui_glow::glow::{HasContext, RENDERER, VENDOR, VERSION};
+            let gl = context.glow_gl_api();
+            // SAFETY: make_current succeeded on this event thread. The surfman
+            // context stays alive and current for all three GL string queries.
+            unsafe {
+                println!(
+                    "GPU vendor={} renderer={} version={}",
+                    gl.get_parameter_string(VENDOR),
+                    gl.get_parameter_string(RENDERER),
+                    gl.get_parameter_string(VERSION)
+                );
+            }
+        }
         let mut chrome = Chrome::new(events, &window, &context);
         let proxy = waker.proxy.clone();
         chrome
@@ -128,6 +171,8 @@ impl ServoHost {
         chrome.engine = tabs.db.option("engine").unwrap_or(0).min(2) as usize;
         chrome.bookmarks = tabs.db.list(false)?;
         let delegate = Rc::new(Delegate {
+            drm: tabs.drm.clone(),
+            filter: tabs.filter.clone(),
             main_dirty: true.into(),
             side_dirty: false.into(),
             primary: Rc::downgrade(&content),
@@ -139,20 +184,41 @@ impl ServoHost {
             window: Rc::downgrade(&window),
             waker: waker.clone(),
         });
-        let builder = ServoBuilder::default();
-        // GitHub stalled during teardown with this experimental Servo preference.
-        // Limit the opt-in to the desktop test harness until shutdown is reliable.
+        // Servo counts cache entries, not bytes. Allow tuning for image-heavy
+        // sessions without silently persisting browsing data across launches.
+        let prefs = libservo::Preferences::default();
         #[cfg(test)]
-        let builder = if std::env::var_os("WISP_TEST_OBSERVER").is_some()
-            || std::env::var_os("WISP_TEST_SITE_OBSERVER").is_some()
-        {
-            builder.preferences(libservo::Preferences {
-                dom_intersection_observer_enabled: true,
-                ..Default::default()
-            })
-        } else {
-            builder
+        let fallback = std::env::var_os("WISP_TEST_FALLBACK").is_some();
+        #[cfg(not(test))]
+        let fallback = false;
+        let prefs = libservo::Preferences {
+            // Keep font loading, shaping and intrinsic Grid/Flex measurements
+            // in Servo, including fonts registered after the initial layout.
+            user_agent: std::env::var("WISP_USER_AGENT")
+                .ok()
+                .filter(|s| {
+                    !s.trim().is_empty()
+                        && s.len() <= 512
+                        && s.bytes().all(|b| (32..127).contains(&b))
+                })
+                .unwrap_or_else(|| prefs.user_agent.clone()),
+            dom_fontface_enabled: true,
+            // Prefer Servo's geometry and observer lifecycle in every realm.
+            // Keep the previous script implementation for comparison tests.
+            dom_intersection_observer_enabled: !fallback,
+            layout_css_font_variations_enabled: true,
+            layout_css_aspect_ratio_enabled: true,
+            layout_css_container_queries_enabled: true,
+            network_http_cache_size: std::env::var("WISP_HTTP_CACHE_ENTRIES")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|n| (128..=16384).contains(n))
+                .unwrap_or(prefs.network_http_cache_size),
+            network_http_disk_cache_enabled: std::env::var("WISP_SESSION_DISK_CACHE").as_deref()
+                == Ok("1"),
+            ..prefs
         };
+        let builder = ServoBuilder::default().preferences(prefs);
         let servo = builder.event_loop_waker(Box::new(waker)).build();
         servo.set_delegate(delegate.clone());
         let site_content = Rc::new(libservo::UserContentManager::new(&servo));
@@ -160,22 +226,86 @@ impl ServoHost {
         if std::env::var_os("WISP_TEST_SITE").is_some() {
             site_content.add_script(Rc::new(include_str!("../../tests/site_probe.js").into()));
         }
-        if !(cfg!(test) && std::env::var_os("WISP_TEST_BASELINE").is_some()) {
+        #[cfg(test)]
+        let skip = if std::env::var_os("WISP_TEST_BASELINE").is_some() {
+            "all".to_owned()
+        } else {
+            std::env::var("WISP_TEST_SKIP_SCRIPT").unwrap_or_default()
+        };
+        #[cfg(test)]
+        let enabled = |name: &str| skip != "all" && skip != name;
+        #[cfg(not(test))]
+        let enabled = |_: &str| true;
+        #[cfg(test)]
+        println!(
+            "Scripts native_io={} visibility={} svg={} containers={} animations={}",
+            !fallback,
+            enabled("visibility"),
+            enabled("svg"),
+            enabled("containers"),
+            enabled("animations")
+        );
+        if let Some(path) = std::env::var_os("WISP_USER_SCRIPT").map(std::path::PathBuf::from)
+            && path.is_absolute()
+            && path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= 1_048_576)
+            && let Ok(script) = std::fs::read_to_string(path)
+        {
+            site_content.add_script(Rc::new(script.into()));
+        }
+        if enabled("visibility") {
             site_content.add_script(Rc::new(include_str!("visibility.js").into()));
         }
+        #[cfg(test)]
+        if fallback {
+            site_content.add_script(Rc::new(
+                include_str!("../../tests/observer_fallback.js").into(),
+            ));
+        }
+        if enabled("svg") {
+            site_content.add_script(Rc::new(include_str!("svg_color.js").into()));
+        }
+        if enabled("containers") {
+            site_content.add_script(Rc::new(include_str!("media_containers.js").into()));
+        }
+        if enabled("animations") {
+            // Keep the polyfill's timeline dormant until a page accesses
+            // animate(). The installer stays local to this document.
+            site_content.add_script(Rc::new(
+                concat!(
+                    "(() => {\n",
+                    include_str!("animations.js"),
+                    "\nfunction installWispAnimations() {\n",
+                    include_str!("../../vendor/web-animations-js/web-animations.min.js"),
+                    "\n}\n})();"
+                )
+                .into(),
+            ));
+        }
+        let native = tabs.drm.get() && super::router::eligible(&url);
         let view = WebViewBuilder::new(&servo, content.clone())
             .user_content_manager(site_content.clone())
-            .url(url.clone())
+            .url(if native {
+                Url::parse("about:blank")?
+            } else {
+                url.clone()
+            })
             .hidpi_scale_factor(Scale::new(window.scale_factor() as f32))
             .delegate(delegate.clone())
             .build();
-        tabs.active = tabs.insert(view.clone(), url);
+        tabs.active = tabs.insert(view.clone(), url.clone());
+        if native {
+            tabs.items[0].enter_native(url);
+        }
         tabs.items[0].home = home;
         delegate.active.set(Some(view.id()));
-        view.set_focused(window.has_focus());
+        view.set_focused(!native && window.has_focus());
         servo.spin_event_loop();
         window.request_redraw();
         Ok(Self {
+            native: None,
+            mount_token: 0,
             secondary: None,
             capture_side: false,
             skip_release: false,
@@ -196,6 +326,10 @@ impl ServoHost {
             site_content,
             #[cfg(test)]
             page_paints: 0,
+            #[cfg(test)]
+            pump_stats: Default::default(),
+            #[cfg(test)]
+            draw_stats: Default::default(),
             servo,
             context,
             window,
@@ -210,12 +344,38 @@ impl ServoHost {
     }
 
     pub fn pump(&self) {
+        #[cfg(test)]
+        let start = Instant::now();
         self.servo.spin_event_loop();
+        #[cfg(test)]
+        LoopStats::record(&self.pump_stats, start);
+    }
+
+    fn page_input_ready(&self) -> bool {
+        !self.tabs.current().native()
+            && self.window.has_focus()
+            && !self.chrome.editing
+            && !self.chrome.modal()
+            && !self.tabs.current().home
+            && !self.chrome.gui.egui_ctx.egui_wants_keyboard_input()
+    }
+
+    fn focused_ime(&self) -> Option<libservo::DeviceIntRect> {
+        let (owner, _, rect) = self.delegate.ime.get()?;
+        let target = self
+            .secondary
+            .as_ref()
+            .filter(|s| s.focused)
+            .map_or_else(|| self.view.id(), |s| s.view.id());
+        (owner == target && self.page_input_ready()).then_some(rect)
     }
 
     fn sync_focus(&self, focused: bool) {
-        let enabled =
-            focused && !self.chrome.modal() && !self.chrome.editing && !self.tabs.current().home;
+        let enabled = !self.tabs.current().native()
+            && focused
+            && !self.chrome.modal()
+            && !self.chrome.editing
+            && !self.tabs.current().home;
         let right = self.secondary.as_ref().is_some_and(|s| s.focused);
         self.view.set_focused(enabled && !right);
         if let Some(side) = &self.secondary {
@@ -247,8 +407,9 @@ impl ServoHost {
         // Servo's refresh driver normally wakes us on its own. Only step in
         // after a visible animation has missed several normal frame intervals.
         // Do not slide this deadline forward on unrelated input/wake events.
-        let active = (!self.tabs.current().home && self.view.animating())
-            || self.secondary.as_ref().is_some_and(|s| s.view.animating());
+        let active =
+            (!self.tabs.current().native() && !self.tabs.current().home && self.view.animating())
+                || self.secondary.as_ref().is_some_and(|s| s.view.animating());
         if active && self.window.is_minimized() != Some(true) {
             const GAP: std::time::Duration = std::time::Duration::from_millis(50);
             if *self.animation_due.get_or_insert(now + GAP) <= now {
@@ -306,9 +467,16 @@ impl ServoHost {
     }
 
     fn end_pane(&mut self) {
-        if self.secondary.take().is_some() {
+        if let Some(side) = self.secondary.take() {
             self.delegate.secondary.set(None);
-            self.delegate.ime.set(None);
+            if self
+                .delegate
+                .ime
+                .get()
+                .is_some_and(|(owner, _, _)| owner == side.view.id())
+            {
+                self.delegate.ime.set(None);
+            }
             if self.capture == Some(true) {
                 self.capture = Some(false);
             }
@@ -352,8 +520,78 @@ impl ServoHost {
             self.open_tab(Url::parse("about:blank").unwrap(), true);
         }
     }
+    fn route(&mut self, url: Url) {
+        self.native = None;
+        self.chrome.blur();
+        if self.tabs.drm.get() && super::router::eligible(&url) {
+            self.end_pane();
+            self.delegate.ime.set(None);
+            let i = self.tabs.index(self.tabs.active);
+            self.tabs.items[i].enter_native(url);
+            self.sync_native();
+        } else {
+            self.tabs.navigate(url);
+            self.delegate.main_dirty.set(true);
+            self.sync_focus(self.window.has_focus());
+        }
+        self.window.request_redraw();
+    }
+
+    fn sync_native(&mut self) {
+        if !self.tabs.current().native() {
+            self.native = None;
+            return;
+        }
+        if !self.tabs.drm.get() {
+            self.route(self.tabs.current().url.clone());
+            return;
+        }
+        if self.native.is_none() {
+            self.mount_token = self.mount_token.wrapping_add(1);
+            let url = self.tabs.current().url.clone();
+            match super::drm_host::DrmHost::mount(
+                &self.window,
+                &url,
+                self.viewport,
+                self.mount_token,
+                self.delegate.waker.proxy.clone(),
+            ) {
+                Ok(host) => self.native = Some(host),
+                Err(error) => {
+                    eprintln!("Native DRM unavailable, disabling for this session: {error}");
+                    self.tabs.drm.set(false);
+                    self.route(url);
+                    return;
+                }
+            }
+        }
+        if let Some(host) = &mut self.native {
+            host.sync(
+                self.viewport,
+                self.drawable
+                    && !self.occluded
+                    && !self.chrome.modal()
+                    && !self.chrome.editing
+                    && !self.chrome.expanded,
+            );
+        }
+    }
+
     pub fn tab_event(&mut self, event: Event) -> bool {
         match event {
+            Event::Route(id, url) if id == self.view.id() && !self.tabs.current().native() => {
+                self.route(url);
+            }
+            Event::Native(token, url)
+                if self.native.as_ref().is_some_and(|host| host.token == token) =>
+            {
+                if super::router::eligible(&url) && self.tabs.drm.get() {
+                    let i = self.tabs.index(self.tabs.active);
+                    self.tabs.items[i].enter_native(url);
+                } else {
+                    self.route(url);
+                }
+            }
             Event::Context(id, link, image)
                 if id == self.view.id()
                     && self.secondary.as_ref().is_none_or(|s| !s.layout.peek) =>
@@ -372,17 +610,21 @@ impl ServoHost {
             }
             Event::Icon(id) => {
                 if let Some(i) = self.tabs.find(id) {
+                    if self.tabs.items[i].native() {
+                        return false;
+                    }
                     let tab = &mut self.tabs.items[i];
                     let view = tab.live().unwrap();
-                    if let Some(bytes) = crate::ui::favicon::pixels(view) {
-                        let icon = crate::ui::favicon::Favicon::new(
+                    if let Some(url) = view.url()
+                        && let Some(bytes) = crate::ui::favicon::pixels(view)
+                    {
+                        let icon = self.chrome.home.icons.upload(
                             &self.chrome.gui.egui_ctx,
-                            bytes,
+                            &url,
+                            bytes.into(),
                             self.chrome.layout.color_icons,
                         );
-                        if let Some(url) = view.url() {
-                            self.chrome.home.update(&self.tabs.db, &url, &icon);
-                        }
+                        self.chrome.home.update(&self.tabs.db, &url, &icon);
                         tab.icon = Some(icon);
                     }
                 }
@@ -431,6 +673,9 @@ impl ServoHost {
         false
     }
     fn activate(&mut self, id: u64) {
+        if id != self.tabs.active {
+            self.native = None;
+        }
         self.end_pane();
         self.chrome.blur();
         self.capture = None;
@@ -447,7 +692,8 @@ impl ServoHost {
         self.delegate.main_dirty.set(true);
         self.view
             .set_hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32));
-        self.view.set_focused(self.window.has_focus());
+        self.sync_native();
+        self.sync_focus(self.window.has_focus());
 
         self.window.set_title(
             &self
@@ -457,13 +703,21 @@ impl ServoHost {
         );
     }
     fn open_tab(&mut self, url: Url, home: bool) -> u64 {
+        let native = self.tabs.drm.get() && super::router::eligible(&url);
         let v = WebViewBuilder::new(&self.servo, self.content.clone())
             .user_content_manager(self.site_content.clone())
-            .url(url.clone())
+            .url(if native {
+                Url::parse("about:blank").unwrap()
+            } else {
+                url.clone()
+            })
             .delegate(self.delegate.clone())
             .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))
             .build();
-        let id = self.tabs.insert(v, url);
+        let id = self.tabs.insert(v, url.clone());
+        if native {
+            self.tabs.items.last_mut().unwrap().enter_native(url);
+        }
         self.activate(id);
         self.tabs.items.last_mut().unwrap().home = home;
         self.chrome.home.focus = home;
@@ -477,11 +731,21 @@ impl ServoHost {
             Action::OpenUrl(url) => {
                 self.open_tab(url, false);
             }
+            Action::Download(url) => {
+                self.tabs.download(url);
+                self.chrome.act(Action::Downloads, &self.view);
+            }
             Action::CopyLink(url) => self
                 .chrome
                 .gui
                 .egui_winit
                 .set_clipboard_text(url.to_string()),
+            Action::Pane(url, _)
+                if self.tabs.current().native()
+                    || (self.tabs.drm.get() && super::router::eligible(&url)) =>
+            {
+                self.open_tab(url, false);
+            }
             Action::Pane(url, peek) => self.pane(url, peek),
             Action::Ratio(r) => {
                 if let Some(side) = &mut self.secondary {
@@ -559,6 +823,32 @@ impl ServoHost {
                     .is_none()
                     .then_some(winit::window::Fullscreen::Borderless(None)),
             ),
+            Action::Drm => {
+                let enabled = !self.tabs.drm.get();
+                self.tabs.drm.set(enabled);
+                self.tabs.db.set_option("drm", u64::from(enabled));
+                let url = self.tabs.current().url.clone();
+                if super::router::eligible(&url) {
+                    self.route(url);
+                }
+            }
+            Action::Back | Action::Forward | Action::Reload if self.native.is_some() => {
+                self.native.as_ref().unwrap().history(match action {
+                    Action::Back => -1,
+                    Action::Forward => 1,
+                    _ => 0,
+                });
+            }
+            Action::Filter(site) => {
+                if site {
+                    self.tabs.filter.toggle_site(&self.tabs.current().url);
+                } else {
+                    let enabled = !self.tabs.filter.enabled.get();
+                    self.tabs.filter.enabled.set(enabled);
+                    self.tabs.db.set_option("block", u64::from(enabled));
+                }
+                self.chrome.act(Action::Center, &self.view);
+            }
             Action::Engine(n) => {
                 self.chrome.engine = n;
                 self.tabs.db.set_option("engine", n as u64);
@@ -569,6 +859,7 @@ impl ServoHost {
                     eprintln!("Clear history: {e}");
                 }
                 self.chrome.history.clear();
+                self.chrome.home.icons.clear();
                 self.chrome.act(Action::Center, &self.view);
             }
             Action::Delay(n) => {
@@ -619,13 +910,13 @@ impl ServoHost {
                     self.tabs.reorder(id, to);
                 }
             }
-            Action::Go(url) => {
-                self.chrome.blur();
-                self.tabs.navigate(url);
-            }
+            Action::Go(url) => self.route(url),
             Action::Select(id) => self.activate(id),
             Action::Pin(id) => self.tabs.pin(id),
             Action::CloseTab(id) => {
+                if id == self.tabs.active {
+                    self.native = None;
+                }
                 if self.tabs.items.len() == 1 {
                     return true;
                 }
@@ -640,13 +931,16 @@ impl ServoHost {
                 self.tabs.remove(id);
             }
             Action::Bookmark => {
-                if let Some(url) = self
-                    .view
-                    .url()
-                    .filter(|u| matches!(u.scheme(), "https" | "http") && u.password().is_none())
+                let current = self.tabs.current();
+                if let Some(url) = (if current.native() {
+                    Some(current.url.clone())
+                } else {
+                    self.view.url()
+                })
+                .filter(|u| matches!(u.scheme(), "https" | "http") && u.password().is_none())
                 {
                     let remove = self.chrome.bookmarks.iter().any(|(u, _)| u == &url);
-                    let title = self.view.page_title().unwrap_or_else(|| url.to_string());
+                    let title = current.title.clone();
                     match self
                         .tabs
                         .db
@@ -682,8 +976,9 @@ impl ServoHost {
             self.chrome.home.refresh(&self.chrome.gui.egui_ctx, color);
             for tab in &mut self.tabs.items {
                 if let Some(old) = tab.icon.take() {
-                    tab.icon = Some(crate::ui::favicon::Favicon::new(
+                    tab.icon = Some(self.chrome.home.icons.upload(
                         &self.chrome.gui.egui_ctx,
+                        &tab.url,
                         old.rgba,
                         color,
                     ));
@@ -716,7 +1011,10 @@ impl ServoHost {
         // Each pane keeps its offscreen FBO until resize. Reuse its pixels on
         // chrome-only redraws, but always blit to the current window backbuffer.
         // Clear before paint so a reentrant frame notification isn't lost.
-        if !self.tabs.current().home && self.delegate.main_dirty.replace(false) {
+        if !self.tabs.current().native()
+            && !self.tabs.current().home
+            && self.delegate.main_dirty.replace(false)
+        {
             #[cfg(test)]
             {
                 self.page_paints += 1;
@@ -728,8 +1026,10 @@ impl ServoHost {
         {
             side.view.paint();
         }
+        self.sync_native();
         self.context.prepare_for_rendering();
-        if !self.tabs.current().home
+        if !self.tabs.current().native()
+            && !self.tabs.current().home
             && let Some(blit) = self.content.render_to_parent_callback()
         {
             // Servo expects GL coordinates measured from the bottom left.
@@ -765,9 +1065,9 @@ impl ServoHost {
         }
         self.chrome.gui.paint(&self.window);
         // egui owns the native input method while the address editor is active.
-        if self.chrome.editing {
+        if self.chrome.editing || self.chrome.gui.egui_ctx.egui_wants_keyboard_input() {
             self.page_ime = false;
-        } else if let Some((_, rect)) = self.delegate.ime.get() {
+        } else if let Some(rect) = self.focused_ime() {
             if !self.page_ime {
                 self.window.set_ime_allowed(true);
             }
@@ -810,9 +1110,13 @@ impl ServoHost {
         if !self.drawable || self.occluded {
             return false;
         }
+        #[cfg(test)]
+        let start = Instant::now();
         let close = self.compose();
         self.window.pre_present_notify();
         self.context.present();
+        #[cfg(test)]
+        LoopStats::record(&self.draw_stats, start);
         self.animation_due = None;
         close
     }
@@ -841,6 +1145,7 @@ impl ServoHost {
     fn over_page(&self) -> bool {
         let scale = self.window.scale_factor() as f32;
         self.drawable
+            && !self.tabs.current().native()
             && !self.tabs.current().home
             && (self.right_hit()
                 || (!self.secondary.as_ref().is_some_and(|s| s.layout.peek)
@@ -1014,6 +1319,7 @@ impl ServoHost {
                 KeyT if ctrl => Some(Action::New),
                 KeyW if ctrl => Some(Action::CloseTab(self.tabs.active)),
                 KeyH if ctrl => Some(Action::History),
+                KeyJ if ctrl => Some(Action::Downloads),
                 Tab if ctrl => Some(Action::Select(self.tabs.relative(if shift {
                     -1
                 } else {
@@ -1051,11 +1357,7 @@ impl ServoHost {
                 return true;
             }
         }
-        if self.tabs.current().home
-            || self.chrome.modal()
-            || self.chrome.editing
-            || self.chrome.gui.egui_ctx.egui_wants_keyboard_input()
-        {
+        if !self.page_input_ready() {
             return false;
         }
         let key = match &event.logical_key {
@@ -1125,7 +1427,10 @@ impl ServoHost {
 
     pub fn handle(&mut self, event: &WindowEvent) -> bool {
         match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => return true,
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                self.native = None;
+                return true;
+            }
             WindowEvent::RedrawRequested => return self.draw(),
             WindowEvent::Occluded(hidden) => {
                 self.occluded = *hidden;
@@ -1212,9 +1517,7 @@ impl ServoHost {
                     return false;
                 }
             }
-            WindowEvent::Ime(ime)
-                if !self.chrome.editing && !self.chrome.modal() && !self.tabs.current().home =>
-            {
+            WindowEvent::Ime(ime) if self.focused_ime().is_some() => {
                 use libservo::ImeEvent;
                 use winit::event::Ime;
                 match ime {

@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Container fixture</title>
+<style>
+  html { font-size: 16px }
+  #outer { container: signup / inline-size; width: 455px; padding: 20px; border: 2px solid }
+  #inner { container: card / size; width: 200px; height: 80px }
+  form { display: flex; flex-direction: column }
+  form > * { width: 70px }
+  .token { width: 10px; height: 10px }
+  @media (min-width: 300px) {
+    @container signup (width >= 28.5rem) {
+      form { flex-direction: row }
+      @container card (height >= 80px) { .token { height: 22px } }
+    }
+  }
+  @container (inline-size <= 200px) { .token { width: 17px } }
+  @container missing (width > 0px) { .token { width: 99px } }
+  .panel { container-name: aside; container-type: inline-size; width: 401px }
+  @container aside (min-width: 400px) { .text { width: 55px } }
+</style>
+<div id="outer"><div id="inner"><form><input><button>Go</button></form><div class="token"></div></div></div>
+<div class="panel"><div class="text">Text</div></div>
+<script>
+const outer = document.querySelector('#outer');
+const inner = document.querySelector('#inner');
+const form = document.querySelector('form');
+const token = document.querySelector('.token');
+const width = node => getComputedStyle(node).getPropertyValue('--wisp-cq-width');
+const settle = () => new Promise(resolve => {
+    let n = 6;
+    requestAnimationFrame(function frame() { if (--n) requestAnimationFrame(frame); else resolve(); });
+});
+function check(ok, label) {
+    if (!ok) throw Error(label + ' ' + JSON.stringify([
+        getComputedStyle(outer).getPropertyValue('container-name'),
+        getComputedStyle(outer).getPropertyValue('container-type'), width(outer), width(inner),
+        getComputedStyle(form).flexDirection,token.offsetWidth,token.offsetHeight,
+        document.querySelector('.text').offsetWidth
+    ]));
+}
+addEventListener('load', async () => {
+    try {
+        await settle();
+        check(CSS.supports('container','signup / inline-size'), 'shorthand');
+        check([...document.styleSheets[0].cssRules].some(r=>r.cssText.includes('@container')), 'CSSOM');
+        check(width(outer)==='455' && width(inner)==='200', 'content box');
+        check(getComputedStyle(form).flexDirection==='column' && token.offsetHeight===10, 'below');
+        check(token.offsetWidth===17 && document.querySelector('.text').offsetWidth===55, 'lookup');
+        outer.style.width='456px';
+        await settle();
+        check(getComputedStyle(form).flexDirection==='row' && token.offsetHeight===22, 'threshold');
+        check(form.firstElementChild.offsetTop===form.lastElementChild.offsetTop, 'layout');
+        inner.style.height='79px';
+        await settle();
+        check(token.offsetHeight===10 && getComputedStyle(form).flexDirection==='row', 'nested');
+        outer.style.width='400px';
+        await settle();
+        check(getComputedStyle(form).flexDirection==='column', 'shrink');
+        document.title='PASS containers';
+    } catch (e) { document.title='FAIL '+e.message; }
+});
+</script>

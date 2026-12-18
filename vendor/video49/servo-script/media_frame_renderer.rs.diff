@@ -1,0 +1,92 @@
+--- a/media_frame_renderer.rs
++++ b/media_frame_renderer.rs
+@@ -79,6 +79,8 @@
+     current_frame: Option<MediaFrame>,
+     old_frame: Option<ImageKey>,
+     very_old_frame: Option<ImageKey>,
++    #[ignore_malloc_size_of = "Shared media registration"]
++    video: Option<paint_api::wisp_video::Stream>,
+     current_frame_holder: Option<FrameHolder>,
+     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
+     poster_frame: Option<MediaFrame>,
+@@ -99,6 +101,7 @@
+             current_frame: None,
+             old_frame: None,
+             very_old_frame: None,
++            video: None,
+             current_frame_holder: None,
+             poster_frame: None,
+         }
+@@ -181,6 +184,7 @@
+                 .send(GLPlayerMsg::UnregisterPlayer(glplayer_id));
+         }
+ 
++        self.video = None;
+         self.current_frame_holder = None;
+ 
+         let mut updates = smallvec::smallvec![];
+@@ -244,12 +248,27 @@
+             ImageDescriptorFlags::empty(),
+         );
+ 
++        let external = frame.sample().map(|sample| {
++            let stream = self.video.get_or_insert_with(Default::default);
++            let id = stream.publish(sample.clone(), frame.get_width(), frame.get_height());
++            SerializableImageData::External(ExternalImageData {
++                id: ExternalImageId(id),
++                channel_index: 0,
++                image_type: ExternalImageType::TextureHandle(ImageBufferKind::Texture2D),
++                normalized_uvs: false,
++            })
++        });
++        if external.is_none() {
++            self.video = None;
++        }
+         match &mut self.current_frame {
+             Some(current_frame)
+                 if current_frame.width == frame.get_width() &&
+                     current_frame.height == frame.get_height() =>
+             {
+-                if !frame.is_gl_texture() {
++                if let Some(data) = external {
++                    updates.push(ImageUpdate::UpdateImage(current_frame.image_key, descriptor, data, None));
++                } else if !frame.is_gl_texture() {
+                     updates.push(ImageUpdate::UpdateImage(
+                         current_frame.image_key,
+                         descriptor,
+@@ -283,7 +302,7 @@
+                 current_frame.height = frame.get_height();
+ 
+                 // FIXME: This code is duplicated below this branch
+-                let image_data = self
++                let image_data = external.unwrap_or_else(|| self
+                     .glplayer_id
+                     .read()
+                     .unwrap()
+@@ -306,7 +325,7 @@
+                         SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(
+                             frame.get_data(),
+                         ))
+-                    });
++                    }));
+ 
+                 self.current_frame_holder
+                     .get_or_insert_with(|| FrameHolder::new(frame.clone()))
+@@ -332,7 +351,7 @@
+                     load_time: None,
+                 });
+ 
+-                let image_data = self
++                let image_data = external.unwrap_or_else(|| self
+                     .glplayer_id
+                     .read()
+                     .unwrap()
+@@ -355,7 +374,7 @@
+                         SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(
+                             frame.get_data(),
+                         ))
+-                    });
++                    }));
+ 
+                 self.current_frame_holder = Some(FrameHolder::new(frame));
+ 

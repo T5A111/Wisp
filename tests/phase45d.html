@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+body { margin:0; background:white }
+img, div, svg { position:absolute; top:32px; width:7.85px; height:7.85px }
+img { left:32px }
+div { left:64px; background:no-repeat center / 100% 100% }
+svg { left:96px }
+</style>
+<img alt=""><div></div>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8">
+  <path fill="red" d="M0 0H4V8H0Z"/>
+  <path fill="blue" d="M4 0H8V8H4Z"/>
+</svg>
+<script>
+const svg = document.querySelector('svg').cloneNode(true);
+svg.setAttribute('width', '8');
+svg.setAttribute('height', '8');
+const url = 'data:image/svg+xml,' + encodeURIComponent(svg.outerHTML);
+document.querySelector('img').src = url;
+document.querySelector('div').style.backgroundImage = 'url("' + url + '")';
+onload = () => {
+    const ready = () => document.title = 'DPI ' + devicePixelRatio;
+    onresize = ready;
+    ready();
+};
+</script>

@@ -1,7 +1,7 @@
-param([Parameter(Mandatory)][string]$Sdk)
+param([Parameter(Mandatory)][string]$Sdk, [Parameter(Mandatory)][string]$Version)
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot '..\vendor\gstplay'
-$out = Join-Path $PSScriptRoot '..\target\gstplay-1.28.9'
+$out = Join-Path $PSScriptRoot "..\target\gstplay-1.28.10-sdk-$Version"
 $dll = Join-Path $out 'gstplay-1.0-0.dll'
 $inputs = @(Get-ChildItem -LiteralPath $source -File | Where-Object Extension -In '.c','.h') + (Get-Item $PSCommandPath) + (Get-Item "$Sdk\bin\gstplay-1.0-0.dll")
 if (Test-Path -LiteralPath $dll) {

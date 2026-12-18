@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Component binding</title>
+<style>
+  status-mark { display:block; width:24px; height:24px; background:green }
+  [hidden],.collapsed { display:none }
+</style>
+<status-mark id="mark"></status-mark>
+<section hidden><status-mark id="parentHidden"></status-mark></section>
+<status-mark class="collapsed" id="cssHidden"></status-mark>
+<button hidden id="control">Hidden</button>
+<script>
+addEventListener('load', async () => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    function check(ok, label) { if (!ok) throw Error(label); }
+    try {
+        const mark = document.getElementById('mark');
+        const setter = Object.getOwnPropertyDescriptor(HTMLElement.prototype,'hidden').set;
+        class StatusMark extends HTMLElement {
+            connectedCallback() { this.update({}); }
+            update(model) {
+                const v = model.disabled;
+                this.hidden = !v && v !== document.all ? v : true;
+            }
+        }
+        customElements.define('status-mark', StatusMark);
+        await customElements.whenDefined('status-mark');
+        await frame();
+        check(!document.all && mark.offsetWidth === 24,'missing binding');
+        const observer = new IntersectionObserver(() => {});
+        observer.observe(mark);
+        observer.disconnect();
+        for (const disabled of [true, {}, false, null, 0, '', undefined]) {
+            mark.update({disabled});
+            check(mark.hidden === Boolean(disabled),'hidden reflection');
+        }
+        mark.remove();
+        mark.hidden = true;
+        document.body.append(mark);
+        await frame();
+        check(mark.offsetWidth === 24,'reconnect');
+        for (const id of ['parentHidden','cssHidden','control']) {
+            check(document.getElementById(id).offsetWidth === 0,id);
+        }
+        check(setter === Object.getOwnPropertyDescriptor(HTMLElement.prototype,'hidden').set,'setter');
+        document.title = 'PASS components';
+    } catch (e) { document.title = 'FAIL '+e; }
+});
+</script>
