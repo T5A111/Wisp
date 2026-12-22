@@ -1,0 +1,70 @@
+[package]
+name = "servo-constellation"
+version = "0.9.0"
+authors = ["The Servo Project Developers"]
+license = "MPL-2.0"
+edition = "2024"
+publish = false
+rust-version = "1.88.0"
+repository = "https://github.com/servo/servo"
+description = "A component of the servo web-engine."
+
+[lib]
+name = "servo_constellation"
+path = "lib.rs"
+test = false
+doctest = false
+
+[features]
+default = []
+bluetooth = ["servo-bluetooth-traits"]
+devtools = ["dep:devtools_traits", "script_traits/devtools"]
+gamepad = ["embedder_traits/gamepad"]
+tracing = ["dep:tracing", "servo-canvas/tracing"]
+multiprocess = []
+webgpu = ["dep:webgpu", "dep:webgpu_traits", "script_traits/webgpu"]
+webgl = []
+
+[dependencies]
+accesskit = { version = "0.25", features = ["serde"] }
+backtrace = { version = "0.3" }
+base64 = { version = "0.23.0" }
+content-security-policy = { version = "0.9", features = ["serde"] }
+crossbeam-channel = { version = "0.5" }
+devtools_traits = { package = "servo-devtools-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", optional = true }
+embedder_traits = { package = "servo-embedder-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+euclid = { version = "0.22" }
+fonts = { package = "servo-fonts", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+ipc-channel = { version = "0.23" }
+keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
+layout_api = { package = "servo-layout-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+log = { version = "0.4.32" }
+media = { package = "servo-media-thread", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+net = { package = "servo-net", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+net_traits = { package = "servo-net-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+paint_api = { package = "servo-paint-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+parking_lot = { version = "0.12", features = ["serde"] }
+profile_traits = { package = "servo-profile-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+rand = { version = "0.10" }
+rustc-hash = { version = "2.1.2" }
+script_traits = { package = "servo-script-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+serde = { version = "1.0.228" }
+servo-background-hang-monitor = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-background-hang-monitor-api = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-bluetooth-traits = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", optional = true }
+servo-canvas = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-canvas-traits = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-config = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-constellation-traits = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-tracing = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-url = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+storage_traits = { package = "servo-storage-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+stylo = { git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+tracing = { version = "0.1.44", optional = true }
+webgpu = { package = "servo-webgpu", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", optional = true }
+webgpu_traits = { package = "servo-webgpu-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", optional = true }
+webxr-api = { package = "servo-webxr-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+
+[target.'cfg(any(target_os="macos", all(not(target_os = "windows"), not(target_os = "ios"), not(target_os="android"), not(target_env="ohos"), not(target_arch="arm"), not(target_arch="aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"))))'.dependencies]
+gaol = { version = "0.2.1" }

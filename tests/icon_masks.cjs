@@ -22,7 +22,7 @@ vm.runInNewContext(require('./compat_script.cjs')(require.resolve('../src/engine
 const url = 'url("https://example.org/icon.png")';
 let value;
 const target = Object.assign(new HTMLElement(),{
-    isConnected:true,childNodes:[],matches:()=>true,getAttribute:()=>value,
+    isConnected:true,childNodes:[],matches:()=>true,getAttribute:()=>'mask-image:'+value,
     style:{getPropertyValue:()=>value,getPropertyPriority:()=>'',setProperty(k,v){value=v;}}
 });
 function update(v){

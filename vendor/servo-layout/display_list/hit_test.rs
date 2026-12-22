@@ -228,8 +228,10 @@ impl Clip {
         let p = point - self.rect.min;
         let mut winding = 0i32;
         // Half-open crossings count a shared vertex once. Include the closing edge.
-        let mut a = polygon.points[polygon.points.len() - 1];
-        for &b in &polygon.points {
+        for (a, b) in polygon.outlines.iter().flat_map(|outline| {
+            let previous = outline.iter().cycle().skip(outline.len().saturating_sub(1));
+            previous.copied().zip(outline.iter().copied())
+        }) {
             let cross = (b.0 - a.0) * (p.y - a.1) - (b.1 - a.1) * (p.x - a.0);
             if cross == 0.0
                 && (a.0.min(b.0)..=a.0.max(b.0)).contains(&p.x)
@@ -242,7 +244,6 @@ impl Clip {
             } else if a.1 > p.y && b.1 <= p.y && cross < 0.0 {
                 winding -= 1;
             }
-            a = b;
         }
         if polygon.evenodd {
             winding % 2 != 0

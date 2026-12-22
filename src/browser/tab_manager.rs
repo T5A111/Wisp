@@ -1,5 +1,9 @@
-use super::{media_policy, storage::Storage};
-use crate::engine::delegate::Event;
+use super::permissions::{Feature, Permissions, origin};
+use super::{
+    media_policy,
+    storage::{SessionTab, Storage, persistable_session_url},
+};
+use crate::engine::delegate::{Event, Snapshot};
 use libservo::{JSValue, LoadStatus, WebView, WebViewId};
 use std::time::Duration;
 use url::Url;
@@ -13,6 +17,10 @@ enum TabEngineBackend {
     Hibernated,
 }
 pub struct Tab {
+    /// The tab whose page opened this one.
+    pub opener: Option<u64>,
+    /// Whether the page can still reach its opener. Unknown until inspected.
+    linked: Option<bool>,
     pub space: usize,
     pub id: u64,
     pub title: String,
@@ -21,6 +29,8 @@ pub struct Tab {
     pub home: bool,
     pub icon: Option<crate::ui::favicon::Favicon>,
     pub url: Url,
+    pub scroll: [f64; 2],
+    pub protected: Option<String>,
     backend: TabEngineBackend,
     timer: Option<tokio::task::JoinHandle<()>>,
     generation: u64,
@@ -33,6 +43,10 @@ impl Tab {
             TabEngineBackend::Servo(v) | TabEngineBackend::NativeDrm(v) => Some(v),
             TabEngineBackend::Hibernated | TabEngineBackend::DormantDrm => None,
         }
+    }
+    #[cfg(test)]
+    pub fn hibernated(&self) -> bool {
+        matches!(self.backend, TabEngineBackend::Hibernated)
     }
     pub fn native(&self) -> bool {
         matches!(
@@ -53,6 +67,8 @@ impl Tab {
             self.backend = TabEngineBackend::NativeDrm(view);
             self.pending_url = None;
             self.restore = None;
+            self.scroll = [0., 0.];
+            self.protected = None;
             self.home = false;
             self.icon = None;
         }
@@ -87,6 +103,8 @@ impl Tab {
         let changed = url != self.url;
         if changed {
             self.restore = None;
+            self.scroll = [0., 0.];
+            self.protected = None;
         }
         self.url = url;
         self.title = title;
@@ -103,6 +121,7 @@ pub struct Closed {
     pub index: usize,
 }
 pub struct Tabs {
+    pub permissions: std::rc::Rc<Permissions>,
     pub downloads: super::downloads::Downloads,
     pub drm: std::rc::Rc<std::cell::Cell<bool>>,
     pub filter: std::rc::Rc<crate::engine::net_interceptor::Filter>,
@@ -112,15 +131,23 @@ pub struct Tabs {
     pub closed: Vec<Closed>,
     pub items: Vec<Tab>,
     pub active: u64,
+    pub recovery: Vec<SessionTab>,
+    persist_enabled: bool,
     next: u64,
     pub db: Storage,
     pub delay: Duration,
-    runtime: tokio::runtime::Runtime,
+    pub(crate) runtime: tokio::runtime::Runtime,
     proxy: EventLoopProxy<Event>,
 }
 impl Tabs {
     pub fn new(proxy: EventLoopProxy<Event>) -> Result<Self, Box<dyn std::error::Error>> {
         let db = Storage::open()?;
+        let recovery = db.session_recovery().unwrap_or_default();
+        let persist_enabled = recovery.is_empty();
+        if let Err(e) = db.mark_session_active() {
+            eprintln!("Session: {e}");
+        }
+        let permissions = std::rc::Rc::new(Permissions::load(&db));
         let seconds = std::env::var("WISP_SLEEP_SECONDS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -128,6 +155,7 @@ impl Tabs {
             .unwrap_or(300)
             .clamp(1, 86400);
         Ok(Self {
+            permissions,
             downloads: Default::default(),
             drm: std::rc::Rc::new(std::cell::Cell::new(db.option("drm").unwrap_or(1) != 0)),
             filter: std::rc::Rc::new(crate::engine::net_interceptor::Filter::load(
@@ -139,6 +167,8 @@ impl Tabs {
             closed: vec![],
             collapsed: Default::default(),
             active: 0,
+            recovery,
+            persist_enabled,
             next: 1,
             db,
             delay: Duration::from_secs(seconds),
@@ -150,8 +180,191 @@ impl Tabs {
             proxy,
         })
     }
+    pub fn persist_session(&self) {
+        if !self.persist_enabled {
+            return;
+        }
+        let rows: Vec<SessionTab> = self
+            .items
+            .iter()
+            .filter(|t| !t.home && persistable_session_url(&t.url))
+            .map(|t| SessionTab {
+                space: t.space,
+                url: t.url.clone(),
+                title: t.title.clone(),
+                pinned: t.pinned,
+                folder: t.folder.clone(),
+                active: t.id == self.active,
+                scroll: t.scroll,
+            })
+            .collect();
+        if let Err(e) = self.db.save_session(&rows) {
+            eprintln!("Session: {e}");
+        }
+    }
+    pub fn clean_shutdown(&mut self) {
+        self.persist_enabled = false;
+        if let Err(e) = self.db.mark_session_clean() {
+            eprintln!("Session: {e}");
+        }
+    }
+    pub fn discard_recovery(&mut self) {
+        self.recovery.clear();
+        self.persist_enabled = true;
+        self.persist_session();
+    }
+    pub fn restore_session(&mut self, build: impl FnOnce(Url) -> WebView) -> Option<WebView> {
+        let saved = std::mem::take(&mut self.recovery);
+        if saved.is_empty() {
+            self.discard_recovery();
+            return None;
+        }
+        // Replace the initial untouched home tab so recovered tabs don't leave a spare blank tab.
+        if self.items.len() == 1 && self.items[0].home {
+            let mut old = self.items.remove(0);
+            old.cancel();
+            if let Some(view) = old.live() {
+                view.set_focused(false);
+                view.hide();
+            }
+            self.active = 0;
+        }
+        let active_idx = saved
+            .iter()
+            .position(|t| t.active)
+            .unwrap_or(saved.len() - 1);
+        let mut active_id = 0;
+        let mut active_view = None;
+        let mut build = Some(build);
+        for (idx, entry) in saved.into_iter().enumerate() {
+            let id = self.next;
+            self.next += 1;
+            let native = self.drm.get() && crate::engine::router::eligible(&entry.url);
+            let title = if entry.title.is_empty() {
+                entry
+                    .url
+                    .host_str()
+                    .unwrap_or(entry.url.as_str())
+                    .to_owned()
+            } else {
+                entry.title
+            };
+            if idx == active_idx {
+                active_id = id;
+                let make = build.take().unwrap();
+                let view = if native {
+                    let v = make(Url::parse("about:blank").unwrap());
+                    v.set_focused(false);
+                    v.hide();
+                    v
+                } else {
+                    make(entry.url.clone())
+                };
+                active_view = Some(view.clone());
+                let backend = if native {
+                    TabEngineBackend::NativeDrm(view)
+                } else {
+                    TabEngineBackend::Servo(view)
+                };
+                self.items.push(Tab {
+                    opener: None,
+                    linked: None,
+                    space: entry.space.min(SPACES.len() - 1),
+                    id,
+                    title,
+                    url: entry.url,
+                    pinned: entry.pinned,
+                    folder: entry.folder,
+                    home: false,
+                    icon: None,
+                    scroll: entry.scroll,
+                    protected: None,
+                    backend,
+                    timer: None,
+                    generation: 0,
+                    pending_url: None,
+                    restore: (!native && (entry.scroll[0] > 0. || entry.scroll[1] > 0.))
+                        .then_some(entry.scroll),
+                });
+            } else {
+                let backend = if native {
+                    TabEngineBackend::DormantDrm
+                } else {
+                    if let Err(e) = self.db.save(id, &entry.url, &title, entry.scroll) {
+                        eprintln!("Restore snapshot: {e}");
+                    }
+                    TabEngineBackend::Hibernated
+                };
+                self.items.push(Tab {
+                    opener: None,
+                    linked: None,
+                    space: entry.space.min(SPACES.len() - 1),
+                    id,
+                    title,
+                    url: entry.url,
+                    pinned: entry.pinned,
+                    folder: entry.folder,
+                    home: false,
+                    icon: None,
+                    scroll: entry.scroll,
+                    protected: None,
+                    backend,
+                    timer: None,
+                    generation: 0,
+                    pending_url: None,
+                    restore: None,
+                });
+            }
+        }
+        self.active = active_id;
+        self.space = self.current().space;
+        self.last[self.space] = active_id;
+        self.persist_enabled = true;
+        self.persist_session();
+        active_view
+    }
+    pub fn capture_scroll(&self, id: u64) {
+        let Some(t) = self.items.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if t.home || t.native() {
+            return;
+        }
+        let Some(view) = t.live() else { return };
+        if !matches!(
+            view.load_status(),
+            LoadStatus::Complete | LoadStatus::Stopped
+        ) {
+            return;
+        }
+        let Some(url) = view.url() else { return };
+        if !persistable_session_url(&url) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        view.evaluate_javascript("[window.scrollX,window.scrollY]", move |value| {
+            if let Ok(JSValue::Array(a)) = value
+                && let [JSValue::Number(x), JSValue::Number(y)] = a.as_slice()
+                && x.is_finite()
+                && y.is_finite()
+            {
+                let _ = proxy.send_event(Event::Scroll(id, url, [x.max(0.), y.max(0.)]));
+            }
+        });
+    }
+    pub fn record_scroll(&mut self, id: u64, url: Url, xy: [f64; 2]) {
+        if let Some(t) = self.items.iter_mut().find(|t| t.id == id && t.url == url)
+            && t.scroll != xy
+        {
+            t.scroll = xy;
+            self.persist_session();
+        }
+    }
     pub fn download(&mut self, url: Url) {
         self.downloads.start(&self.runtime, url);
+    }
+    pub fn save(&mut self, download: net::wisp_downloads::Download) {
+        self.downloads.accept(&self.runtime, download);
     }
     pub fn index(&self, id: u64) -> usize {
         self.items
@@ -168,6 +381,8 @@ impl Tabs {
         let id = self.next;
         self.next += 1;
         self.items.push(Tab {
+            opener: None,
+            linked: None,
             space: self.space,
             id,
             title: "新增分頁".into(),
@@ -176,12 +391,15 @@ impl Tabs {
             folder: String::new(),
             home: false,
             icon: None,
+            scroll: [0., 0.],
+            protected: None,
             backend: TabEngineBackend::Servo(v),
             timer: None,
             generation: 0,
             pending_url: None,
             restore: None,
         });
+        self.persist_session();
         id
     }
     pub fn pin(&mut self, id: u64) {
@@ -189,6 +407,7 @@ impl Tabs {
         self.items[i].pinned ^= true;
         self.items[i].folder.clear();
         self.items.sort_by_key(|t| !t.pinned);
+        self.persist_session();
     }
     pub fn organize(&mut self, id: u64, folder: String, rename: bool) {
         let i = self.index(id);
@@ -216,6 +435,7 @@ impl Tabs {
                 }
             })
         });
+        self.persist_session();
     }
     pub fn reorder(&mut self, id: u64, target: u64) {
         if id == target {
@@ -228,6 +448,7 @@ impl Tabs {
         t.folder.clone_from(&peer.folder);
         t.pinned = peer.pinned;
         self.items.insert(to, t);
+        self.persist_session();
     }
     pub fn visible(&self) -> Vec<&Tab> {
         let mut seen = std::collections::HashSet::new();
@@ -265,6 +486,20 @@ impl Tabs {
             .unwrap_or_default() as isize;
         ids[(i + step).rem_euclid(ids.len() as isize) as usize]
     }
+    /// A finished sign-in window returns to the page that opened it.
+    pub fn successor(&self, id: u64) -> u64 {
+        self.items[self.index(id)]
+            .opener
+            .filter(|opener| self.items.iter().any(|t| t.id == *opener))
+            .unwrap_or_else(|| self.relative(1))
+    }
+    /// A page may be waiting for a message from a window it opened. Links
+    /// opened without an opener stop counting after their first inspection.
+    fn awaits_popup(&self, id: u64) -> bool {
+        self.items
+            .iter()
+            .any(|t| t.opener == Some(id) && t.live().is_some() && t.linked != Some(false))
+    }
     pub fn set_delay(&mut self, secs: u64) {
         self.db.set_option("delay", secs);
         self.delay = Duration::from_secs(secs);
@@ -298,7 +533,11 @@ impl Tabs {
     }
     pub fn select(&mut self, id: u64, build: impl FnOnce(Url) -> WebView) -> WebView {
         if self.active != 0 && self.active != id {
-            let old = self.index(self.active);
+            let old_id = self.active;
+            let old = self.index(old_id);
+            if !self.items[old].native() {
+                self.capture_scroll(old_id);
+            }
             let v = self.items[old].live().unwrap();
             media_policy::background(v);
             v.set_focused(false);
@@ -319,6 +558,7 @@ impl Tabs {
         let t = &mut self.items[i];
         let returning = t.timer.is_some();
         t.cancel();
+        t.protected = None;
         if matches!(t.backend, TabEngineBackend::DormantDrm) {
             let view = build(Url::parse("about:blank").unwrap());
             view.set_focused(false);
@@ -333,15 +573,17 @@ impl Tabs {
             t.backend = TabEngineBackend::Servo(build(t.url.clone()));
             self.db.forget(id);
         }
-        let v = t.live().unwrap();
-        if t.native() {
-            return v.clone();
+        let v = t.live().unwrap().clone();
+        let native = t.native();
+        self.persist_session();
+        if native {
+            return v;
         }
         if returning {
-            media_policy::foreground(v);
+            media_policy::foreground(&v);
         }
         v.show();
-        v.clone()
+        v
     }
     pub fn remove(&mut self, id: u64) {
         let i = self.index(id);
@@ -372,6 +614,7 @@ impl Tabs {
             });
         }
         self.db.forget(id);
+        self.persist_session();
     }
     pub fn navigate(&mut self, url: Url) {
         let i = self.index(self.active);
@@ -385,6 +628,8 @@ impl Tabs {
             tab.backend = TabEngineBackend::Servo(view);
         }
         tab.restore = None;
+        tab.scroll = [0., 0.];
+        tab.protected = None;
         tab.home = false;
         let view = tab.live().unwrap();
         // A new browsing context must commit its initial blank document before LoadUrl.
@@ -394,6 +639,7 @@ impl Tabs {
             view.load(url);
             tab.pending_url = None;
         }
+        self.persist_session();
     }
     pub fn changed(&mut self, id: WebViewId, complete: bool) {
         let Some(i) = self.find(id) else { return };
@@ -410,7 +656,9 @@ impl Tabs {
                 t.live().unwrap().load(url);
                 return;
             }
-            if let Err(e) = self.db.visit(&t.url, &t.title) {
+            if !super::private::on()
+                && let Err(e) = self.db.visit(&t.url, &t.title)
+            {
                 eprintln!("History: {e}");
             }
             if let Some([x, y]) = t.restore.take() {
@@ -419,6 +667,9 @@ impl Tabs {
                     |_| {},
                 );
             }
+        }
+        if complete || navigated {
+            self.persist_session();
         }
     }
     fn background(&self, id: u64, generation: u64) -> Option<usize> {
@@ -430,11 +681,31 @@ impl Tabs {
                 && t.live().is_some()
         })
     }
-    pub fn idle(&mut self, id: u64, generation: u64) {
+    pub fn idle(&mut self, id: u64, generation: u64, ime_owner: Option<WebViewId>) {
         let Some(i) = self.background(id, generation) else {
             return;
         };
         let view = self.items[i].live().unwrap();
+        if ime_owner == Some(view.id()) {
+            self.items[i].protected = Some("ime".into());
+            self.arm(i, self.delay);
+            return;
+        }
+        // A hibernated page could no longer deliver its notifications.
+        let notifies =
+            view.url().as_ref().and_then(origin).is_some_and(|site| {
+                self.permissions.get(&site, Feature::Notifications) == Some(true)
+            });
+        if notifies {
+            self.items[i].protected = Some("notifications".into());
+            self.arm(i, self.delay);
+            return;
+        }
+        if self.awaits_popup(id) {
+            self.items[i].protected = Some("popup".into());
+            self.arm(i, self.delay);
+            return;
+        }
         if !matches!(
             view.load_status(),
             LoadStatus::Complete | LoadStatus::Stopped
@@ -445,26 +716,59 @@ impl Tabs {
         }
         let proxy = self.proxy.clone();
         let url = view.url().unwrap();
-        view.evaluate_javascript("[window.scrollX,window.scrollY]", move |value| {
-            let pos = match value {
-                Ok(JSValue::Array(a)) => match a.as_slice() {
-                    [JSValue::Number(x), JSValue::Number(y)] if x.is_finite() && y.is_finite() => {
-                        Some([*x, *y])
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            let _ = proxy.send_event(Event::Snapshot(id, generation, url, pos));
-        });
+        view.evaluate_javascript(
+            "(()=>{const f=window[Symbol.for('wisp.tabGuard.inspect')];if(typeof f==='function')return f();return [false,0,0,'missing_guard'];})()",
+            move |value| {
+                let snap = parse_snapshot(value);
+                let _ = proxy.send_event(Event::Snapshot(id, generation, url, snap));
+            },
+        );
     }
-    pub fn snapshot(&mut self, id: u64, generation: u64, url: Url, pos: Option<[f64; 2]>) {
+    pub fn snapshot(&mut self, id: u64, generation: u64, url: Url, mut snap: Snapshot) {
         let Some(i) = self.background(id, generation) else {
             return;
         };
+        if snap.ok {
+            let linked = snap.reasons.iter().any(|r| r == "popup");
+            self.items[i].linked = Some(linked);
+            let opener = self.items[i].opener;
+            if !self
+                .items
+                .iter()
+                .any(|t| Some(t.id) == opener && t.live().is_some())
+            {
+                snap.reasons.retain(|r| r != "popup");
+            }
+        }
         let t = &mut self.items[i];
         t.refresh();
-        if let Some(xy) = pos
+        let mut scroll_changed = false;
+        if let Some(xy) = snap.scroll
+            && t.url == url
+            && t.scroll != xy
+        {
+            t.scroll = xy;
+            scroll_changed = true;
+        }
+        if !snap.ok {
+            // Conservative policy: if page state cannot be reliably inspected, do not hibernate.
+            t.protected = Some(if snap.reasons.is_empty() {
+                "unknown".into()
+            } else {
+                snap.reasons.join(",")
+            });
+            self.arm(i, self.delay.min(Duration::from_secs(4)));
+            return;
+        }
+        if !snap.reasons.is_empty() {
+            t.protected = Some(snap.reasons.join(","));
+            if scroll_changed {
+                self.persist_session();
+            }
+            self.arm(i, self.delay);
+            return;
+        }
+        if let Some(xy) = snap.scroll
             && t.url == url
             && t.restore.is_none()
             && t.pending_url.is_none()
@@ -476,7 +780,9 @@ impl Tabs {
             match self.db.save(id, &url, &t.title, xy) {
                 Ok(()) => {
                     t.cancel();
+                    t.protected = None;
                     t.backend = TabEngineBackend::Hibernated;
+                    self.persist_session();
                     return;
                 }
                 Err(e) => eprintln!("Snapshot: {e}"),
@@ -485,5 +791,39 @@ impl Tabs {
         // The tab already exhausted its idle delay. Retry transient failures
         // promptly, keeping the original URL and position checks intact.
         self.arm(i, self.delay.min(Duration::from_secs(4)));
+    }
+}
+
+fn parse_snapshot(value: Result<JSValue, libservo::JavaScriptEvaluationError>) -> Snapshot {
+    let Ok(JSValue::Array(items)) = value else {
+        return Snapshot {
+            scroll: None,
+            reasons: vec!["eval_error".into()],
+            ok: false,
+        };
+    };
+    let [
+        JSValue::Boolean(ok),
+        JSValue::Number(x),
+        JSValue::Number(y),
+        JSValue::String(reasons_csv),
+    ] = items.as_slice()
+    else {
+        return Snapshot {
+            scroll: None,
+            reasons: vec!["parse_error".into()],
+            ok: false,
+        };
+    };
+    let scroll = (x.is_finite() && y.is_finite()).then_some([x.max(0.), y.max(0.)]);
+    let reasons = reasons_csv
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Snapshot {
+        scroll,
+        reasons,
+        ok: *ok && scroll.is_some(),
     }
 }

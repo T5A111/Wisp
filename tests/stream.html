@@ -1,0 +1,25 @@
+<style>body{margin:0;background:#222}video{display:block;width:640px;height:360px}</style>
+<video id=v controls></video><script>
+const $=id=>document.getElementById(id),v=$('v');
+window.log=[];
+const c=document.createElement('canvas');c.width=c.height=1;const g=c.getContext('2d',{willReadFrequently:true});
+const names={'255,255,255':'white','255,0,0':'red','0,255,0':'green','0,0,255':'blue'};
+window.color=()=>{g.drawImage(v,0,0,1,1);const p=[...g.getImageData(0,0,1,1).data].slice(0,3);
+return names[p.map(x=>x>150?255:x<100?0:x)]||p.join()};
+for(const e of ['loadedmetadata','loadeddata','canplay','playing','waiting','pause','seeking','seeked','durationchange','ended','error','resize'])v.addEventListener(e,()=>log.push(e));
+const kind=location.search.slice(1)||'mp4';
+const types=kind==='mp4'?['video/mp4; codecs="avc1.64001F"','audio/mp4; codecs="mp4a.40.2"']:['video/webm; codecs="vp9"','audio/webm; codecs="opus"'];
+const files={};let picture,sound;
+window.ranges=t=>[...Array(t.length).keys()].map(i=>[t.start(i),t.end(i)].map(x=>Math.round(x*2)/2).join('-')).join();
+const done=b=>new Promise((yes,no)=>{b.addEventListener('updateend',yes,{once:true});b.addEventListener('error',no,{once:true})});
+// Whole seconds of a file: only complete pictures begin a second.
+window.feed=async(b,name,from,to)=>{b.appendWindowStart=0;b.appendWindowEnd=to;b.appendWindowStart=from;
+const d=files[name];for(let i=0;i<d.length;i+=50001){const wait=done(b);b.appendBuffer(d.subarray(i,i+50001));await wait}b.abort()};
+window.both=async(name,from,to)=>{await Promise.all([feed(picture,name,from,to),feed(sound,'sound',from,to)]);log.push('fed')};
+const source=new MediaSource;
+(async()=>{for(const n of ['low','high','sound'])files[n]=new Uint8Array(await(await fetch('/'+n)).arrayBuffer());
+v.src=URL.createObjectURL(source);URL.revokeObjectURL(v.src);
+source.onsourceopen=()=>{source.onsourceopen=null;log.push('open');picture=source.addSourceBuffer(types[0]);sound=source.addSourceBuffer(types[1]);log.push('ready');
+// The encoder shows its first picture two frames late.
+if(kind==='mp4')picture.timestampOffset=-2/30}})();
+</script>

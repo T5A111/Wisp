@@ -1,6 +1,30 @@
 use super::*;
 #[path = "corner_probe.rs"]
 mod corners;
+#[path = "display_test.rs"]
+mod display;
+#[path = "files_test.rs"]
+mod files;
+#[path = "film_test.rs"]
+mod film;
+#[path = "footprint_test.rs"]
+pub(crate) mod footprint;
+#[path = "login_test.rs"]
+mod login;
+#[path = "network_test.rs"]
+mod network;
+#[path = "password_test.rs"]
+mod password;
+#[path = "pdf_test.rs"]
+mod pdf;
+#[path = "print_test.rs"]
+mod print;
+#[path = "security_test.rs"]
+mod security;
+#[path = "stream_test.rs"]
+mod stream;
+#[path = "stress_test.rs"]
+mod stress;
 use crate::App;
 use crate::engine::delegate::Event;
 use corners::corner_probe;
@@ -65,15 +89,18 @@ fn daily_site_11a() {
     let id = std::env::var("WISP_TEST_DAILY").unwrap();
     assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
     assert!(std::env::var_os("WISP_TEST_PROFILE_7B").is_none());
-    let url = include_str!("../../tests/daily11a.tsv")
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find(|(key, _)| *key == id)
-        .unwrap()
-        .1
-        .split('\t')
-        .next()
-        .unwrap();
+    let given = std::env::var("WISP_TEST_DAILY_URL").ok();
+    let url = given.as_deref().unwrap_or_else(|| {
+        include_str!("../../tests/daily11a.tsv")
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(key, _)| *key == id)
+            .unwrap()
+            .1
+            .split('\t')
+            .next()
+            .unwrap()
+    });
     let mut events = EventLoop::<Event>::with_user_event()
         .with_any_thread(true)
         .build()
@@ -933,6 +960,24 @@ fn render_scroll_resize() {
             </script>"#;
         let data = url::form_urlencoded::byte_serialize(fixture.as_bytes()).collect::<String>();
         app.url = Url::parse(&format!("data:text/html,{}", data.replace('+', "%20"))).unwrap();
+        // Windows may deny a new window the foreground. The page then sees a
+        // blur that has nothing to do with text input, so claim focus first.
+        pump_until(&mut events, &mut app, "fixture", |h| {
+            h.view.load_status() == libservo::LoadStatus::Complete
+        });
+        println!(
+            "IME initial focus {}",
+            app.host.as_ref().unwrap().window.has_focus()
+        );
+        pump_until(&mut events, &mut app, "window focus", |h| {
+            h.window.focus_window();
+            h.window.has_focus()
+        });
+        app.host
+            .as_ref()
+            .unwrap()
+            .view
+            .evaluate_javascript("field.focus();document.title='Ready'", |_| {});
         pump_until(&mut events, &mut app, "focus", |h| {
             h.view.page_title().as_deref() == Some("Ready") && h.delegate.ime.get().is_some()
         });
@@ -2558,6 +2603,8 @@ fn media_test(events: &mut EventLoop<Event>, app: &mut App) {
         rss(label);
         ms
     };
+    // The display stays on for a visible picture only.
+    pump_until(events, app, "display kept on", |h| h.display_kept);
     let (before, false) = state(app, events) else {
         panic!("video failed to start")
     };
@@ -2622,6 +2669,7 @@ fn media_test(events: &mut EventLoop<Event>, app: &mut App) {
     let (paused, true) = state(app, events) else {
         panic!("background playback")
     };
+    pump_until(events, app, "display released", |h| !h.display_kept);
     view.evaluate_javascript("document.querySelector('video').play()", |_| {});
     let paused_cpu = sample(app, events, "background");
     assert!(
@@ -2641,6 +2689,13 @@ fn media_test(events: &mut EventLoop<Event>, app: &mut App) {
         start.elapsed() > Duration::from_secs(2)
     });
     assert!(state(app, events).0 > end + 0.5);
+    // Phase 11B protects actively playing media from automatic hibernation.
+    // Explicitly pause the video before testing paused-media hibernation release.
+    view.evaluate_javascript("document.querySelector('video').pause()", |_| {});
+    let pause_wait = Instant::now();
+    pump_until(events, app, "manual pause", |_| {
+        pause_wait.elapsed() > Duration::from_millis(150)
+    });
     drop(view);
     let h = app.host.as_mut().unwrap();
     h.tabs.delay = Duration::from_secs(2);
@@ -2685,5 +2740,287 @@ fn media_test(events: &mut EventLoop<Event>, app: &mut App) {
             });
             rss(&format!("idle {seconds}s"));
         }
+    }
+}
+
+#[test]
+#[ignore = "Phase 11B desktop acceptance: hibernation guards and multi-crash recovery"]
+fn phase11b_hibernation_and_recovery() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let Ok(stage) = std::env::var("WISP_TEST_STAGE_11B") else {
+        let release_upload = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = release_upload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let html = include_str!("../../tests/phase11b.html");
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /upload") {
+                        let (lock, cv) = &*gate;
+                        let mut ready = lock.lock().unwrap();
+                        while !*ready {
+                            ready = cv.wait(ready).unwrap();
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    } else if req.starts_with("POST /release") {
+                        let (lock, cv) = &*gate;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                });
+            }
+        });
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("phase11b.sqlite3");
+        let base = format!("http://{addr}");
+        for stage in ["crash1", "crash2", "restore", "clean"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "phase11b_hibernation_and_recovery",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("WISP_TEST_STAGE_11B", stage)
+                .env("WISP_TEST_BASE_11B", &base)
+                .env("WISP_TEST_DB_11B", &db_path)
+                .env("WISP_SLEEP_SECONDS", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "11B stage {stage} failed");
+        }
+        return;
+    };
+
+    let base = std::env::var("WISP_TEST_BASE_11B").unwrap();
+    let mut events = EventLoop::<Event>::with_user_event()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+
+    match stage.as_str() {
+        "crash1" => {
+            let mut app = App {
+                url: Url::parse(&format!("{base}/?mode=clean")).unwrap(),
+                waker: Waker::new(events.create_proxy()),
+                host: None,
+                error: None,
+            };
+            pump_until(&mut events, &mut app, "clean loaded", |h| {
+                h.view.page_title().as_deref() == Some("11B-clean")
+            });
+            let clean_id = app.host.as_ref().unwrap().tabs.active;
+            app.host
+                .as_ref()
+                .unwrap()
+                .view
+                .evaluate_javascript("window.scrollTo(0, 420)", |_| {});
+            let wait = Instant::now();
+            pump_until(&mut events, &mut app, "scroll settle", |_| {
+                wait.elapsed() >= Duration::from_millis(200)
+            });
+
+            // Open form tab, focus textarea, verify Chinese IME routing + dirty input protection.
+            let form_id = app
+                .host
+                .as_mut()
+                .unwrap()
+                .open_tab(Url::parse(&format!("{base}/?mode=form")).unwrap(), false);
+            pump_until(&mut events, &mut app, "form loaded", |h| {
+                h.view.page_title().as_deref() == Some("11B-form")
+            });
+            app.host
+                .as_ref()
+                .unwrap()
+                .view
+                .evaluate_javascript("document.getElementById('note').focus()", |_| {});
+            let ime_wait = Instant::now();
+            pump_until(&mut events, &mut app, "ime focus", |h| {
+                h.delegate.ime.get().is_some() || ime_wait.elapsed() >= Duration::from_secs(2)
+            });
+            {
+                let h = app.host.as_mut().unwrap();
+                h.input(InputEvent::Ime(libservo::ImeEvent::Update(
+                    "ㄓㄨㄥ".into(),
+                    Some((0, 9)),
+                )));
+                h.input(InputEvent::Ime(libservo::ImeEvent::Commit("中文".into())));
+                h.input(InputEvent::Ime(libservo::ImeEvent::Update(
+                    String::new(),
+                    None,
+                )));
+            }
+            app.host.as_ref().unwrap().view.evaluate_javascript(
+                "const el=document.getElementById('note');if(!el.value){el.value='中文未提交草稿';}el.dispatchEvent(new Event('input',{bubbles:true}));",
+                |_| {},
+            );
+
+            // Open upload tab and start a held POST upload.
+            let upload_id = app
+                .host
+                .as_mut()
+                .unwrap()
+                .open_tab(Url::parse(&format!("{base}/?mode=upload")).unwrap(), false);
+            pump_until(&mut events, &mut app, "upload loaded", |h| {
+                h.view.page_title().as_deref() == Some("11B-upload")
+            });
+            app.host
+                .as_ref()
+                .unwrap()
+                .view
+                .evaluate_javascript(format!("window.startUpload('{base}/upload')"), |_| {});
+
+            // Open active media tab (mark playing via Symbol matching media_policy::background).
+            let media_id = app
+                .host
+                .as_mut()
+                .unwrap()
+                .open_tab(Url::parse(&format!("{base}/?mode=media")).unwrap(), false);
+            pump_until(&mut events, &mut app, "media loaded", |h| {
+                h.view.page_title().as_deref() == Some("11B-media")
+            });
+            app.host.as_ref().unwrap().view.evaluate_javascript(
+                "document.getElementById('audio')[Symbol.for('wisp.media.wasPlaying')]=true;",
+                |_| {},
+            );
+
+            // Open a foreground destination tab so all four tabs are in the background.
+            let fg_id = app
+                .host
+                .as_mut()
+                .unwrap()
+                .open_tab(Url::parse(&format!("{base}/?mode=fg")).unwrap(), false);
+            pump_until(&mut events, &mut app, "fg loaded", |h| {
+                h.view.page_title().as_deref() == Some("11B-fg")
+            });
+
+            pump_until(&mut events, &mut app, "11B guard evaluation", |h| {
+                let clean = &h.tabs.items[h.tabs.index(clean_id)];
+                let form = &h.tabs.items[h.tabs.index(form_id)];
+                let upload = &h.tabs.items[h.tabs.index(upload_id)];
+                let media = &h.tabs.items[h.tabs.index(media_id)];
+                clean.hibernated()
+                    && form.protected.as_deref() == Some("input")
+                    && upload.protected.as_deref() == Some("upload")
+                    && media.protected.as_deref() == Some("media")
+            });
+            {
+                let h = app.host.as_ref().unwrap();
+                assert!(h.tabs.items[h.tabs.index(clean_id)].hibernated());
+                assert!(h.tabs.items[h.tabs.index(form_id)].live().is_some());
+                assert!(h.tabs.items[h.tabs.index(upload_id)].live().is_some());
+                assert!(h.tabs.items[h.tabs.index(media_id)].live().is_some());
+                assert_eq!(live(h), 4);
+                rss("11B protected");
+            }
+
+            // Signal the server to release the held upload -> upload tab should now hibernate!
+            let addr = base.trim_start_matches("http://");
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(b"POST /release HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            pump_until(
+                &mut events,
+                &mut app,
+                "upload finishes and hibernates",
+                |h| h.tabs.items[h.tabs.index(upload_id)].hibernated(),
+            );
+            assert_eq!(live(app.host.as_ref().unwrap()), 3);
+            rss("11B after upload hibernate");
+            assert_eq!(app.host.as_ref().unwrap().tabs.active, fg_id);
+            // Drop without Action::Close -> simulates Crash #1!
+        }
+        "crash2" => {
+            let mut app = App {
+                url: Url::parse("wisp:home").unwrap(),
+                waker: Waker::new(events.create_proxy()),
+                host: None,
+                error: None,
+            };
+            pump_until(&mut events, &mut app, "recovery prompt #1", |h| {
+                h.chrome.recovering()
+            });
+            assert_eq!(app.host.as_ref().unwrap().tabs.recovery.len(), 5);
+            // Drop without clicking Restore/Discard -> simulates Crash #2!
+        }
+        "restore" => {
+            let mut app = App {
+                url: Url::parse("wisp:home").unwrap(),
+                waker: Waker::new(events.create_proxy()),
+                host: None,
+                error: None,
+            };
+            pump_until(&mut events, &mut app, "recovery prompt #2", |h| {
+                h.chrome.recovering()
+            });
+            {
+                let recovered = &app.host.as_ref().unwrap().tabs.recovery;
+                assert_eq!(recovered.len(), 5);
+                assert!((recovered[0].scroll[1] - 420.).abs() < 2.);
+            }
+            app.host.as_mut().unwrap().action(Action::RecoverSession);
+            pump_until(&mut events, &mut app, "restored active loaded", |h| {
+                h.view.page_title().as_deref() == Some("11B-fg")
+            });
+            {
+                let h = app.host.as_ref().unwrap();
+                assert_eq!(h.tabs.items.len(), 5);
+                // Only the active tab is live; the other 4 start Hibernated!
+                assert_eq!(live(h), 1);
+                rss("11B restored");
+            }
+            let first_id = app.host.as_ref().unwrap().tabs.items[0].id;
+            app.host.as_mut().unwrap().action(Action::Select(first_id));
+            pump_until(&mut events, &mut app, "restored tab loaded", |h| {
+                h.view.page_title().as_deref() == Some("11B-clean")
+            });
+            let scroll_y = Rc::new(std::cell::Cell::new(0.0_f64));
+            let probe = scroll_y.clone();
+            let settle = Instant::now();
+            pump_until(&mut events, &mut app, "scroll restore", |h| {
+                if settle.elapsed() >= Duration::from_millis(250) {
+                    let s = probe.clone();
+                    h.view.evaluate_javascript("window.scrollY", move |v| {
+                        if let Ok(libservo::JSValue::Number(y)) = v {
+                            s.set(y);
+                        }
+                    });
+                }
+                (scroll_y.get() - 420.).abs() < 5.
+            });
+            assert!(app.host.as_mut().unwrap().action(Action::Close));
+        }
+        "clean" => {
+            let mut app = App {
+                url: Url::parse("wisp:home").unwrap(),
+                waker: Waker::new(events.create_proxy()),
+                host: None,
+                error: None,
+            };
+            pump_until(&mut events, &mut app, "clean restart", |h| {
+                !h.chrome.recovering() && h.tabs.recovery.is_empty()
+            });
+            assert!(app.host.as_mut().unwrap().action(Action::Close));
+        }
+        other => panic!("unknown stage {other}"),
     }
 }

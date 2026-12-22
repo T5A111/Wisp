@@ -15,10 +15,12 @@ mod devtools;
 mod disk_cache;
 pub mod embedder;
 pub mod filemanager_thread;
+mod host_limit;
 mod hosts;
 pub mod hsts;
 pub mod http_cache;
 pub mod http_loader;
+pub mod wisp_downloads;
 #[cfg(feature = "wisp-network-metrics")]
 pub mod wisp_metrics;
 pub mod image_cache;

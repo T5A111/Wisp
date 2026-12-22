@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 extern crate servo_media_streams as streams;
@@ -11,6 +12,7 @@ extern crate servo_media_traits;
 pub mod audio;
 pub mod context;
 pub mod metadata;
+pub mod mse;
 pub mod video;
 
 use malloc_size_of::MallocSizeOf;
@@ -96,6 +98,8 @@ pub enum StreamType {
     Stream,
     /// The stream is seekable.
     Seekable,
+    /// Wisp: A page appends the data to a `MediaSource`.
+    MediaSource,
 }
 
 pub trait Player: Send + MediaInstance + MallocSizeOf {
@@ -129,6 +133,18 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     /// Subsequent calls to `set_stream` after the `only_stream` flag has been
     /// set to true will fail.
     fn set_stream(&self, stream: &MediaStreamId, only_stream: bool) -> Result<(), PlayerError>;
+    /// Wisp: Play what a page appends to `source`, from `start` seconds on.
+    /// This method requires the player to be constructed with
+    /// StreamType::MediaSource, and has to be called before any other.
+    fn set_media_source(
+        &self,
+        _source: Arc<mse::MediaSourceData>,
+        _start: f64,
+    ) -> Result<(), PlayerError> {
+        Err(PlayerError::SetStreamFailed)
+    }
+    /// Wisp: The page set another duration for its `MediaSource`.
+    fn set_media_source_duration(&self, _duration: f64) {}
     /// If player's rendering draws using GL textures
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;

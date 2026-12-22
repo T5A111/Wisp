@@ -11,10 +11,13 @@ enter the internal image request. Existing Servo image caching and pending
 rasterization notifications handle reuse and invalidation. A pending or failed
 mask clips everything. The DOM hit test uses winding or parity in hit_test.rs.
 
-This implementation targets small icons. The reference box bounds the image
-and hit testing. Out-of-box overflow is clipped. Polygons above 512 points or
-1024 CSS pixels per side retain upstream behavior. Rasterization is capped at
-2048 pixels per axis. Continuously changing shapes can produce new cache keys.
+`path()` takes the same way after kurbo has turned its curves into lines;
+`shape()` keeps upstream behavior. The bounds of the outlines, up to 1024 CSS
+pixels outside of the reference box, limit the image and hit testing. Outlines
+above 8192 points in total keep upstream behavior. A mask has at most two
+million pixels and is stretched. Upright rectangles need no mask. While the
+mask of a small shape is pending nothing is shown, that of a large one shows
+its bounds. Continuously changing shapes can produce new cache keys.
 Remove this override when upstream supports equivalent polygon clips and
 passes tests/phase45b.html with both fill rules.
 
@@ -32,3 +35,35 @@ removing this change.
 Phase 8E-3 in display_list/stacking_context.rs insets scrollport radii by
 the adjacent border widths to match the padding box. Check hidden and auto
 containers in tests/phase8e1.html with WISP_TEST_CORNERS before removing it.
+
+display_list/mod.rs also paints a single url() mask over a solid background
+color. It shares the tile layout of background images, so any box shape, size,
+position, repeat, origin and clip works. The mask image is drawn directly and
+tinted by a color matrix. A loading or failed mask paints nothing, as the
+specification requires. Servo loads mask images without CORS, so an image that
+other browsers would refuse is shown here. No script can read those pixels.
+Vector masks are rasterized at no more than 2048 pixels per axis. Luminance
+masks, several layers, fragment references and masks over a background image
+keep upstream behavior, and descendants are never masked.
+
+## Text and form controls (page display work)
+
+- flow/inline/mod.rs `possibly_add_ellipsis`: `text-overflow` and `-webkit-line-clamp`. A line is
+  shortened before it is aligned; floats and absolutes stay. The line box keeps the former width as
+  scrollable overflow, because pages compare `scrollWidth` with `clientWidth`. After the last
+  allowed line the container ends, and the remaining lines are overflow. Only horizontal
+  left-to-right lines are shortened, and the limit counts lines directly in the container, not
+  those of nested blocks.
+- display_list/text_background.rs: `background-clip: text`. WebRender cannot clip to text, so the
+  glyphs are drawn in cells of a few pixels with the color of the gradient there. A picture as
+  background is replaced by black, and text in a nested stacking context is not covered.
+- `build_form_control` paints checkboxes and radio buttons from `appearance`, which also carries
+  their state. stylesheets/servo.css no longer builds them from pseudo-elements, so
+  `appearance: none` leaves an empty box for the page to style.
+- `build_plain_control` paints text fields and buttons that keep the border of the user agent sheet
+  with the thin rounded line of Chromium. A page that changes the border gets exactly what it asks.
+- stylesheets/servo.css: form controls have the size, font size and colors of Chromium on Windows.
+  flow/mod.rs derives the width of text fields from the font, as Chromium does.
+- fragment_tree/box_fragment.rs: a text field aligns by its text instead of its lower edge.
+- Lists (`select multiple`) and date fields still have no interface of their own, and a legend
+  stands below the border of its fieldset.

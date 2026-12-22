@@ -1,0 +1,11 @@
+# Wisp script bindings
+
+Based on [Servo components/script_bindings at de9da00](https://github.com/servo/servo/tree/de9da00dea77dee45444a07f1091dc27a291379a/components/script_bindings), MPL-2.0. The manifest expands workspace dependencies at the same revision. The benchmarks are left out.
+
+New interfaces, implemented in [servo-script](../servo-script/WISP.md):
+
+- `MediaSource.webidl`, `SourceBuffer.webidl`, `SourceBufferList.webidl`. `URL.createObjectURL` and `srcObject` accept a `MediaSource`.
+- `MediaCapabilities.webidl` with `navigator.mediaCapabilities.decodingInfo`.
+- `VideoPlaybackQuality.webidl` with `getVideoPlaybackQuality`.
+
+`codegen/Bindings.conf` lists their methods that need a context. Remove this override when upstream has these interfaces.

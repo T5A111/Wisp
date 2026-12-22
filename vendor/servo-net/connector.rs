@@ -53,7 +53,9 @@ impl ServoHttpConnector {
     fn new() -> ServoHttpConnector {
         let mut inner = HyperHttpConnector::new();
         inner.enforce_http(false);
-        inner.set_happy_eyeballs_timeout(None);
+        // Wisp: Try IPv4 when IPv6 does not answer in time. A refused connection takes two
+        // seconds on Windows, which delayed every connection to localhost.
+        inner.set_happy_eyeballs_timeout(Some(Duration::from_millis(250)));
         inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
         ServoHttpConnector { inner }
     }
@@ -308,7 +310,16 @@ struct CertificateErrorOverrideManagerInternal {
     certificates_failing_to_verify: HashMap<ServerName<'static>, CertificateDer<'static>>,
     /// A list of certificates that should be accepted despite encountering verification
     /// errors.
-    overrides: Vec<CertificateDer<'static>>,
+    /// Each one is only valid for the host whose warning the user accepted.
+    overrides: Vec<(String, CertificateDer<'static>)>,
+}
+
+/// Hosts with an accepted certificate error, for the embedder's address bar.
+static WISP_EXCEPTIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether the user accepted a certificate error for `host` in this session.
+pub fn has_exception(host: &str) -> bool {
+    WISP_EXCEPTIONS.lock().iter().any(|known| known == host)
 }
 
 /// This data structure is used to track certificate verification errors and overrides.
@@ -325,8 +336,12 @@ impl CertificateErrorOverrideManager {
 
     /// Add a certificate to this manager's list of certificates for which to ignore
     /// validation errors.
-    pub fn add_override(&self, certificate: &CertificateDer<'static>) {
-        self.0.lock().overrides.push(certificate.clone());
+    pub fn add_override(&self, host: &str, certificate: &CertificateDer<'static>) {
+        self.0
+            .lock()
+            .overrides
+            .push((host.to_owned(), certificate.clone()));
+        WISP_EXCEPTIONS.lock().push(host.to_owned());
     }
 
     /// Given the a string representation of a sever host name, remove information about
@@ -570,8 +585,9 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
         }
 
         // If there's an override for this certificate, just accept it.
-        for cert_with_exception in &*self.override_manager.0.lock().overrides {
-            if *end_entity == *cert_with_exception {
+        let host = server_name.to_str();
+        for (allowed, certificate) in &*self.override_manager.0.lock().overrides {
+            if allowed.as_str() == host.as_ref() && *end_entity == *certificate {
                 return Ok(rustls::client::danger::ServerCertVerified::assertion());
             }
         }

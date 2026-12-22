@@ -796,6 +796,23 @@ pub(super) enum LineItem {
 }
 
 impl LineItem {
+    /// The space this item takes in the inline direction of the line.
+    pub(super) fn inline_size(&self) -> Au {
+        match self {
+            LineItem::InlineStartBoxPaddingBorderMargin(state) => state.pbm_inline_start(),
+            LineItem::InlineEndBoxPaddingBorderMargin(state) => state.pbm_inline_end(),
+            LineItem::TextRun(_, text_run) => text_run
+                .shaped_text_slice
+                .as_ref()
+                .map_or(Au::zero(), |slice| slice.total_advance()),
+            LineItem::Atomic(_, atomic) => atomic.size.inline,
+            LineItem::Tab { advance, .. } => *advance,
+            LineItem::AbsolutelyPositioned(..) |
+            LineItem::Float(..) |
+            LineItem::BlockLevel(..) => Au::zero(),
+        }
+    }
+
     pub(crate) fn is_in_flow_content(&self) -> bool {
         matches!(
             self,

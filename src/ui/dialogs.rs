@@ -25,8 +25,15 @@ fn menu(ui: &mut Ui, anchor: egui::Pos2, pal: &Palette, layout: &Layout) -> Opti
             "Ctrl+Shift+F",
             Action::Immersive,
         ),
+        (
+            Icon::Private,
+            "新增無痕視窗",
+            "Ctrl+Shift+N",
+            Action::Private,
+        ),
         (Icon::Books, "歷史紀錄", "Ctrl+H", Action::History),
         (Icon::Download, "下載管理", "Ctrl+J", Action::Downloads),
+        (Icon::Print, "列印", "Ctrl+P", Action::Print),
         (Icon::Settings, "設定中心", "", Action::Center),
         (
             Icon::Profile,
@@ -35,7 +42,7 @@ fn menu(ui: &mut Ui, anchor: egui::Pos2, pal: &Palette, layout: &Layout) -> Opti
             Action::Spaces,
         ),
     ];
-    let size = vec2(258., 276.);
+    let size = vec2(258., 348.);
     let panel = Rect::from_min_size(anchor.min(ui.max_rect().max - size), size);
     let p = ui.painter();
     pal.pane(p, panel, 14, pal.start);
@@ -50,12 +57,12 @@ fn menu(ui: &mut Ui, anchor: egui::Pos2, pal: &Palette, layout: &Layout) -> Opti
     }
     let mut chosen = None;
     for (i, (icon, label, hint, command)) in rows.into_iter().enumerate() {
-        let gap = if i >= 5 { 8. } else { 0. };
+        let gap = if i >= 7 { 8. } else { 0. };
         let rect = Rect::from_min_size(
             panel.min + vec2(8., 8. + i as f32 * 36. + gap),
             vec2(242., 36.),
         );
-        if i == 5 {
+        if i == 7 {
             p.hline(
                 rect.left() + 6. ..=rect.right() - 6.,
                 rect.top() - 4.,

@@ -9,7 +9,7 @@ vm.runInNewContext(script(require.resolve('../src/engine/responsive.js')), {
 });
 const order = [];
 const images = Array.from({length: 100}, (_, i) => ({
-    localName: 'img', isConnected: true,
+    nodeType: 1, localName: 'img', isConnected: true,
     attrs: {sizes:'auto, 100vw', loading:'lazy', srcset:'a 100w, b 500w'},
     getAttribute(k) { return this.attrs[k]; },
     setAttribute(k,v) { order.push('w'); this.attrs[k] = v; },
@@ -23,16 +23,26 @@ images[0].isConnected = false;
 notify([{type:'childList', addedNodes:[], removedNodes:[images[0]]}]);
 assert.equal(images[0].attrs.sizes, 'auto, 100vw');
 
+class Request { constructor(u) { this.url = new URL(u, 'https://site.test/a/').href; } }
 const read = require('node:fs').readFileSync(require.resolve('../src/engine/cache_read.js'), 'utf8');
-class Cache { async keys() { return []; } }
+const asked = [];
+class Cache { async keys(r) { asked.push(r?.url); return []; } }
 vm.runInNewContext(read, {Cache, isSecureContext:false});
 assert.equal(Cache.prototype.match, undefined);
-vm.runInNewContext(read, {Cache, isSecureContext:true});
+vm.runInNewContext(read, {Cache, Request, isSecureContext:true});
 (async () => {
     assert.equal(await new Cache().match('/asset'), undefined);
+    assert.deepEqual(asked, ['https://site.test/asset']);
     await assert.rejects(new Cache().match(), /Missing request/);
+    for (const ready of [false, true]) {
+        class Navigator { get serviceWorker() { return {}; } }
+        class ServiceWorkerContainer {}
+        if (ready) ServiceWorkerContainer.prototype.ready = 1;
+        vm.runInNewContext(read, {Navigator, ServiceWorkerContainer, isSecureContext:false});
+        assert.equal('serviceWorker' in new Navigator(), ready);
+    }
     const native = Cache.prototype.match = async () => 'native';
-    vm.runInNewContext(read, {Cache, isSecureContext:true});
+    vm.runInNewContext(read, {Cache, Request, isSecureContext:true});
     assert.equal(Cache.prototype.match, native);
     console.log('100 image reads before writes, restoration and Cache fallback passed');
 })().catch(e => { console.error(e); process.exitCode = 1; });

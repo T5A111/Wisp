@@ -400,8 +400,7 @@ GPU 緩衝池 RSS 歸因、長時間播放及裝置移除復原延至後期。�
 
 #### 7A 下載管理（已實作，待實機驗收）
 - Servo 頁面右鍵選擇下載連結或圖片。主選單及 Ctrl+J 開啟 egui 下載管理，可查看進度、取消及複製完成路徑。最多同時四筆，本次工作階段保留最近 50 筆。關閉面板或切換分頁不取消下載。
-- 由既有 Tokio 執行環境發出獨立 HTTP(S) GET，串流寫入系統下載資料夾中的隨機暫存檔。拒絕含帳密的網址、HTTPS 降級重新導向及非 200 回應。檔名取自網址末段並限制字元，重名加序號，不自動開檔。Windows 寫入網際網路來源標記，若磁碟不支援該標記則儲存失敗。
-- 目前僅支援使用者明確選取的公開資源，未帶入 Servo Cookie，也未接管 Content-Disposition、登入附件、blob 或 DRM 視圖下載。獨立請求不經 Servo 攔截器。後續以本機伺服器驗收中斷清理、無長度串流、重名、重新導向及取消競態。
+- Phase 11D 起由頁面本身的導覽請求下載，沿用登入狀態，串流寫入系統下載資料夾中的暫存檔。重名加序號，不自動開檔，並寫入網際網路來源標記。只有 DRM 視圖仍使用獨立連線。細節見 [11D 紀錄](docs/phase-11d.md)。
 
 #### 7B 登入狀態保存與網站資料清除（已實作，待實機驗收）
 - Windows 一般分頁共用 `%LOCALAPPDATA%\Wisp\Servo`，同一資料夾只允許一個 Wisp 執行個體寫入。Servo 管理 localStorage 等網站資料。sessionStorage 與工作階段 Cookie 不跨啟動保留。HTTP 驗證快取僅留記憶體。
@@ -581,6 +580,106 @@ GPU 緩衝池 RSS 歸因、長時間播放及裝置移除復原延至後期。�
 - 開啟 Servo 的 dom_serviceworker_enabled，讓安全環境取得 CacheStorage。此設定同時開啟 Service Worker，尚未驗證背景生命週期。此版 Cache 僅有 keys，故在缺少 match 和 put 時補上空結果查詢，不保存 Response。IndexedDB 維持關閉。
 - 外部遮罩用排版單位比較尺寸，避免小數座標相減讓正方形判斷失準。響應式圖片在同次變更中去重，先讀完寬度再更新 sizes。
 - 執行 node tests/daily11a3.cjs、10A 圖片回歸及 scripts/phase11a.ps1 -Site discord,wiki,shopping。詳見 [實測紀錄](docs/phase-11a.md)。
+
+### Phase 11B 分頁休眠與工作成果保護
+- 透過通用頁面守衛腳本 `src/engine/tab_guard.js` 搭配 `media_policy.rs`、`tab_manager.rs` 檢查背景分頁狀態：可辨識的未提交表單（`input`/`textarea`/`select`/`[contenteditable]`）、中文 IME 組字、選取檔案與進行中上傳（`fetch`/`XMLHttpRequest` 寫入請求）、正在播放或切至背景前播放中的媒體、`beforeunload` 監聽器及焦點位於 `iframe` 內的分頁均禁止自動休眠並延後重查。若頁面檢查失敗、缺守衛或載入未完成，採保守策略維持不休眠。
+- SQLite（WAL + `synchronous=FULL`）新增持久 `session_tabs` 表與 `session_clean` 旗標，於單一交易內原子更新分頁順序、工作空間、釘選、資料夾、網址與捲動位置。僅保存不含帳密、長度上限 4096 位元組的 `http`/`https` 網址，不保存表單內文、Cookie 或網頁記憶體暫存。正常退出時清空工作階段並標記乾淨關閉；異常結束重啟後顯示「上次未正常關閉」復原對話框，明確區分可恢復項目與無法保證恢復項目，且在尚未選擇復原或略過前遭遇二次崩潰仍保留原始工作階段。復原時僅載入前景分頁，其餘背景分頁先以休眠狀態建立並在點選時還原捲動位置。
+- 離線驗證通過 `node tests/tab_guard.cjs`（7 組情境）、既有 JS 單元測試及 Rust 單元測試 14/14（含 `crash_recovery_lifecycle_and_url_filtering`）。桌面整合測試執行 `cargo test --release --locked --offline --bin wisp phase11b_hibernation_and_recovery -- --ignored --nocapture`（4 個獨立子程序階段，8.51 秒通過）：驗證一般分頁休眠與捲動還原（420 px）、未提交表單與中文 IME 事件分流保護、受阻上傳完成後自動休眠、媒體保護，以及兩次連續崩潰後復原（5 分頁僅 1 活躍 WebView，RSS 204.45 MiB）與乾淨重啟無復原提示。
+
+### Phase 11C 登入與輸入
+- `src/engine/prompts.rs` 保存網頁要求（對話框、下拉選單、HTTP 驗證），`src/ui/prompts.rs` 繪製面板。每頁最多 4 筆，背景頁的要求等使用者返回。未回覆即釋放時一律採取消或不變更，關閉程式前必須清空，避免腳本執行緒停在對話框。
+- `src/engine/clipboard.rs` 連接系統剪貼簿，只回應畫面上的頁面。測試使用記憶體剪貼簿，不得讀寫使用者的內容。
+- 分頁記錄開啟者。登入視窗關閉後返回開啟者，雙方仍有 opener 連結時不休眠。跨來源 closed 在此版 Servo 固定為 false，不可作為判斷依據。
+- Service Worker 因 IndexedDB 關閉而無法註冊，已對主文件隱藏。CacheStorage 只有名稱，暫不擴充。
+- 執行 `cargo test --release --locked --offline --bin wisp phase11c -- --ignored --nocapture --test-threads=1`。結果與限制見 [11C 紀錄](docs/phase-11c.md)。
+
+### Phase 11C-1 圖示、字型與記憶體優化
+- [字型修補](vendor/servo-fonts/WISP.md) 讓 Microsoft JhengHei 等英文名稱能對應系統列出的中文名稱，修正全形標點顯示為方框。漢字備用字型依網頁語言與 Windows 地區選擇。
+- [版面修補](vendor/servo-layout/WISP.md) 將單層 mask-image 網址擴充到任意形狀、尺寸、平鋪與跨來源圖片。載入中或失敗時不顯示色塊。亮度遮罩、多層遮罩及子元素遮罩仍未支援。
+- 啟用 Windows 區段堆積，介面中文字型改為檔案映射。[隱藏分頁](vendor/servo-constellation/WISP.md) 10 秒後回收一次 JavaScript 記憶體，與可見網頁共用執行緒時略過。HTTP 快取內容上限為 64 MiB。
+- 量測方式為執行 `footprint::footprint` 桌面測試，以 WISP_FP 指定網站。測試期間須避免鍵鼠操作，並在相同螢幕狀態下比較。
+
+### Phase 11D 上傳與下載
+- [servo-net 修補](vendor/servo-net/WISP.md) 接手附件與無法顯示的導覽回應，原頁面停留不動。`src/engine/files.js` 處理 a[download]、blob: 與 data:，並送出拖放事件。`src/engine/files.rs` 開啟系統選檔對話框。
+- 拖放只把檔案交給游標下的頁面。Servo 不把放下視為使用者操作，Wisp 以一個由 files.js 攔下的按鍵事件觸發選檔，不得改為直接傳遞路徑給頁面。
+- 測試以 WISP_TEST_DOWNLOADS 指定暫存資料夾，不得寫入使用者的下載資料夾。結果與限制見 [11D 紀錄](docs/phase-11d.md)。
+
+### Phase 12 安全性與隱私
+- `src/browser/permissions.rs` 依來源保存位置、通知與剪貼簿的選擇，詢問沿用 11C 的網頁要求面板。背景頁一律拒絕。讀取剪貼簿不得記住「允許」，因為無法分辨提出要求的框架。
+- [servo-net 修補](vendor/servo-net/WISP.md) 將憑證例外限定於單一主機，HSTS 網站不提供例外。[錯誤頁](vendor/servo-default-resources/WISP.md) 改為中文。`tests/tls` 為公開的測試憑證，不得用於其他用途。
+- 無痕視窗為獨立程序，資料夾位於 `%LOCALAPPDATA%\Wisp\Private`，關閉時移除。新增任何會寫入磁碟的功能時，須先檢查 `private::on()`。
+- 多程序以 `multiprocess` 功能保留為實驗，預設關閉。Servo 在 Windows 沒有沙箱。
+- 執行 `cargo test --release --locked --offline --bin wisp phase12 -- --ignored --nocapture`。結果與限制見 [Phase 12 紀錄](docs/phase-12.md)。
+
+### Phase 13 影音與 DRM
+- `src/engine/film.rs` 處理網頁全螢幕、游標與保持螢幕開啟。全螢幕期間不繪製工具列，任何需要介面的動作都會先還原視窗。提示由 Wisp 繪製，不得移除，避免網頁假冒瀏覽器畫面。
+- [腳本核心](vendor/servo-script/WISP.md) 與 [播放後端](vendor/servo-media-gstreamer/WISP.md) 修正播完後無法重播，並讓直接開啟的 HLS 與 DASH 清單立即回報不支援。
+- 執行 `cargo test --release --locked --offline --bin wisp phase13 -- --ignored --nocapture`。結果與限制見 [Phase 13 紀錄](docs/phase-13.md)。
+
+### Phase 14 功能補齊與資源驗收
+- `src/engine/pdf.rs` 以內建頁面取代 PDF 回應，`wisp-pdf:` 位址帶有隨機代碼，其他網頁不得取用。使用過 PDF 後必須經由 `pdf::leave` 結束程序，否則 Windows 會記錄當機。
+- `src/engine/print.rs` 在獨立執行緒開啟列印對話框，列印期間以遮罩隱藏重新排版的畫面。測試只能輸出到檔案。
+- `src/engine/logins.rs` 在使用者按下填入前不得提供任何資料給網頁，且只適用於完全相同的來源。
+- [servo-net 修補](vendor/servo-net/WISP.md) 讀完壓縮回應的結尾，避免伺服器關閉連線。升級 Servo 時必須保留並重跑 phase14_network。
+- 結果與限制見 [Phase 14 紀錄](docs/phase-14.md)。長時間測試以約半小時為上限。
+
+### 網頁顯示與字型
+- 使用者將目標改為先達到日常可用：先修正網頁顯示，再處理分段串流，之後才是 Phase 15 與 16。Live Sync 排在最後，實作前先確認計畫。
+- 結果與限制見 [網頁顯示紀錄](docs/display.md)。修改版面、字型或表單後必須重跑 display_and_fonts，並以 Chrome 截圖對照。
+- `vendor/servo-net/host_limit.rs` 限制沒有 HTTP/2 的主機同時最多 6 個請求。升級 Servo 時必須保留，否則部分網站會封鎖使用者的位址。
+- `vendor/servo-fonts/user_fonts.rs` 套用使用者選擇的字型，不得取代圖示字型。
+
+### 分段串流
+- [資料管理](vendor/servo-media-player/WISP.md) 為自行實作，不使用 GStreamer 的 mse 程式庫。[播放後端](vendor/servo-media-gstreamer/WISP.md) 只負責解碼。
+- 不得恢復 Direct3D 12 解碼器的優先順序，除非確認起播互鎖已修正。升級 GStreamer 時必須在公開影片上反覆切換畫質。
+- 修改影音後必須重跑 streaming 與 phase13 測試。結果與限制見 [分段串流紀錄](docs/streaming.md)。
+
+### 目前進度與後續路線
+
+以下狀態整理至 2026-12-22。已實作表示程式碼已接入，實際網站結果與尚未驗證的情境分開記錄。每次執行一個階段，完成後回報並等待確認。
+
+| 項目 | 目前狀態 |
+|---|---|
+| 介面、頁籤、一般網頁及廣告攔截 | 已實作。一般網站使用 Servo，跨網站顯示仍需回歸驗證 |
+| 下載、登入保存與密碼管理 | 已實作。登入附件與網站主動下載見 11D，密碼填入見 Phase 14。實站驗收待手動確認 |
+| DRM 路由 | 已實作按需建立與釋放控制器。實際授權播放、跨站登入及釋放後系統程序仍待驗證 |
+| Phase 9–10 資源優化 | 多項實驗與部分修改已完成。9H 已完成 25 分鐘、150 輪，資源沒有累積。整體記憶體減半目標尚未達成 |
+| Phase 11A 至 11A-3 | 20 站首輪盤點與通用修正已完成。Discord 偶發空白與 PChome 載入緩慢已於 Phase 14 修正，維基百科仍有局部圖示異常 |
+| Phase 11B 分頁休眠與工作成果保護 | 已實作並通過離線與多程序桌面驗收（未提交輸入、中文 IME、上傳、媒體保護與多次崩潰復原） |
+| Phase 11C 登入與輸入 | 已實作並通過本機登入流程與輸入驗收。真實帳號、實體輸入法及跨程式複製貼上待手動確認 |
+| Phase 11D 上傳與下載 | 已實作並通過本機驗收。真實網站與從檔案總管拖曳待手動確認 |
+| Phase 12 安全性與隱私 | 已實作並通過本機驗收。多程序評估後維持關閉。實際通知與定位待手動確認 |
+| Phase 13 影音與 DRM | 全螢幕、快轉、重播、同步與硬體解碼已通過本機驗收。DRM 網站待使用者帳號驗證 |
+| 分段串流 | 已實作並通過本機測試。YouTube、Twitch、Bilibili、Vimeo 與 Dailymotion 未登入時可播放。登入後的內容待手動確認 |
+| 網頁顯示與字型 | 已修正並通過本機測試與首頁對照，可更換字型。內頁與登入後的畫面待手動確認 |
+| Phase 14 功能補齊與資源驗收 | PDF、列印、密碼填入、連線修正與壓力測試已通過本機驗收。實體印表機與真實網站登入待手動確認 |
+
+#### 網頁顯示待手動確認
+- 以日常使用的網站確認內頁與登入後的畫面，並在設定中更換字型。
+
+#### Phase 11C 待手動確認
+- 以真實帳號驗證 Google、Microsoft 與第三方授權登入，並用微軟注音及跨程式複製貼上確認輸入。
+
+#### Phase 11D 待手動確認
+- 在雲端硬碟與信箱下載附件，並從檔案總管拖曳檔案上傳。
+
+#### Phase 12 待手動確認
+- 允許一個網站的通知與位置，確認 Windows 通知可點選返回，位置正確。更新維護機制併入 Phase 15。
+
+#### Phase 13 待手動確認
+- 以自己的帳號驗證 DRM 白名單網站的登入、授權播放、全螢幕、跨引擎導覽與控制器釋放。不得將一般網站導向原生引擎。
+
+#### 分段串流待手動確認
+- 以自己的帳號在常用串流網站播放、切換畫質與全螢幕。直接開啟的 HLS 清單維持不支援，由網站自己的播放器處理。
+
+#### Phase 14 待手動確認
+- 以實體印表機列印網頁與 PDF，並在常用網站確認密碼的儲存與填入。
+
+#### Phase 15 發行與更新
+- 規劃 Windows 安裝、必要 DLL 與 GStreamer 外掛部署、版本管理及更新。驗證乾淨環境啟動與回滾。
+
+#### Phase 16 日常使用驗收
+- 使用固定網站清單驗證登入、搜尋、輸入、上下載、播放、休眠復原、關閉重啟及長時間穩定性。記錄失敗情境與尚未支援的能力，再決定是否進入日常測試版本。
 
 ## 6. 工程禁令與品質守則
 1. **嚴禁本末倒置：** `wry` 僅允許存在於 `src/engine/drm_host.rs` 中，且嚴禁在未命中 DRM 網域時預先初始化任何 `wry` 實例。

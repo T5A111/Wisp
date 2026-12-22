@@ -26,6 +26,7 @@ use servo_url::ServoUrl;
 use style::Zero;
 use style::color::{AbsoluteColor, ColorSpace};
 use style::computed_values::background_blend_mode::SingleComputedValue as BackgroundBlendMode;
+use style::computed_values::background_clip::single_value::T as BackgroundClip;
 use style::computed_values::border_image_outset::T as BorderImageOutset;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
@@ -83,6 +84,7 @@ mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
 mod stacking_context;
+mod text_background;
 
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use paint_timing_handler::{
@@ -458,6 +460,10 @@ impl DisplayListBuilder<'_> {
                     &[],
                     rule,
                 )
+            } else if clip.rect.width().min(clip.rect.height()) > 256. {
+                // A section of the page. Hiding it whenever its shape changes is worse than
+                // showing its corners for a moment.
+                self.wr().define_clip_rect(spatial_id, clip.rect)
             } else {
                 // Do not reveal unclipped content while the image cache is pending.
                 self.wr().define_clip_rect(spatial_id, LayoutRect::zero())
@@ -497,10 +503,14 @@ impl DisplayListBuilder<'_> {
         let (w, h) = (rect.width(), rect.height());
         let rule = if poly.evenodd { "evenodd" } else { "nonzero" };
         let mut data = format!(
-            r#"data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none"><polygon fill="white" fill-rule="{rule}" points=""#
+            r#"data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none"><path fill="white" fill-rule="{rule}" d=""#
         );
-        for (x, y) in &poly.points {
-            write!(data, "{x},{y} ").ok()?;
+        for outline in &poly.outlines {
+            for (index, (x, y)) in outline.iter().enumerate() {
+                let command = if index == 0 { 'M' } else { 'L' };
+                write!(data, "{command}{x},{y}").ok()?;
+            }
+            data.push('Z');
         }
         data.push_str("\"/></svg>");
         let image = self
@@ -512,7 +522,11 @@ impl DisplayListBuilder<'_> {
                 net_traits::request::InternalRequest::Yes,
             )
             .ok()?;
-        let pixels = |v: f32| (v * self.device_pixel_ratio.get()).ceil().clamp(1., 2048.) as i32;
+        // The mask is stretched over the clip, so a large one can do with fewer pixels.
+        const MAX_PIXELS: f32 = 2048. * 1024.;
+        let scale = self.device_pixel_ratio.get();
+        let scale = scale * (MAX_PIXELS / (w * h * scale * scale)).sqrt().min(1.);
+        let pixels = |v: f32| (v * scale).ceil().clamp(1., 4096.) as i32;
         self.image_resolver.image_key_from_cached_image(
             &image,
             DeviceIntSize::new(pixels(w), pixels(h)),
@@ -1458,6 +1472,17 @@ impl Fragment {
         let parent_style = fragment.style();
         let common = builder.common_properties(state, glyph_bounds, &parent_style);
 
+        if let Some(background) = &state.text_background {
+            let em_size = metrics.em_size.max(largest_advance).to_f32_px();
+            background.paint(
+                builder,
+                &common,
+                glyph_bounds,
+                fragment.font_key,
+                em_size * 1.5,
+            );
+        }
+
         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
         // back).
         let shadows = &parent_style.get_inherited_text().text_shadow;
@@ -1641,6 +1666,19 @@ struct BuilderForBoxFragment<'a> {
     content_edge_clip_chain_id: RefCell<Option<ClipChainId>>,
 }
 
+/// How `mask-image` affects a solid background color.
+enum BackgroundMask {
+    /// There is no mask, or none that this can represent.
+    Unmasked,
+    /// The mask hides everything, for example while its image is loading.
+    Transparent,
+    Image {
+        key: wr::ImageKey,
+        tiles: background::TileLayout,
+        painting_area: LayoutRect,
+    },
+}
+
 impl<'a> BuilderForBoxFragment<'a> {
     fn new(
         fragment: &'a BoxFragmentWithStyle<'a>,
@@ -1764,11 +1802,15 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
 
         self.build_backdrop_filter(builder, state);
-        self.build_background(builder, state);
+        let is_plain_control = self.build_plain_control(builder, state);
+        if !is_plain_control {
+            self.build_background(builder, state);
+        }
         self.build_box_shadow(builder, state);
-        if !self.fragment.is_table_grid_with_collapsed_borders() {
+        if !is_plain_control && !self.fragment.is_table_grid_with_collapsed_borders() {
             self.build_border(builder, state);
         }
+        self.build_form_control(builder, state);
 
         let style = &self.fragment.style;
         if style.participates_in_hit_testing(self.fragment.box_fragment.base.flags) {
@@ -1789,61 +1831,273 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
     }
 
-    // Single same-origin HTTPS mask on a small square solid-color background.
-    fn icon_mask(
+    /// Text fields and buttons with the border of the user agent sheet. Pages see the traditional
+    /// 3D border of two pixels in its styles and size, but Chromium paints a thin rounded line.
+    fn build_plain_control(
+        &mut self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+    ) -> bool {
+        use style::values::computed::{Appearance, BorderStyle, Image};
+
+        let style = self.fragment.style();
+        if style.get_box().appearance != Appearance::Auto {
+            return false;
+        }
+        let border = style.get_border();
+        let radius = match border.border_top_style {
+            BorderStyle::Inset => 2.,
+            BorderStyle::Outset => 3.,
+            _ => return false,
+        };
+        let widths = self.fragment.border().to_webrender();
+        if [widths.top, widths.right, widths.bottom, widths.left] != [2.; 4] ||
+            [
+                border.border_right_style,
+                border.border_bottom_style,
+                border.border_left_style,
+            ] != [border.border_top_style; 3] ||
+            !self.border_radius().is_zero() ||
+            !matches!(
+                &style.get_background().background_image.0[..],
+                [Image::None]
+            )
+        {
+            return false;
+        }
+
+        // The user agent sheet has a light border for disabled controls only.
+        let color = rgba(style.resolve_color(&border.border_top_color));
+        let level = if color.r > 0.8 && color.r < 0.9 {
+            0.83
+        } else {
+            0.463
+        };
+        let area = self.border_rect;
+        let background = rgba(style.resolve_color(&style.get_background().background_color));
+        let common = builder.common_properties(state, area, style);
+        let radii = BorderRadius::uniform(radius);
+        if background.a > 0. {
+            let mut common = common;
+            if let Some(clip) = builder.maybe_create_clip(state, radii, area, false) {
+                common.clip_chain_id = clip;
+            }
+            builder.wr().push_rect(&common, area, background);
+        }
+        let side = wr::BorderSide {
+            color: ColorF::new(level, level, level, 1.),
+            style: wr::BorderStyle::Solid,
+        };
+        builder.wr().push_border(
+            &common,
+            area,
+            SideOffsets2D::new_all_same(1.),
+            wr::BorderDetails::Normal(wr::NormalBorder {
+                top: side,
+                right: side,
+                bottom: side,
+                left: side,
+                radius: radii,
+                do_aa: true,
+            }),
+        );
+        builder.mark_is_paintable();
+        true
+    }
+
+    /// Checkboxes and radio buttons, in the look of Chromium.
+    fn build_form_control(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+        use style::values::computed::Appearance;
+        use style::values::generics::color::ColorOrAuto;
+
+        let style = self.fragment.style();
+        let appearance = style.get_box().appearance;
+        let (is_radio, is_on) = match appearance {
+            Appearance::Checkbox => (false, false),
+            Appearance::CheckboxChecked | Appearance::CheckboxMixed => (false, true),
+            Appearance::Radio => (true, false),
+            Appearance::RadioChecked => (true, true),
+            _ => return,
+        };
+
+        // The control is a square in the middle of the box.
+        let area = *self.content_rect();
+        let size = area.width().min(area.height());
+        if size <= 0. {
+            return;
+        }
+        let origin = area.center() - LayoutVector2D::new(size / 2., size / 2.);
+        let square = LayoutRect::from_origin_and_size(origin, LayoutSize::new(size, size));
+
+        // The user agent sheet makes disabled controls grey.
+        let text_color = rgba(style.get_inherited_text().color);
+        let is_disabled = text_color == rgba(AbsoluteColor::srgb_legacy(128, 128, 128, 1.0));
+        let grey = |level: f32| ColorF::new(level, level, level, 1.0);
+        let accent = match &style.get_inherited_ui().accent_color {
+            _ if is_disabled => grey(0.8),
+            ColorOrAuto::Color(color) => rgba(style.resolve_color(color)),
+            ColorOrAuto::Auto => ColorF::new(0.0, 0.459, 1.0, 1.0),
+        };
+        let outline = match (is_on, is_disabled) {
+            (true, _) => accent,
+            (false, true) => grey(0.8),
+            (false, false) => grey(0.463),
+        };
+        let radius = if is_radio { size / 2. } else { size * 2.5 / 13. };
+        let line = (size / 13.).max(1.);
+
+        let common = builder.common_properties(state, square, style);
+        let fill = |builder: &mut DisplayListBuilder, inset: f32, color: ColorF| {
+            let rect = square.inflate(-inset, -inset);
+            let radii = BorderRadius::uniform((radius - inset).max(0.));
+            let clip = builder.maybe_create_clip(state, radii, rect, false);
+            let mut common = common;
+            if let Some(clip) = clip {
+                common.clip_chain_id = clip;
+            }
+            builder.wr().push_rect(&common, rect, color);
+        };
+        fill(builder, 0., outline);
+        if is_radio {
+            fill(builder, line, ColorF::WHITE);
+            if is_on {
+                fill(builder, size * 0.23, accent);
+            }
+        } else if !is_on {
+            fill(builder, line, ColorF::WHITE);
+        }
+
+        if appearance == Appearance::CheckboxMixed {
+            let bar = LayoutRect::from_origin_and_size(
+                origin + LayoutVector2D::new(size * 3. / 13., size * 5.5 / 13.),
+                LayoutSize::new(size * 7. / 13., size * 2. / 13.),
+            );
+            builder.wr().push_rect(&common, bar, ColorF::WHITE);
+        } else if appearance == Appearance::CheckboxChecked {
+            // The tick of a control that is 13 units wide.
+            const TICK: [(f32, f32); 6] = [
+                (2.6, 6.7),
+                (3.8, 5.5),
+                (5.6, 7.3),
+                (9.4, 3.2),
+                (10.6, 4.3),
+                (5.6, 9.7),
+            ];
+            let Some(node) = self.fragment.base.tag.map(|tag| tag.node) else {
+                return;
+            };
+            let tick = clip::PolygonClip {
+                node,
+                outlines: vec![
+                    TICK.map(|(x, y)| (x * size / 13., y * size / 13.))
+                        .to_vec(),
+                ],
+                evenodd: false,
+            };
+            if let Some(image) = builder.polygon_image(&tick, square) {
+                builder.wr().push_image(
+                    &common,
+                    square,
+                    wr::ImageRendering::Auto,
+                    wr::AlphaType::PremultipliedAlpha,
+                    image,
+                    ColorF::WHITE,
+                );
+            }
+        }
+        builder.mark_is_paintable();
+    }
+
+    /// A single `mask-image: url()` layer over a solid background color.
+    fn background_mask(
         &self,
         builder: &DisplayListBuilder,
         painter: &BackgroundPainter,
-        bounds: LayoutRect,
-    ) -> Option<(wr::ImageKey, LayoutRect)> {
-        use app_units::Au;
-        use style::values::computed::{Image, MaskMode, background::BackgroundSize};
-        use style::values::specified::background::BackgroundRepeatKeyword::NoRepeat;
+    ) -> BackgroundMask {
+        use style::computed_values::background_clip::single_value::T as Clip;
+        use style::computed_values::background_origin::single_value::T as Origin;
+        use style::values::computed::{Image, MaskMode};
+
         let svg = painter.style.get_svg();
-        let [mask @ Image::Url(source)] = &svg.mask_image.0[..] else { return None };
-        // Subtracting translated f32 endpoints can leave a fractional error.
-        // Compare at layout precision, including the repeat/size check below.
-        let basis = Au::from_f32_px(bounds.width());
-        let side = basis.to_f32_px();
-        if basis != Au::from_f32_px(bounds.height()) || side <= 0. || side > 128. || bounds != self.border_rect
-            || !matches!(&painter.style.get_background().background_image.0[..], [Image::None])
+        let [mask @ Image::Url(source)] = &svg.mask_image.0[..] else {
+            return BackgroundMask::Unmasked;
+        };
+        if painter.positioning_area_override.is_some()
+            || painter.painting_area_override.is_some()
+            || !matches!(
+                &painter.style.get_background().background_image.0[..],
+                [Image::None]
+            )
             || matches!(svg.mask_mode.0.first(), Some(MaskMode::Luminance))
         {
-            return None;
+            return BackgroundMask::Unmasked;
         }
-        let url = source.url()?;
-        if url.scheme() != "https" || url.fragment().is_some()
-            || ServoUrl::from(url.clone()).origin() != builder.image_resolver.origin
-        {
-            return None;
-        }
-        let node = self.fragment.base.tag.map(|tag| tag.node);
-        let ResolvedImage::Image { image, size, .. } =
-            builder.image_resolver.resolve_image(node, mask).ok()? else { return None };
-        if size.width != size.height || size.width <= 0. { return None }
-        let tile = match svg.mask_size.0.first()? {
-            BackgroundSize::Contain | BackgroundSize::Cover => side,
-            BackgroundSize::ExplicitSize { width, height } => {
-                let w = width.non_auto().map(|v| v.0.to_used_value(basis));
-                let h = height.non_auto().map(|v| v.0.to_used_value(basis));
-                if w.is_some() && h.is_some() && w != h { return None }
-                w.or(h).map_or(size.width, |v| v.to_f32_px())
-            },
+        // A fragment can name a <mask> element, which is not an image.
+        let Some(node) = self.fragment.base.tag.map(|tag| tag.node) else {
+            return BackgroundMask::Unmasked;
         };
-        if tile <= 0. || tile > 512. { return None }
-        let repeat = svg.mask_repeat.0.first()?;
-        let free = Au::from_f32_px(side - tile);
-        let x = svg.mask_position_x.0.first()?.to_used_value(free).to_f32_px();
-        let y = svg.mask_position_y.0.first()?.to_used_value(free).to_f32_px();
-        if (tile != side || x != 0. || y != 0.) && (repeat.0 != NoRepeat || repeat.1 != NoRepeat) {
-            return None;
+        if source.url().is_none_or(|url| {
+            url.fragment().is_some() || !matches!(url.scheme(), "http" | "https" | "data" | "blob")
+        }) {
+            return BackgroundMask::Unmasked;
         }
-        let rect = LayoutRect::from_origin_and_size(
-            bounds.min + euclid::vec2(x, y), euclid::size2(tile, tile),
+
+        // From <https://drafts.fxtf.org/css-masking-1/#the-mask-image>:
+        // > A mask reference that is an empty image (zero width or zero height), that
+        // > fails to download, [...] still counts as an image layer of transparent black.
+        // An image which is still loading must not flash its solid backdrop either.
+        let Ok(ResolvedImage::Image { image, size, .. }) =
+            builder.image_resolver.resolve_image(Some(node), mask)
+        else {
+            return BackgroundMask::Transparent;
+        };
+        if size.width <= 0. || size.height <= 0. {
+            return BackgroundMask::Transparent;
+        }
+
+        let positioning_area = match background::get_cyclic(&svg.mask_origin.0, 0) {
+            Origin::ContentBox => *self.content_rect(),
+            Origin::PaddingBox => *self.padding_rect(),
+            Origin::BorderBox => self.border_rect,
+        };
+        let painting_area = match background::get_cyclic(&svg.mask_clip.0, 0) {
+            Clip::ContentBox => *self.content_rect(),
+            Clip::PaddingBox => *self.padding_rect(),
+            _ => self.border_rect,
+        };
+        let Some(tiles) = background::layout_tiles(
+            positioning_area,
+            painting_area,
+            background::get_cyclic(&svg.mask_size.0, 0),
+            background::get_cyclic(&svg.mask_repeat.0, 0),
+            background::get_cyclic(&svg.mask_position_x.0, 0),
+            background::get_cyclic(&svg.mask_position_y.0, 0),
+            NaturalSizes::from_width_and_height(size.width, size.height),
+        ) else {
+            return BackgroundMask::Transparent;
+        };
+
+        // Vector masks are rasterized for the size they are shown at. Bound the
+        // texture; WebRender scales the rest.
+        const MAX_MASK_TEXTURE: f32 = 2048.;
+        let scale = builder.device_pixel_ratio.get();
+        let longest = tiles.tile_size.width.max(tiles.tile_size.height) * scale;
+        let raster_size = image_raster_size(
+            tiles.tile_size.width,
+            tiles.tile_size.height,
+            scale * (MAX_MASK_TEXTURE / longest).min(1.),
         );
-        let raster = image_raster_size(tile, tile, builder.device_pixel_ratio.get());
-        let key = builder.image_resolver.image_key_from_cached_image(&image, raster, node)?;
-        Some((key, rect))
+        match builder
+            .image_resolver
+            .image_key_from_cached_image(&image, raster_size, Some(node))
+        {
+            Some(key) => BackgroundMask::Image {
+                key,
+                tiles,
+                painting_area,
+            },
+            None => BackgroundMask::Transparent,
+        }
     }
 
     fn build_background_for_painter(
@@ -1854,36 +2108,77 @@ impl<'a> BuilderForBoxFragment<'a> {
     ) {
         let b = painter.style.get_background();
         let background_color = painter.style.resolve_color(&b.background_color);
-        if background_color.alpha > 0.0 {
+        let is_clipped_to_text = *background::get_cyclic(
+            &b.background_clip.0,
+            b.background_image.0.len() - 1,
+        ) == BackgroundClip::Text;
+        if background_color.alpha > 0.0 && !is_clipped_to_text {
             // https://drafts.csswg.org/css-backgrounds/#background-color
             // “The background color is clipped according to the background-clip
             //  value associated with the bottom-most background image layer.”
             let layer_index = b.background_image.0.len() - 1;
             let bounds = painter.painting_area(self, builder, layer_index);
             let common = painter.common_properties(self, builder, state, layer_index, bounds);
-            if let Some((key, tile)) = self.icon_mask(builder, painter, bounds) {
-                // WR 0.70 rejects image clips on quads. Tint the mask directly,
-                // preserving the sampled alpha and existing background clips.
-                let color = rgba(background_color);
-                let tint = wr::FilterOp::ColorMatrix([
-                    0., 0., 0., 0.,
-                    0., 0., 0., 0.,
-                    0., 0., 0., 0.,
-                    0., 0., 0., color.a,
-                    color.r, color.g, color.b, 0.,
-                ]);
-                builder.wr().push_stacking_context(
-                    common.spatial_id, PrimitiveFlags::default(), None,
-                    TransformStyle::Flat, MixBlendMode::Normal, &[tint], &[],
-                    RasterSpace::Screen, StackingContextFlags::empty(), None,
-                );
-                builder.wr().push_image(
-                    &common, tile, wr::ImageRendering::Auto,
-                    wr::AlphaType::PremultipliedAlpha, key, wr::ColorF::WHITE,
-                );
-                builder.wr().pop_stacking_context();
-                builder.mark_is_paintable();
-                return;
+            match self.background_mask(builder, painter) {
+                BackgroundMask::Unmasked => {},
+                BackgroundMask::Transparent => return,
+                BackgroundMask::Image {
+                    key,
+                    tiles,
+                    painting_area,
+                } => {
+                    let mut common = common;
+                    let Some(clip_rect) = common.clip_rect.intersection(&painting_area) else {
+                        return;
+                    };
+                    common.clip_rect = clip_rect;
+                    // WR 0.70 rejects image clips on quads. Tint the mask directly,
+                    // preserving the sampled alpha and existing background clips.
+                    let color = rgba(background_color);
+                    let tint = wr::FilterOp::ColorMatrix([
+                        0., 0., 0., 0., //
+                        0., 0., 0., 0., //
+                        0., 0., 0., 0., //
+                        0., 0., 0., color.a, //
+                        color.r, color.g, color.b, 0.,
+                    ]);
+                    builder.wr().push_stacking_context(
+                        common.spatial_id,
+                        PrimitiveFlags::default(),
+                        None,
+                        TransformStyle::Flat,
+                        MixBlendMode::Normal,
+                        &[tint],
+                        &[],
+                        RasterSpace::Screen,
+                        StackingContextFlags::empty(),
+                        None,
+                    );
+                    if tiles.repeat {
+                        builder.wr().push_repeating_image(
+                            &common,
+                            tiles.bounds,
+                            tiles.tile_size,
+                            tiles.tile_spacing,
+                            wr::ImageRendering::Auto,
+                            wr::AlphaType::PremultipliedAlpha,
+                            key,
+                            wr::ColorF::WHITE,
+                        );
+                    } else {
+                        builder.wr().push_image(
+                            &common,
+                            tiles.bounds,
+                            wr::ImageRendering::Auto,
+                            wr::AlphaType::PremultipliedAlpha,
+                            key,
+                            wr::ColorF::WHITE,
+                        );
+                    }
+                    builder.wr().pop_stacking_context();
+                    builder.mark_is_paintable();
+                    return;
+                },
             }
             builder
                 .wr()
@@ -2026,6 +2321,10 @@ impl<'a> BuilderForBoxFragment<'a> {
         let node = self.fragment.base.tag.map(|tag| tag.node);
         // Reverse because the property is top layer first, we want to paint bottom layer first.
         for (index, image) in b.background_image.0.iter().enumerate().rev() {
+            // Painted together with the text, see `text_background`.
+            if *background::get_cyclic(&b.background_clip.0, index) == BackgroundClip::Text {
+                continue;
+            }
             let Ok(resolved_image) = builder.image_resolver.resolve_image(node, image) else {
                 continue;
             };

@@ -10,8 +10,11 @@ use servo_base::id::ScrollTreeNodeId;
 use style::values::computed::basic_shape::{BasicShape, ClipPath};
 use style::values::computed::position::Position;
 use style::values::computed::{Length, LengthPercentage};
-use style::values::generics::basic_shape::{GenericShapeRadius, ShapeBox, ShapeGeometryBox};
+use style::values::generics::basic_shape::{
+    FillRule, GenericPathOrShapeFunction, GenericShapeRadius, ShapeBox, ShapeGeometryBox,
+};
 use style::values::generics::position::GenericPositionOrAuto;
+use style_traits::CssWriter;
 use webrender_api::BorderRadius;
 use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize};
 
@@ -52,8 +55,37 @@ pub(crate) struct Clip {
 pub(crate) struct PolygonClip {
     #[ignore_malloc_size_of = "Opaque node identifier"]
     pub node: style::dom::OpaqueNode,
-    pub points: Vec<(f32, f32)>,
+    /// Closed outlines relative to the rectangle of the clip, with at least three points each.
+    pub outlines: Vec<Vec<(f32, f32)>>,
     pub evenodd: bool,
+}
+
+/// More points than this are not a shape that somebody drew by hand.
+const MAX_CLIP_POINTS: usize = 8192;
+
+/// The outlines of an SVG path, with curves turned into short lines.
+fn path_outlines(data: &str) -> Option<Vec<Vec<(f32, f32)>>> {
+    let path = kurbo::BezPath::from_svg(data).ok()?;
+    let mut outlines: Vec<Vec<(f32, f32)>> = Vec::new();
+    kurbo::flatten(path, 0.05, |element| match element {
+        kurbo::PathEl::MoveTo(point) => outlines.push(vec![(point.x as f32, point.y as f32)]),
+        kurbo::PathEl::LineTo(point) => {
+            if let Some(outline) = outlines.last_mut() {
+                outline.push((point.x as f32, point.y as f32));
+            }
+        },
+        _ => {},
+    });
+    Some(outlines)
+}
+
+/// Whether the outline is an upright rectangle. These need no image.
+fn is_upright_rectangle(outline: &[(f32, f32)]) -> bool {
+    let [a, b, c, d] = outline else {
+        return false;
+    };
+    (a.0 == b.0 && b.1 == c.1 && c.0 == d.0 && d.1 == a.1) ||
+        (a.1 == b.1 && b.0 == c.0 && c.1 == d.1 && d.0 == a.0)
 }
 
 /// A simple vector of [`Clip`] that is built during `StackingContextTree` construction.
@@ -118,42 +150,37 @@ impl StackingContextTreeClipStore {
                         parent_clip_chain_id,
                     ),
                 BasicShape::Polygon(ref poly) => {
-                    let node = box_fragment.base.tag?.node;
                     let w = Length::new(layout_rect.width());
                     let h = Length::new(layout_rect.height());
-                    if !(3..=512).contains(&poly.coordinates.len())
-                        || layout_rect.is_empty()
-                        || layout_rect.width() > 1024.
-                        || layout_rect.height() > 1024.
-                    {
-                        return None;
-                    }
-                    let mut points = Vec::with_capacity(poly.coordinates.len());
-                    for p in &poly.coordinates[..] {
-                        let x = p.0.resolve(w).px();
-                        let y = p.1.resolve(h).px();
-                        if !x.is_finite() || !y.is_finite() {
-                            return None;
-                        }
-                        points.push((x, y));
-                    }
-                    let id = self.add(
-                        BorderRadius::default(),
+                    let outline = poly
+                        .coordinates
+                        .iter()
+                        .map(|point| (point.0.resolve(w).px(), point.1.resolve(h).px()))
+                        .collect();
+                    self.add_for_outlines(
+                        vec![outline],
+                        matches!(poly.fill, FillRule::Evenodd),
                         layout_rect,
                         parent_scroll_node_id,
                         parent_clip_chain_id,
-                    );
-                    self.0[id.0].polygon = Some(Box::new(PolygonClip {
-                        node,
-                        points,
-                        evenodd: matches!(
-                            poly.fill,
-                            style::values::generics::basic_shape::FillRule::Evenodd
-                        ),
-                    }));
-                    Some(id)
+                        box_fragment,
+                    )
                 },
-                BasicShape::PathOrShape(_) => None,
+                BasicShape::PathOrShape(GenericPathOrShapeFunction::Path(ref path)) => {
+                    let mut data = String::new();
+                    path.path
+                        .to_css(&mut CssWriter::new(&mut data), false)
+                        .ok()?;
+                    self.add_for_outlines(
+                        path_outlines(&data)?,
+                        matches!(path.fill, FillRule::Evenodd),
+                        layout_rect,
+                        parent_scroll_node_id,
+                        parent_clip_chain_id,
+                        box_fragment,
+                    )
+                },
+                BasicShape::PathOrShape(GenericPathOrShapeFunction::Shape(_)) => None,
             }
         } else {
             Some(self.add(
@@ -170,6 +197,62 @@ impl StackingContextTreeClipStore {
                 parent_clip_chain_id,
             ))
         }
+    }
+
+    /// Clip to outlines that are relative to `layout_rect`. They may reach outside of it.
+    fn add_for_outlines(
+        &mut self,
+        mut outlines: Vec<Vec<(f32, f32)>>,
+        evenodd: bool,
+        layout_rect: LayoutRect,
+        parent_scroll_node_id: ScrollTreeNodeId,
+        parent_clip_chain_id: ClipId,
+        box_fragment: &BoxFragmentWithStyle<'_>,
+    ) -> Option<ClipId> {
+        let node = box_fragment.base.tag?.node;
+        // Fewer than three points enclose nothing.
+        outlines.retain(|outline| outline.len() > 2);
+        let points = || outlines.iter().flatten();
+        if points().count() > MAX_CLIP_POINTS ||
+            points().any(|point| !point.0.is_finite() || !point.1.is_finite())
+        {
+            return None;
+        }
+        let mut bounds = points().fold(None, |bounds: Option<LayoutRect>, point| {
+            let point = LayoutPoint::new(point.0, point.1);
+            let point = LayoutRect::new(point, point);
+            Some(bounds.map_or(point, |bounds| {
+                LayoutRect::new(bounds.min.min(point.min), bounds.max.max(point.max))
+            }))
+        });
+        // Shapes can be far larger than what they clip. Keep some room for overflowing content.
+        const ROOM: f32 = 1024.;
+        bounds = bounds.and_then(|bounds| {
+            bounds.intersection(&LayoutRect::new(
+                LayoutPoint::new(-ROOM, -ROOM),
+                LayoutPoint::new(layout_rect.width() + ROOM, layout_rect.height() + ROOM),
+            ))
+        });
+        let bounds = bounds.unwrap_or_else(LayoutRect::zero);
+        let rectangle = bounds.is_empty() ||
+            matches!(&outlines[..], [outline] if is_upright_rectangle(outline));
+        let id = self.add(
+            BorderRadius::default(),
+            bounds.translate(layout_rect.min.to_vector()),
+            parent_scroll_node_id,
+            parent_clip_chain_id,
+        );
+        if !rectangle {
+            for point in outlines.iter_mut().flatten() {
+                *point = (point.0 - bounds.min.x, point.1 - bounds.min.y);
+            }
+            self.0[id.0].polygon = Some(Box::new(PolygonClip {
+                node,
+                outlines,
+                evenodd,
+            }));
+        }
+        Some(id)
     }
 
     #[servo_tracing::instrument(name = "StackingContextClipStore::add_for_basic_shape", skip_all)]
@@ -365,4 +448,22 @@ fn compute_shape_radius_for_ellipse(
         },
     };
     LayoutSize::new(radius_x, radius_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_become_closed_outlines() {
+        let outlines = path_outlines("M0 0h10v10H0ZM2 2v4h4Z").unwrap();
+        assert_eq!(outlines.len(), 2);
+        assert!(is_upright_rectangle(&outlines[0]));
+        assert!(!is_upright_rectangle(&outlines[1]));
+        let circle = path_outlines("M0 5A5 5 0 0 1 10 5A5 5 0 0 1 0 5Z").unwrap();
+        assert!(circle[0].len() > 8);
+        for (x, y) in &circle[0] {
+            assert!(((x - 5.).hypot(y - 5.) - 5.).abs() < 0.1);
+        }
+    }
 }

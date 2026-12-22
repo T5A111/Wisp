@@ -381,6 +381,23 @@ pub(crate) struct SharedTextRunData {
 }
 
 impl SharedTextRunData {
+    /// Data for text that layout adds itself, which has no place in the document.
+    pub(crate) fn for_generated_text(
+        text_content: Arc<OnceLock<String>>,
+        inline_styles: SharedInlineStyles,
+    ) -> Self {
+        Self {
+            text_content,
+            inline_styles,
+            character_range_in_ifc_text: Utf32CodeUnits(0)..Utf32CodeUnits(0),
+            original_offset: Utf32CodeUnits(0),
+            selection: AtomicRefCell::new(None),
+            paints_caret: AtomicBool::new(false),
+            needs_caret_placeholder: false,
+            offset_map: ArcRefCell::new(OffsetMap::default()),
+        }
+    }
+
     /// Map a range in the originating `TextRun`'s DOM node text into the range in the
     /// `TextRun`'s layout transformed (by white space collapse and `text-transform`)
     /// text.

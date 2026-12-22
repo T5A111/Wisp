@@ -1,0 +1,189 @@
+<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><title>{{title}}</title>
+<style nonce="{{nonce}}">
+:root{--back:#e6e7eb;--bar:#fbfbfd;--ink:#24262b;--soft:#6c717c;--line:#d5d7de;--hover:#e9eaf0}
+@media (prefers-color-scheme:dark){:root{--back:#25272c;--bar:#1b1c20;--ink:#e9eaee;--soft:#9ba0ab;--line:#373a42;--hover:#2d3038}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--back);color:var(--ink);font:14px "Segoe UI","Microsoft JhengHei UI",sans-serif}
+#bar{position:fixed;top:0;left:0;right:0;height:44px;padding:0 10px;display:flex;align-items:center;gap:4px;background:var(--bar);border-bottom:1px solid var(--line);z-index:1}
+#name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;padding:0 6px}
+button{height:30px;min-width:30px;padding:0 9px;border:0;border-radius:7px;background:transparent;color:inherit;font:inherit}
+button:hover{background:var(--hover)}
+input{height:28px;border:1px solid var(--line);border-radius:7px;background:transparent;color:inherit;font:inherit;padding:0 6px}
+#page{width:52px;text-align:center}
+#count,#size{color:var(--soft);white-space:nowrap}
+#size{width:46px;text-align:center}
+#pages{padding:60px 16px 16px;min-width:min-content}
+.page{position:relative;margin:0 auto 12px;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);overflow:hidden}
+.page canvas{position:absolute;left:0;top:0;width:100%;height:100%}
+#note{position:fixed;left:0;right:0;top:40%;text-align:center;padding:0 24px}
+#note p{margin:0 0 14px}
+#key{width:220px}
+[hidden]{display:none!important}
+</style>
+<div id="bar"><span id="name"></span><input id="page" aria-label="頁碼" value="1"><span id="count"></span>
+<button id="out" title="縮小" aria-label="縮小">−</button><span id="size"></span><button id="in" title="放大" aria-label="放大">+</button>
+<button id="fit" title="符合寬度">符合寬度</button><button id="print" title="列印">列印</button><button id="save" title="下載">下載</button></div>
+<div id="pages"></div>
+<div id="note"><p id="text">正在載入…</p><form id="lock" hidden><input id="key" type="password" aria-label="PDF 密碼" autocomplete="off"> <button>開啟</button></form></div>
+<script nonce="{{nonce}}">
+'use strict';
+(() => {
+const BASE = 'wisp-pdf:{{token}}/', $ = id => document.getElementById(id);
+const TOP = 60, GAP = 12, SIDE = 16, KEEP = 1, LIMIT = 16e6;
+let sizes = [], tops = [], boxes = [], scale = 1, fit = 'auto', ratio = devicePixelRatio, busy = false, broken = false;
+const drawn = new Map();
+$('name').textContent = document.title;
+const call = (path, options) => fetch(BASE + path, options);
+const say = text => { $('text').textContent = text; $('note').hidden = !text; };
+const wide = () => document.documentElement.clientWidth - 2 * SIDE;
+const widest = () => sizes.reduce((most, s) => Math.max(most, s[0]), 1);
+
+function place() {
+    if (fit) scale = Math.max(.1, wide() / widest());
+    if (fit === 'auto') scale = Math.min(scale, 1.25);
+    let y = TOP;
+    sizes.forEach(([w, h], i) => {
+        const style = boxes[i].style;
+        style.width = Math.round(w * scale) + 'px';
+        style.height = Math.round(h * scale) + 'px';
+        tops[i] = y;
+        y += Math.round(h * scale) + GAP;
+    });
+    $('size').textContent = Math.round(scale * 100) + '%';
+}
+function at(y) {
+    let low = 0, high = tops.length - 1;
+    while (low < high) {
+        const middle = (low + high + 1) >> 1;
+        if (tops[middle] <= y) low = middle; else high = middle - 1;
+    }
+    return low;
+}
+function zoom(next, how) {
+    if (!sizes.length) return;
+    const line = innerHeight / 2, y = scrollY + line, i = at(y), part = (y - tops[i]) / (sizes[i][1] * scale);
+    const across = (scrollX + innerWidth / 2) / Math.max(1, document.documentElement.scrollWidth);
+    fit = how || null;
+    scale = Math.min(5, Math.max(.1, next));
+    place();
+    scrollTo(across * document.documentElement.scrollWidth - innerWidth / 2, tops[i] + part * sizes[i][1] * scale - line);
+    update();
+}
+const target = i => {
+    const [w, h] = sizes[i], wanted = w * scale * devicePixelRatio;
+    return Math.max(1, Math.round(Math.min(wanted, 5000, Math.sqrt(LIMIT * w / h))));
+};
+function update() {
+    if (!sizes.length) return;
+    const first = at(scrollY + TOP), last = at(scrollY + innerHeight);
+    if (document.activeElement !== $('page')) $('page').value = at(scrollY + innerHeight / 2) + 1;
+    for (const [i, held] of drawn) {
+        if (i < first - KEEP || i > last + KEEP) {
+            // An empty canvas gives its pixels back at once.
+            held.canvas.width = held.canvas.height = 0;
+            held.canvas.remove();
+            drawn.delete(i);
+        }
+    }
+    if (!busy) paint();
+}
+// One page at a time, those on the screen first.
+async function paint() {
+    busy = true;
+    for (;;) {
+        const first = at(scrollY + TOP), last = at(scrollY + innerHeight), order = [];
+        for (let i = first; i <= last; i++) order.push(i);
+        for (let k = 1; k <= KEEP; k++) order.push(last + k, first - k);
+        const next = order.find(i => i >= 0 && i < sizes.length && drawn.get(i)?.width !== target(i));
+        if (next === undefined || broken) break;
+        const width = target(next);
+        try {
+            const reply = await call('page/' + next + '?' + width);
+            if (!reply.ok) throw reply.status;
+            const data = await reply.arrayBuffer(), size = new Uint32Array(data, 0, 2);
+            const old = drawn.get(next), canvas = document.createElement('canvas');
+            canvas.width = size[0];
+            canvas.height = size[1];
+            canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data, 8), size[0], size[1]), 0, 0);
+            boxes[next].append(canvas);
+            if (old) { old.canvas.width = old.canvas.height = 0; old.canvas.remove(); }
+            drawn.set(next, {canvas, width});
+        } catch (error) {
+            if (error === 404) return renew();
+            broken = true;
+            say('無法顯示這一頁，請下載後開啟');
+        }
+    }
+    busy = false;
+    update.later || (update.later = setTimeout(() => { update.later = 0; if (!broken) update(); }, 60));
+}
+// The browser forgets a document that the tab has left. Fetch it again.
+function renew() {
+    let last = 0;
+    try { last = +history.state?.renewed || 0; } catch (_) {}
+    if (Date.now() - last < 5000) return say('無法開啟這份文件，請重新整理');
+    history.replaceState({renewed: Date.now()}, '');
+    location.reload();
+}
+function go(i) {
+    i = Math.min(sizes.length, Math.max(1, i | 0)) - 1;
+    scrollTo(scrollX, tops[i] - TOP + 8);
+    update();
+}
+async function open(key) {
+    for (;;) {
+        const reply = await call('info', key === undefined ? {} : {headers: {'X-Key': encodeURIComponent(key)}});
+        if (!reply.ok) return renew();
+        const info = await reply.json();
+        key = undefined;
+        if (info.state === 'loading') {
+            const mb = n => (n / 1048576).toFixed(1);
+            say(info.total ? `正在載入… ${Math.floor(info.got / info.total * 100)}%` : `正在載入… ${mb(info.got)} MB`);
+            continue;
+        }
+        if (info.state === 'locked') {
+            say(info.wrong ? '密碼不正確，請再試一次' : '這份 PDF 需要密碼');
+            $('lock').hidden = false;
+            $('key').value = '';
+            $('key').focus();
+            return;
+        }
+        $('lock').hidden = true;
+        if (info.state === 'failed') {
+            broken = true;
+            return say(info.whole ? 'Wisp 無法開啟這份 PDF，請下載後使用其他程式' : '文件沒有完整載入，請重新整理');
+        }
+        say('');
+        sizes = info.pages;
+        $('count').textContent = '/ ' + sizes.length;
+        const all = document.createDocumentFragment();
+        boxes = sizes.map(() => {
+            const box = document.createElement('div');
+            box.className = 'page';
+            all.append(box);
+            return box;
+        });
+        $('pages').append(all);
+        place();
+        const wanted = /[#&]page=(\d+)/.exec(location.hash);
+        if (wanted) go(+wanted[1]);
+        return update();
+    }
+}
+$('lock').onsubmit = event => { event.preventDefault(); open($('key').value); };
+$('page').onchange = event => { const n = +event.target.value; event.target.blur(); if (n && sizes.length) go(n); };
+$('in').onclick = () => zoom(scale * 1.25);
+$('out').onclick = () => zoom(scale / 1.25);
+$('fit').onclick = () => zoom(scale, 'width');
+$('print').onclick = () => call('print');
+$('save').onclick = () => call('save').then(reply => {
+    if (!reply.ok) location.href = location.href.split('#')[0] + '#wisp-download=' + encodeURIComponent(document.title);
+});
+addEventListener('scroll', update, {passive: true});
+addEventListener('resize', () => {
+    if (!sizes.length) return;
+    if (fit) zoom(scale, fit); else update();
+});
+open();
+})();
+</script></html>

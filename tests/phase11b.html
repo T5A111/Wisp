@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>Phase 11B Test</title>
+<style>
+  body { margin: 0; font: 16px/1.5 sans-serif; height: 2400px; padding: 24px; }
+  .panel { max-width: 640px; padding: 16px; border: 1px solid #888; border-radius: 8px; }
+  input, textarea { display: block; width: 100%; margin: 8px 0; padding: 6px; }
+</style>
+</head>
+<body>
+<div class="panel">
+  <h1 id="heading">Phase 11B 分頁休眠與工作成果保護</h1>
+  <form id="form">
+    <input id="text" type="text" value="" placeholder="輸入未提交文字">
+    <textarea id="note" placeholder="中文組字與輸入"></textarea>
+    <input id="file" type="file">
+  </form>
+  <div id="editor" contenteditable="true" style="min-height:40px;border:1px solid #aaa;padding:6px;"></div>
+  <audio id="audio" controls></audio>
+</div>
+<script>
+const params = new URLSearchParams(location.search);
+const mode = params.get('mode') || 'clean';
+document.title = '11B-' + mode;
+window.__uploadState = 'idle';
+window.startUpload = function(url) {
+  window.__uploadState = 'pending';
+  return fetch(url, { method: 'POST', body: 'wisp-11b-upload-payload' })
+    .then(() => { window.__uploadState = 'done'; })
+    .catch(() => { window.__uploadState = 'error'; });
+};
+if (mode === 'beforeunload') {
+  window.addEventListener('beforeunload', e => { e.preventDefault(); });
+}
+</script>
+</body>
+</html>

@@ -32,3 +32,54 @@ Decoded bytes are weak references. Normal cache clearing drops the index.
 Content-Length reservations start at most at 256 KiB and grow with real data.
 The diagnostic-only counters separate avoided decodes from concurrent decodes
 that only merge on completion. See docs/phase-9f.md for the measurements.
+
+http_cache.rs limits complete response bodies in memory to 64 MiB. Upstream only
+limits the number of entries. After each 4 MiB of new data, the entries validated
+longest ago are removed until the rest use at most 48 MiB. Entries that are
+locked or still receiving data are never removed.
+
+wisp_downloads.rs turns navigation responses that cannot be shown into downloads.
+fetch/methods.rs and http_loader.rs call it for navigations of documents and
+frames only. A response is taken over when it is an attachment, has a MIME type
+Servo cannot display, was marked by Wisp's page script for a same-origin
+a[download] link, or was requested by the user. The request is the page's own,
+so cookies, referrer, redirects and origin checks stay in Servo. HTTP bodies go
+to the embedder before they are buffered. The page receives 204 No Content and
+stays in place. Without a registered sink the behavior is upstream's.
+On upgrade compare the two call sites. Remove this once Servo reports downloads
+to the embedder.
+
+connector.rs binds an accepted certificate error to its host. Upstream accepts
+the certificate for every host, so a server whose warning was dismissed once
+could use the same certificate to impersonate other sites. The warning
+page sends its host together with the secret. has_exception() lets the address bar show the state.
+http_loader.rs reports the innermost error as the reason, removes characters
+with a meaning in HTML from it, and withholds the certificate for HSTS hosts so
+that the warning page cannot offer an exception (RFC 6797 section 12.1).
+
+decoder.rs reads a compressed response to the end of the message. Upstream dropped
+the body at the end of the compressed data, before the final empty HTTP/2 frame or
+the last chunk of HTTP/1. Almost every compressed response then sent RST_STREAM.
+Servers treat hundreds of cancelled streams as an attack and close the connection,
+which failed every other request on it. HTTP/1 connections could not be used again.
+At most 64 KiB and five seconds are spent on the rest.
+
+http_loader.rs sends a GET, HEAD or OPTIONS request without a body again, at most
+twice, when its connection is lost before an answer. Other requests are never sent
+twice. When the connection is lost inside a response of known length, the cache drops
+the partial file, and a script or style sheet fails instead of running half of it.
+
+connector.rs tries the next address after 250 ms (RFC 8305). Upstream waits for the
+first one to fail, which takes seconds for localhost servers that only use IPv4.
+
+wisp_downloads.rs can also replace a navigation response with a page of the embedder,
+which Wisp uses to show PDF documents. The replacement keeps X-Frame-Options and the
+frame-ancestors policy of the original response.
+phase14_network and phase14_pdf cover these changes.
+
+## Six requests per host
+
+host_limit.rs lets a host without HTTP/2 answer six requests at a time, at most five of them for
+pictures. Upstream opened a connection for every file of a page, 60 for a page with 60 pictures.
+The firewall of www.post.gov.tw then blocked the address of the user for some seconds and the page
+stayed blank. Pages, media and event streams do not wait. A canceled load leaves the queue.

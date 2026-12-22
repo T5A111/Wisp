@@ -1526,6 +1526,8 @@ impl From<stylo::Display> for Display {
             // as flow-root boxes: inline math is an atomic inline-level box, block math is
             // a block-level flow-root.
             // <https://w3c.github.io/mathml-core/#new-display-math-value>
+            // The style adjuster already turned this into flex or flow-root.
+            stylo::DisplayInside::WebkitBox => DisplayInside::Flex,
             stylo::DisplayInside::Math => DisplayInside::FlowRoot {
                 is_list_item: packed.is_list_item(),
             },
@@ -1547,8 +1549,7 @@ impl From<stylo::Display> for Display {
             stylo::DisplayInside::RubyBase |
             stylo::DisplayInside::RubyBaseContainer |
             stylo::DisplayInside::RubyText |
-            stylo::DisplayInside::RubyTextContainer |
-            stylo::DisplayInside::WebkitBox => {
+            stylo::DisplayInside::RubyTextContainer => {
                 unreachable!("Should be disabled behind a pref")
             },
         };

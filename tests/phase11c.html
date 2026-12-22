@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<title>11C-input</title>
+<style>body{font:16px sans-serif;margin:24px} textarea,select{display:block;margin:12px 0} .otp input{width:32px}</style>
+<textarea id="note" rows="3" cols="40"></textarea>
+<select id="country"><option value="tw">臺灣</option><optgroup label="其他"><option value="jp">日本</option>
+<option value="xx" disabled>停用</option><option value="us">美國</option></optgroup></select>
+<div class="otp"><input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1"></div>
+<input id="plain" value="">
+<script>
+const $ = id => document.getElementById(id);
+const log = [];
+for (const type of ['compositionstart', 'compositionend'])
+    $('note').addEventListener(type, e => log.push(type + ':' + e.data));
+$('note').addEventListener('keydown', e => { if (e.code === 'Space') log.push('space:' + e.key); });
+$('country').addEventListener('change', e => log.push('change:' + e.target.value));
+const boxes = [...document.querySelectorAll('.otp input')];
+boxes.forEach((box, i) => {
+    box.oninput = () => { if (box.value) boxes[i + 1]?.focus(); };
+    box.onkeydown = e => { if (e.key === 'Backspace' && !box.value) boxes[i - 1]?.focus(); };
+    box.onpaste = e => {
+        e.preventDefault();
+        [...e.clipboardData.getData('text')].forEach((c, n) => { if (boxes[n]) boxes[n].value = c; });
+        log.push('paste');
+    };
+});
+const otp = () => boxes.map(b => b.value).join('');
+</script>
+</html>

@@ -10,15 +10,12 @@ input[type="hidden"] {
 input:not([type="file"], [type="image"]),
 textarea {
   background-color: Field;
-  border: solid grey 1px;
+  border: 2px inset rgb(118, 118, 118);
   color: FieldText;
 }
 
-input[type="radio"] {
-  border: none;
-}
-
 textarea {
+    border: 1px solid rgb(118, 118, 118);
     padding: 2px;
 }
 
@@ -33,7 +30,11 @@ input,
 select,
 textarea {
   font-family: sans-serif;
-  font-size: 0.8333em;
+  /* A fixed size as in other browsers, whatever the text around it has. */
+  font-size: 13.3333px;
+  font-style: normal;
+  font-variant: normal;
+  font-weight: normal;
   appearance: auto;
   letter-spacing: initial;
   line-height: initial;
@@ -44,15 +45,15 @@ textarea {
   word-spacing: initial;
 }
 
+textarea {
+  font-family: monospace;
+}
+
 input:disabled,
 textarea:disabled {
   cursor: unset;
   color: grey;
   border-color: lightgrey;
-}
-
-input[type="radio"]:disabled {
-  border: none;
 }
 
 input::-servo-text-control-inner-container {
@@ -84,7 +85,7 @@ textarea:placeholder-shown::-servo-text-control-inner-editor {
 
 input::placeholder,
 textarea::placeholder {
-  color: grey;
+  color: rgb(117, 117, 117);
 }
 
 input::-servo-text-control-inner-editor {
@@ -103,7 +104,6 @@ textarea::selection {
 
 /* Button type inputs */
 button,
-select,
 input[type="button"],
 input[type="submit"],
 input[type="reset"],
@@ -111,10 +111,16 @@ input[type="color"],
 input[type="file"]::file-selector-button {
   cursor: default;
   background: ButtonFace;
-  border-radius: 2px;
-  border: 1px solid ButtonBorder;
-  padding: 4px;
+  border: 2px outset ButtonBorder;
+  padding: 1px 6px;
   color: ButtonText;
+}
+
+select {
+  cursor: default;
+  background: Field;
+  border: 1px solid rgb(118, 118, 118);
+  color: FieldText;
 }
 
 input[type="text"],
@@ -134,24 +140,21 @@ input[type="file"]::file-selector-button {
 }
 
 button:hover,
-select:hover,
 input[type="button"]:hover,
 input[type="submit"]:hover,
 input[type="reset"]:hover,
 input[type="color"]:hover,
 input[type="file"]:hover::file-selector-button {
-  background: lightgrey;
+  background: rgb(229, 229, 229);
 }
 
 button:active,
-select:active,
 input[type="button"]:active,
 input[type="submit"]:active,
 input[type="reset"]:active,
 input[type="color"]:active,
 input[type="file"]:active::file-selector-button {
-  border-color: grey;
-  background: gainsboro;
+  background: rgb(245, 245, 245);
 }
 
 button:focus,
@@ -161,8 +164,7 @@ input[type="color"]:focus,
 input[type="range"]:focus,
 input[type="reset"]:focus,
 input[type="submit"]:focus,
-input[type="file"]:focus::file-selector-button,
-input[type="radio"]:focus {
+input[type="file"]:focus::file-selector-button {
   outline: none;
 }
 
@@ -180,7 +182,8 @@ input[type="file"]:disabled::file-selector-button {
 
 input[type="file"]::file-selector-button {
   display: inline-block;
-  margin-inline-end: 0.25em;
+  margin-inline-end: 4px;
+  font: inherit;
 }
 
 input[type="file"] {
@@ -190,8 +193,11 @@ input[type="file"] {
 }
 
 input[type="color"] {
-  inline-size: 64px;
-  block-size: 32px;
+  box-sizing: border-box;
+  inline-size: 50px;
+  block-size: 27px;
+  padding: 1px 2px;
+  border: 1px solid rgb(118, 118, 118);
 }
 
 input::color-swatch {
@@ -205,7 +211,7 @@ input::color-swatch {
 
 /* Range inputs */
 input[type="range"] {
-  inline-size: 100px;
+  inline-size: 129px;
   min-block-size: 16px;
   padding: 0px;
   margin: 2px;
@@ -239,12 +245,12 @@ input[type="range"]::slider-track {
   block-size: 4px;
   inset-inline: 0;
   box-sizing: border-box;
-  background-color: ButtonFace;
-  border-color: ButtonBorder;
+  background-color: rgb(239, 239, 239);
+  border-color: rgb(178, 178, 178);
 }
 
 input[type="range"]:hover::slider-track {
-  background: lightgrey;
+  background: rgb(229, 229, 229);
 }
 
 input[type="range"]:active::slider-track {
@@ -280,123 +286,36 @@ input[type="range"]:disabled::slider-thumb {
   border-color: rgba(180, 180, 180);
 }
 
-/* Checkbox and radio button inputs */
+/* Checkbox and radio button inputs. Layout paints them according to `appearance`, so a page
+   that sets it to `none` starts with an empty box as in other browsers. */
 input[type="checkbox"],
 input[type="radio"] {
-  margin-inline: 4px 2px;
-
-  /* Offset the outline a bit so that it doesn't just make the rounded border thicker. */
-  outline-offset: 0.4px;
-
-  /* Allow for centering the bullet or check. */
-  position: relative;
-}
-
-input[type="checkbox"] {
-  border: 1px solid grey;
-}
-
-input[type="checkbox"]:disabled {
-  border-color: lightgrey;
-}
-
-input[type="checkbox"] {
+  appearance: checkbox;
   display: inline-block;
-  position: relative;
-
-  width: 14px;
-  height: 14px;
-  max-width: 14px;
-  max-height: 14px;
-  min-width: 14px;
-  min-height: 14px;
-
-  border-radius: 2px;
-
-  /* This prevents the baseline from escaping and changing the baseline of the containing line. */
-  overflow: hidden;
-}
-
-input[type="checkbox"]::before {
-  content: "";
-  font-size: 12px;
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-}
-
-input[type="checkbox"]:disabled::before {
-  color: grey;
-}
-
-input[type="checkbox"]:checked::before {
-  content: "✔";
-}
-
-input[type="checkbox"]:indeterminate::before {
-  content: "—";
+  box-sizing: border-box;
+  width: 13px;
+  height: 13px;
+  margin: 3px 3px 3px 4px;
+  padding: 0;
+  border: none;
+  background-color: transparent;
 }
 
 input[type="radio"] {
-  display: inline-block;
-
-  /* TODO: According to https://wpt.fyi/results/css/css-grid/stretch-grid-item-radio-input.html,
-     radio buttons should be able to grow / shrink depending of the width/height of the input
-     element. These values should probably be changed once `aspect-ratio` has been supported
-     for non-replaced elements.
-  */
-  min-height: 14px;
-  min-width: 14px;
-  height: 14px;
-  width: 14px;
+  appearance: radio;
+  margin: 3px 3px 0 5px;
 }
 
-/* This creates the ring of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements. */
-input[type="radio"]::before {
-  content: "";
-  background: transparent;
-
-  /* TODO: The ring should be able to grow & shrink according to min(width, height).
-    However, this is currently not possible to be implemented as `aspect-ratio` hasn't
-    been supported for non-replaced elements.
-  */
-  width: 10px;
-  height: 10px;
-
-  /* Center the bullet in the containing block. */
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  border: 2px solid grey;
-  border-radius: 50%;
+input[type="checkbox"]:checked {
+  appearance: checkbox-checked;
 }
 
-/* This creates the bullet of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements.*/
-input[type="radio"]::after {
-  content: "";
-  background: transparent;
-
-  /* TODO:  The bullet should be able to grow & shrink according to min(width, height).
-  However, this is currently not possible to be implemented as `aspect-ratio` hasn't been supported for non-replaced elements. */
-  width: 8px;
-  height: 8px;
-
-  /* Center the bullet in the containing block. */
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  border-radius: 50%;
+input[type="checkbox"]:indeterminate {
+  appearance: checkbox-mixed;
 }
 
-input[type="radio"]:checked::after {
-  background: black;
-}
-
-input[type="radio"]:checked:disabled::after {
-  background: grey;
+input[type="radio"]:checked {
+  appearance: radio-checked;
 }
 
 center { text-align: -moz-center; }
@@ -505,29 +424,28 @@ svg > * {
 
 meter {
   display: inline-block;
-  inline-size: 100px;
-  block-size: 12px;
-  border-radius: 6px;
-  /* TODO: This gradient (and the ones for `::-moz-meter-bar`) uses the `to bottom` default,
-   * but vertical writing modes would need `to block-end`, which doesn't exist yet.
-   * See the discussion in https://github.com/w3c/csswg-drafts/issues/1724
-   */
-  background: linear-gradient(#e6e6e6, #e6e6e6, #eeeeee 20%, #cccccc 45%, #cccccc 55%);
+  inline-size: 80px;
+  block-size: 16px;
+  vertical-align: -0.2em;
+  /* The gauge fills the middle half. */
+  background: linear-gradient(#dbdbdb, #dbdbdb) center / 100% 50% no-repeat;
   overflow: clip;
 }
 
 meter::-moz-meter-bar {
-  block-size: 100%;
+  position: relative;
+  inset-block-start: 25%;
+  block-size: 50%;
 }
 
 meter:-moz-meter-optimum::-moz-meter-bar {
-  background: linear-gradient(#ad7, #ad7, #cea 20%, #7a3 45%, #7a3 55%);
+  background: #107c10;
 }
 meter:-moz-meter-sub-optimum::-moz-meter-bar {
-  background: linear-gradient(#fe7, #fe7, #ffc 20%, #db3 45%, #db3 55%);
+  background: #ffb900;
 }
 meter:-moz-meter-sub-sub-optimum::-moz-meter-bar {
-  background: linear-gradient(#f77, #f77, #fcc 20%, #d44 45%, #d44 55%);
+  background: #d83b01;
 }
 
 /* https://html.spec.whatwg.org/#the-details-and-summary-elements */
@@ -546,16 +464,18 @@ details[open] > summary:first-of-type {
 /* Styles for the <progress> element */
 progress {
   display: inline-block;
-  inline-size: 200px;
-  block-size: 6px;
-  border-radius: 3px;
-  border: 1px solid rgba(0, 0, 0, 0.5);
+  inline-size: 160px;
+  block-size: 16px;
+  vertical-align: -0.2em;
+  background: linear-gradient(#dbdbdb, #dbdbdb) center / 100% 50% no-repeat;
 }
 
 progress::-moz-progress-bar {
   display: block;
-  block-size: 100%;
-  background-color: #7a3;
+  position: relative;
+  inset-block-start: 25%;
+  block-size: 50%;
+  background-color: #0075ff;
 }
 
 slot {

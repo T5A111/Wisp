@@ -19,6 +19,30 @@ fn rect(v: Viewport) -> wry::Rect {
     }
 }
 
+/// WebView2 only fills its own area and leaves the window to its host.
+#[cfg(windows)]
+fn watch_fullscreen(child: &wry::WebView, token: u64, proxy: EventLoopProxy<Event>) {
+    use wry::WebViewExtWindows;
+    let handler = webview2_com::ContainsFullScreenElementChangedEventHandler::create(Box::new(
+        move |view, _| {
+            let mut on = Default::default();
+            if let Some(view) = view {
+                // SAFETY: The callback runs on the UI thread with a live view.
+                unsafe { view.ContainsFullScreenElement(&mut on)? };
+                let _ = proxy.send_event(Event::NativeFullscreen(token, on.as_bool()));
+            }
+            Ok(())
+        },
+    ));
+    let mut registration = 0;
+    // SAFETY: Both pointers outlive the call. The view keeps the handler.
+    let _ = unsafe {
+        child
+            .webview()
+            .add_ContainsFullScreenElementChanged(&handler, &mut registration)
+    };
+}
+
 impl DrmHost {
     pub fn mount(
         window: &Window,
@@ -32,9 +56,11 @@ impl DrmHost {
         }
         #[cfg(windows)]
         {
+            let screen = proxy.clone();
             let child = wry::WebViewBuilder::new()
                 .with_bounds(rect(v))
                 .with_visible(false)
+                .with_incognito(crate::browser::private::on())
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                 .with_navigation_handler(move |raw| {
                     let Ok(url) = Url::parse(&raw) else {
@@ -52,6 +78,7 @@ impl DrmHost {
                 .with_url(url.as_str())
                 .build_as_child(window)
                 .map_err(|e| e.to_string())?;
+            watch_fullscreen(&child, token, screen);
             Ok(Self {
                 child,
                 token,
@@ -82,6 +109,16 @@ impl DrmHost {
             }
             self.visible = visible;
         }
+    }
+    pub fn exit_fullscreen(&self) {
+        #[cfg(windows)]
+        let _ = self
+            .child
+            .evaluate_script("document.fullscreenElement&&document.exitFullscreen()");
+    }
+    pub fn print(&self) {
+        #[cfg(windows)]
+        let _ = self.child.print();
     }
     pub fn history(&self, step: i8) {
         #[cfg(windows)]

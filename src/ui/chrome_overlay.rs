@@ -14,13 +14,22 @@ pub enum Action {
     Passwords,
     SiteData,
     RemoveData(Option<String>),
+    Permissions,
+    Forget(String, crate::browser::permissions::Feature),
+    Private,
+    #[cfg(windows)]
+    Fill,
     WebMenu(Pos2, Option<Url>, Option<Url>),
     OpenUrl(Url),
     CopyLink(Url),
     Download(Url),
+    AllowDownloads,
     Downloads,
     ConfirmExit,
     ExitNow,
+    Answer(crate::engine::prompts::Reply),
+    RecoverSession,
+    DiscardSession,
     Spaces,
     Space(usize),
     MoveSpace(u64, usize),
@@ -32,9 +41,12 @@ pub enum Action {
     Drm,
     Filter(bool),
     Engine(usize),
+    Fonts,
+    SetFonts(fonts::UserFonts),
     Delay(u64),
     Clear(bool),
     Find,
+    Print,
     Match(i32),
     Zoom(i8),
     Fullscreen,
@@ -70,9 +82,13 @@ pub enum Action {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Dialog {
+    Page,
     ConfirmExit,
+    RecoverSession,
     Passwords,
     SiteData,
+    Permissions,
+    Fonts,
     Downloads,
     Web(Pos2),
     Spaces,
@@ -94,12 +110,22 @@ pub struct Chrome {
     passwords: super::passwords::Passwords,
     #[cfg(windows)]
     pub password_copy: Option<crate::browser::credentials::CopyLease>,
+    /// The saved name that the current page can be filled with.
+    #[cfg(windows)]
+    pub fill: Option<String>,
     pub site_data: super::tools::SitePanel,
+    font_panel: super::tools::FontPanel,
     context_links: [Option<Url>; 2],
     pub find: super::tools::Find,
     pub engine: usize,
     choice: usize,
     pub immersive: bool,
+    /// Since when a page fills the window.
+    film: Option<std::time::Instant>,
+    /// Progress of printing, and whether the page is hidden meanwhile.
+    pub printing: Option<(String, bool)>,
+    /// A message that disappears by itself.
+    pub note: Option<(std::time::Instant, String)>,
     pub reveal_top: bool,
     pub home: super::home::Home,
     dialog: Option<Dialog>,
@@ -116,6 +142,25 @@ pub struct Chrome {
     pub history: Vec<(Url, String)>,
     pub bookmarks: Vec<(Url, String)>,
     pub dirty: bool,
+}
+
+const NOTE: std::time::Duration = std::time::Duration::from_secs(5);
+const FILM_HINT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Only problems are shown. A normal secure connection needs no label.
+fn warning(url: &Url) -> Option<(&'static str, &'static str)> {
+    let host = url.host_str()?;
+    match url.scheme() {
+        "https" if net::connector::has_exception(host) => Some((
+            "憑證無效",
+            "你略過了這個網站的憑證警告。他人可能看到或更改你傳送的資料。",
+        )),
+        "http" if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") => Some((
+            "不安全",
+            "連線未加密。他人可能看到或更改你在這個網站傳送的資料。",
+        )),
+        _ => None,
+    }
 }
 
 fn destination(value: &str) -> Option<Url> {
@@ -148,6 +193,26 @@ fn destination(value: &str) -> Option<Url> {
     Some(url)
 }
 
+/// Map a system font instead of copying it. Only the glyphs in use become
+/// resident, and Windows shares those pages with other programs.
+fn system_font(path: &'static str) -> Option<&'static [u8]> {
+    type Mapped = Vec<(&'static str, Option<&'static [u8]>)>;
+    static MAPPED: std::sync::Mutex<Mapped> = std::sync::Mutex::new(Vec::new());
+    let mut mapped = MAPPED.lock().ok()?;
+    if let Some((_, bytes)) = mapped.iter().find(|(known, _)| *known == path) {
+        return *bytes;
+    }
+    let bytes = std::fs::File::open(path).ok().and_then(|file| {
+        // SAFETY: Windows refuses to write to or truncate a file while a view
+        // of it is mapped, so the bytes cannot change underneath the slice.
+        let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+        // Fonts stay in use until the program ends.
+        Some(&**Box::leak(Box::new(map)))
+    });
+    mapped.push((path, bytes));
+    bytes
+}
+
 impl Chrome {
     pub fn new(
         events: &ActiveEventLoop,
@@ -164,18 +229,26 @@ impl Chrome {
         let ctx = &gui.egui_ctx;
         icons::install(ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\msjh.ttc") {
-            let mut fonts = egui::FontDefinitions::default();
+        // Later fonts only draw what the earlier ones lack, such as recent emoji in tab titles.
+        let mut fonts = egui::FontDefinitions::default();
+        for (name, path) in [
+            ("JhengHei", r"C:\Windows\Fonts\msjh.ttc"),
+            ("Segoe UI Emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+            ("Segoe UI Symbol", r"C:\Windows\Fonts\seguisym.ttf"),
+        ] {
+            let Some(bytes) = system_font(path) else {
+                continue;
+            };
             fonts
                 .font_data
-                .insert("JhengHei".into(), egui::FontData::from_owned(bytes).into());
+                .insert(name.into(), egui::FontData::from_static(bytes).into());
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
-                .push("JhengHei".into());
-            ctx.set_fonts(fonts);
+                .push(name.into());
         }
+        ctx.set_fonts(fonts);
         Self {
             gui,
             #[cfg(test)]
@@ -185,11 +258,17 @@ impl Chrome {
             passwords: Default::default(),
             #[cfg(windows)]
             password_copy: None,
+            #[cfg(windows)]
+            fill: None,
             site_data: Default::default(),
+            font_panel: Default::default(),
             find: Default::default(),
             engine: 0,
             choice: 0,
             immersive: false,
+            film: None,
+            printing: None,
+            note: None,
             reveal_top: false,
             dialog: None,
             painted_side: 0.,
@@ -212,6 +291,20 @@ impl Chrome {
             window.request_redraw();
         }
     }
+    pub fn open_recovery(&mut self) {
+        self.blur();
+        self.dialog = Some(Dialog::RecoverSession);
+    }
+    pub fn open_prompt(&mut self) {
+        self.blur();
+        self.dialog = Some(Dialog::Page);
+    }
+    pub fn prompting(&self) -> bool {
+        self.dialog == Some(Dialog::Page)
+    }
+    pub fn recovering(&self) -> bool {
+        self.dialog == Some(Dialog::RecoverSession)
+    }
     pub fn managing_passwords(&self) -> bool {
         self.dialog == Some(Dialog::Passwords)
     }
@@ -219,14 +312,16 @@ impl Chrome {
         self.dialog.is_some()
     }
     pub fn intercepts(&self, x: f32, y: f32, width: f32) -> bool {
-        self.modal()
-            || x < self.painted_side
+        self.modal() || self.film.is_none() && self.covers(x, y, width)
+    }
+    fn covers(&self, x: f32, y: f32, width: f32) -> bool {
+        x < self.painted_side
             || y < self.painted_top
             || (self.expanded && x < self.layout.panel_width(width))
             || (self.immersive && self.reveal_top && y < self.layout.bar_height())
     }
     pub fn pointer(&mut self, x: f32, y: f32, width: f32) -> bool {
-        if self.modal() {
+        if self.modal() || self.film.is_some() {
             return false;
         }
         let old = (self.expanded, self.reveal_top);
@@ -239,10 +334,22 @@ impl Chrome {
         }
         old != (self.expanded, self.reveal_top)
     }
+    pub fn enter_film(&mut self) {
+        self.blur();
+        self.expanded = false;
+        self.reveal_top = false;
+        self.film = Some(std::time::Instant::now());
+    }
+    pub fn leave_film(&mut self) {
+        self.film = None;
+    }
     pub fn blur(&mut self) {
         #[cfg(windows)]
         if self.dialog == Some(Dialog::Passwords) {
             self.passwords.close(&self.gui.egui_ctx);
+        }
+        if self.dialog == Some(Dialog::Page) {
+            super::prompts::forget(&self.gui.egui_ctx);
         }
         self.home.focus = false;
         self.context_links = [None, None];
@@ -284,15 +391,23 @@ impl Chrome {
             #[cfg(windows)]
             Action::Passwords => self.dialog = Some(Dialog::Passwords),
             Action::SiteData => self.dialog = Some(Dialog::SiteData),
-            Action::RemoveData(_) => unreachable!("host site data"),
+            Action::Permissions => self.dialog = Some(Dialog::Permissions),
+            Action::Fonts => self.dialog = Some(Dialog::Fonts),
+            Action::RemoveData(_) | Action::Forget(..) | Action::Private => {
+                unreachable!("host site data")
+            }
+            #[cfg(windows)]
+            Action::Fill => unreachable!("host page"),
             Action::Clear(false) => self.dialog = Some(Dialog::Center(true)),
             Action::Match(_)
             | Action::Clear(true)
             | Action::Drm
             | Action::Filter(_)
             | Action::Engine(_)
+            | Action::SetFonts(_)
             | Action::Delay(_)
             | Action::Zoom(_)
+            | Action::Print
             | Action::Fullscreen => unreachable!("host command"),
             Action::Settings => self.dialog = Some(Dialog::Settings),
             Action::Dismiss => {}
@@ -325,8 +440,13 @@ impl Chrome {
             Action::History => self.dialog = Some(Dialog::History),
             Action::Downloads => self.dialog = Some(Dialog::Downloads),
             Action::ConfirmExit => self.dialog = Some(Dialog::ConfirmExit),
-            Action::ExitNow => unreachable!("host exit"),
-            Action::Download(_) => unreachable!("host download"),
+            Action::ExitNow
+            | Action::Answer(_)
+            | Action::RecoverSession
+            | Action::DiscardSession => {
+                unreachable!("host session")
+            }
+            Action::Download(_) | Action::AllowDownloads => unreachable!("host download"),
             Action::TabMenu(id, at) => self.dialog = Some(Dialog::Tab(id, at)),
             Action::NameFolder(id, rename, name) => {
                 self.name = name;
@@ -366,6 +486,7 @@ impl Chrome {
         viewport: Viewport,
         tabs: &crate::browser::tab_manager::Tabs,
         pane: Option<(super::panes::PaneLayout, String)>,
+        mut prompt: Option<(&mut crate::engine::prompts::Prompt, Viewport)>,
     ) -> Option<Action> {
         let scale = window.scale_factor() as f32;
         #[cfg(test)]
@@ -407,10 +528,12 @@ impl Chrome {
             }
         }
         let horizontal = layout.horizontal;
-        let immersive = self.immersive;
+        let film = self.film;
+        let (printing, note) = (&self.printing, &self.note);
+        let immersive = self.immersive || film.is_some();
         let modal = self.dialog;
         let search = modal == Some(Dialog::Search);
-        let toolbar = self.reveal_top || !immersive;
+        let toolbar = film.is_none() && (self.reveal_top || !immersive);
         let home = &mut self.home;
         let painted_side = &mut self.painted_side;
         let painted_top = &mut self.painted_top;
@@ -517,6 +640,17 @@ impl Chrome {
                 }
                 if titlebar.drag_started() {
                     let _ = window.drag_window();
+                }
+                if crate::browser::private::on() {
+                    let badge = Rect::from_center_size(pos2(w - 133., title_y), vec2(38., 22.));
+                    p.rect_filled(badge, 7, pal.ink);
+                    p.text(
+                        badge.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "無痕",
+                        FontId::proportional(12.),
+                        pal.start,
+                    );
                 }
                 p.vline(
                     w - 106.,
@@ -878,8 +1012,46 @@ impl Chrome {
             }
 
             let mut inline = field.shrink2(vec2(34., 5.));
+            // The page cannot draw here, so this is where a warning is reliable.
+            if toolbar
+                && !is_home
+                && let Some((text, hint)) = url.as_ref().and_then(warning)
+            {
+                let chip = Rect::from_min_size(
+                    inline.left_center() - vec2(0., 10.),
+                    vec2(text.chars().count() as f32 * 12. + 14., 20.),
+                );
+                p.rect_filled(chip, 6, pal.hover);
+                pal.label(ui, chip.shrink2(vec2(7., 0.)), text, 12., pal.ink);
+                ui.interact(chip, Id::unique("connection"), Sense::hover())
+                    .on_hover_text(hint);
+                inline.min.x = chip.right() + 8.;
+            }
             if !is_home && (view.page_zoom() - 1.).abs() > 0.01 && field.width() > 200. {
                 inline.max.x -= 52.;
+            }
+            #[cfg(windows)]
+            if toolbar
+                && !is_home
+                && modal.is_none()
+                && !*editing
+                && let Some(user) = &self.fill
+                && inline.width() > 260.
+            {
+                let chip =
+                    Rect::from_min_size(inline.right_center() - vec2(70., 11.), vec2(70., 22.));
+                let button = ui.interact(chip, Id::unique("fill-login"), Sense::click());
+                p.rect_filled(chip, 6, pal.hover);
+                let text = Rect::from_center_size(chip.center(), vec2(54., 20.));
+                pal.label(ui, text, "填入帳密", 13., pal.ink);
+                if button
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("填入 {user} 的帳號與密碼"))
+                    .clicked()
+                {
+                    action = Some(Action::Fill);
+                }
+                inline.max.x = chip.left() - 8.;
             }
             if modal.is_some() && toolbar {
                 pal.label(ui, inline, current, 14., pal.muted);
@@ -905,6 +1077,35 @@ impl Chrome {
                 {
                     action = Some(a);
                 }
+            }
+            let notice = |text: String, at: Pos2| {
+                let galley = p.layout_no_wrap(text, FontId::proportional(14.), Color::WHITE);
+                let at = Rect::from_center_size(at, galley.size() + vec2(32., 18.));
+                p.rect_filled(at, 9, Color::from_black_alpha(210));
+                p.galley(at.center() - galley.size() / 2., galley, Color::WHITE);
+            };
+            // A page could imitate the browser here, so say who controls it.
+            if let Some(since) = film
+                && let Some(left) = FILM_HINT.checked_sub(since.elapsed())
+            {
+                let host = url.as_ref().and_then(Url::host_str).unwrap_or("此網頁");
+                notice(
+                    format!("{host} 正以全螢幕顯示　按 Esc 離開"),
+                    pos2(w / 2., 44.),
+                );
+                root.ctx().request_repaint_after(left);
+            }
+            let middle = pos2(w / 2., h / 2.);
+            if let Some((text, covers)) = printing {
+                if *covers {
+                    p.rect_filled(page, 0, pal.start);
+                }
+                notice(format!("{text}　按 Esc 取消"), middle);
+            } else if let Some((since, text)) = note
+                && let Some(left) = NOTE.checked_sub(since.elapsed())
+            {
+                notice(text.clone(), middle);
+                root.ctx().request_repaint_after(left);
             }
             if let Some(Dialog::Web(at)) = modal {
                 let mut rows = vec![];
@@ -933,6 +1134,7 @@ impl Chrome {
                     ("重新整理".into(), Action::Reload),
                     ("複製網頁網址".into(), Action::CopyUrl(tabs.active)),
                     ("在頁面中尋找".into(), Action::Find),
+                    ("列印…".into(), Action::Print),
                 ]);
                 action = super::tabs::choices(root, &pal, at, rows);
             } else if modal == Some(Dialog::Spaces) {
@@ -976,8 +1178,18 @@ impl Chrome {
                         .passwords
                         .show(root, &pal, window, site, &mut self.password_copy);
                 }
+            } else if modal == Some(Dialog::Page) {
+                if let Some((prompt, area)) = &mut prompt {
+                    action = super::prompts::show(root, &pal, prompt, area.logical(scale), scale);
+                }
+            } else if modal == Some(Dialog::RecoverSession) {
+                action = super::tools::recover_session(root, &pal, tabs);
             } else if modal == Some(Dialog::SiteData) {
                 action = self.site_data.show(root, &pal);
+            } else if modal == Some(Dialog::Permissions) {
+                action = super::tools::permissions(root, &pal, tabs);
+            } else if modal == Some(Dialog::Fonts) {
+                action = self.font_panel.show(root, &pal);
             } else if matches!(modal, Some(Dialog::Downloads | Dialog::ConfirmExit)) {
                 action =
                     super::tools::downloads(root, &pal, tabs, modal == Some(Dialog::ConfirmExit));

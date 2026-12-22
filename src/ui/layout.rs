@@ -145,7 +145,7 @@ impl Layout {
         }
     }
     pub fn save(self) {
-        if cfg!(test) {
+        if cfg!(test) || crate::browser::private::on() {
             return;
         }
         if let Some(path) = Self::path() {

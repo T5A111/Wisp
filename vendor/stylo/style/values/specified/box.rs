@@ -140,7 +140,7 @@ fn is_display_ruby_enabled() -> bool {
 
 #[inline]
 fn is_display_webkit_box_enabled() -> bool {
-    crate::pref!("layout.css.display-webkit-box.enabled", gecko = true)
+    cfg!(feature = "servo") || crate::pref!("layout.css.display-webkit-box.enabled", gecko = true)
 }
 
 /// Defines an element’s display type, which consists of
@@ -1876,6 +1876,16 @@ pub enum Appearance {
     Checkbox,
     /// A radio element within a radio group.
     Radio,
+    /// States of the two controls above, which Servo's user agent sheet selects.
+    #[cfg(feature = "servo")]
+    #[parse(condition = "ParserContext::chrome_rules_enabled")]
+    CheckboxChecked,
+    #[cfg(feature = "servo")]
+    #[parse(condition = "ParserContext::chrome_rules_enabled")]
+    CheckboxMixed,
+    #[cfg(feature = "servo")]
+    #[parse(condition = "ParserContext::chrome_rules_enabled")]
+    RadioChecked,
     /// A dropdown list.
     Menulist,
     /// List boxes.
@@ -2590,9 +2600,9 @@ pub enum BoxDirection {
 )]
 #[repr(u8)]
 pub enum BoxOrient {
-    #[cfg_attr(feature = "gecko", parse(aliases = "inline-axis"))]
+    #[parse(aliases = "inline-axis")]
     Horizontal,
-    #[cfg_attr(feature = "gecko", parse(aliases = "block-axis"))]
+    #[parse(aliases = "block-axis")]
     Vertical,
 }
 

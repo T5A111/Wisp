@@ -890,6 +890,8 @@ pub async fn main_fetch(
         target.process_request_body(request);
     }
 
+    crate::wisp_downloads::divert_response(request, &mut response, done_chan);
+
     // Step 22.
     target.process_response(request, &response);
     // Send Response to Devtools
@@ -1109,15 +1111,25 @@ fn handle_allowcert_request(request: &mut Request, context: &FetchContext) -> io
         return error("Invalid secret sent. Ignoring request");
     }
 
-    let cert_bytes = match general_purpose::STANDARD_NO_PAD.decode(&cert_base64[1..]) {
+    // The page's origin is opaque, so the warning page names its host. Only that
+    // page knows the secret.
+    let mut parts = cert_base64[1..].splitn(2, |byte| *byte == b'&');
+    let (Some(certificate), Some(host)) = (parts.next(), parts.next()) else {
+        return error("Could not find the host of the certificate");
+    };
+    let Ok(host) = str::from_utf8(host) else {
+        return error("Could not read the host of the certificate");
+    };
+
+    let cert_bytes = match general_purpose::STANDARD_NO_PAD.decode(certificate) {
         Ok(bytes) => bytes,
         Err(_) => return error("Could not decode certificate base64"),
     };
 
-    context
-        .state
-        .override_manager
-        .add_override(&CertificateDer::from_slice(&cert_bytes).into_owned());
+    context.state.override_manager.add_override(
+        host,
+        &CertificateDer::from_slice(&cert_bytes).into_owned(),
+    );
     Ok(())
 }
 

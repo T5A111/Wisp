@@ -9,9 +9,20 @@
         configurable: true, writable: true, enumerable: true,
         async value(request, options = {}) {
             if (!arguments.length) throw new TypeError("Missing request");
+            // Servo parses strings as absolute URLs. Resolve them against the
+            // document first, as the Request constructor does.
+            if (!(request instanceof Request)) request = new Request(request);
             const matches = await keys.call(this, request, options);
             if (matches.length) throw new DOMException("Cache response unavailable", "NotSupportedError");
             return undefined;
         }
     });
+})();
+// The same preference exposes navigator.serviceWorker, but registration always
+// rejects without IndexedDB, and ready and getRegistrations are missing. Report
+// the feature as absent so pages take their ordinary network path.
+(() => {
+    if (typeof Navigator === "undefined" || typeof ServiceWorkerContainer === "undefined") return;
+    if ("ready" in ServiceWorkerContainer.prototype) return;
+    delete Navigator.prototype.serviceWorker;
 })();

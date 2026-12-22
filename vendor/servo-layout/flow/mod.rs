@@ -774,29 +774,35 @@ impl ComputeInlineContentSizes for BlockFormattingContext {
         layout_context: &LayoutContext,
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
-        let from_input_size = |size: u32| {
-            // This applies the *converting a character width to pixels* algorithm
-            // as specified in HTML5 § 14.5.4.
-            // FIXME(#4378): Implement the calculation of average character width for
-            //               textual input correctly.
-            let reference_font_size = constraint_space.style.get_font().font_size.computed_size();
-            let average_advance = reference_font_size * 0.5;
-            let max_advance = reference_font_size;
-            let intrinsic_size = (average_advance * (size as f32 - 1.0) + max_advance).finite();
-            InlineContentSizesResult {
-                sizes: Au::from(intrinsic_size).into(),
-                depends_on_block_constraints: false,
-            }
+        // The width of a number of characters of average width in this font.
+        let character_widths = |count: u32| {
+            let style = constraint_space.style;
+            let font_size = Au::from(style.get_font().font_size.computed_size());
+            let font = get_font_for_first_font_for_style(style, &layout_context.font_context);
+            let (average, max) = font
+                .map(|font| {
+                    let metrics = font.horizontal_metrics();
+                    (metrics.average_advance, metrics.max_advance)
+                })
+                .filter(|(average, _)| !average.is_zero())
+                .unwrap_or((font_size.scale_by(0.5), font_size));
+            let extra = Au::zero().max(max - average);
+            (average.to_f32_px() * count as f32, extra)
+        };
+        let from_width = |width: f32| InlineContentSizesResult {
+            sizes: Au::from_f32_px(width.ceil().min(MAX_AU.to_f32_px())).into(),
+            depends_on_block_constraints: false,
         };
         match self.kind.0 {
-            BlockFormattingContextKindInner::SizableInput(size) => from_input_size(size),
-            // TODO(mttr) ServoCharacterWidth uses the size math for <input type="text">, but
-            // the math for <textarea> is a little different since we need to take
-            // scrollbar size into consideration (but we don't have a scrollbar yet!)
-            //
+            // <https://html.spec.whatwg.org/multipage/#converting-a-character-width-to-pixels>
+            BlockFormattingContextKindInner::SizableInput(size) => {
+                let (width, extra) = character_widths(size);
+                from_width(width + extra.to_f32_px())
+            },
             // <https://html.spec.whatwg.org/multipage/#textarea-effective-width>
+            // Other browsers on Windows leave room for a scrollbar.
             BlockFormattingContextKindInner::TextArea(ref textarea_size) => {
-                from_input_size(textarea_size.columns)
+                from_width(character_widths(textarea_size.columns).0 + 15.)
             },
             _ => self
                 .contents

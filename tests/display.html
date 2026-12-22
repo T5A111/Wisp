@@ -1,0 +1,37 @@
+<!doctype html><html lang="zh-TW"><meta charset="utf-8"><title>Display 😀</title>
+<link rel="prefetch" as="style" crossorigin="" href="FILES/shared.css">
+<style>
+body{margin:10px;font:16px/20px Arial;background:#fff}
+#cut,#two{width:120px;overflow:hidden}
+#cut{white-space:nowrap;text-overflow:ellipsis}
+#two{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+#emoji,#gradient{display:inline-block;font-size:40px;line-height:50px;font-weight:bold}
+#gradient{background:linear-gradient(90deg,#f00 45%,#00f 55%);-webkit-background-clip:text;color:transparent}
+.clip{display:inline-block;width:100px;height:100px;background:#00f}
+input{width:30px;height:30px}
+select{font-size:16px;color:#000;border:0;background:#fff;width:80px}
+.width{display:inline-block;font-size:20px}
+</style>
+<p id="styled">styled</p>
+<div id="cut">這是一段很長而且放不下的標題文字</div>
+<div id="two">這是一段很長的文字，超過了兩行，後面的內容不應該顯示出來，也不應該佔用空間。</div>
+<span id="emoji">😀🎉👍🏽</span> <span id="gradient">漸層文字</span><br>
+<div class="clip" id="ring" style="clip-path:path('M50 0A50 50 0 1 1 49 0ZM50 25A25 25 0 1 0 51 25Z')"></div>
+<div class="clip" id="triangle" style="clip-path:polygon(50% 0,100% 100%,0 100%)"></div>
+<div class="clip" id="half" style="clip-path:polygon(0 0,50% 0,50% 100%,0 100%)"></div>
+<div class="clip" id="nothing" style="clip-path:polygon(0 0)"></div><br>
+<span id="clones"><svg id="drawn" style="display:none" width="24" height="24" viewBox="0 0 24 24"><path fill="red" d="M12 12h12v12H12z"/></svg></span><br>
+<input type="checkbox" id="checked" checked style="accent-color:#f00">
+<input type="checkbox" id="bare" style="appearance:none">
+<select id="select"><option></option></select>
+<select id="plain" style="appearance:none"><option></option></select><br>
+<span class="width" id="generic" style="font-family:sans-serif">The quick brown fox</span><br>
+<span class="width" id="named" style="font-family:Georgia,serif">The quick brown fox</span><br>
+<span class="width" id="mono" style="font-family:monospace">The quick brown fox</span><br>
+<span class="width" id="icon" style="font-family:'Segoe UI Symbol',sans-serif">The quick brown fox</span>
+<script>
+const $=id=>document.getElementById(id);
+const copy=$('drawn').cloneNode(true);copy.id='copy';copy.style='width:12px;height:12px';$('clones').append(copy);
+setTimeout(()=>{const link=document.createElement('link');link.rel='stylesheet';link.crossOrigin='';
+link.href='FILES/shared.css';document.head.append(link)},300);
+</script></html>

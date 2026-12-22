@@ -1,5 +1,17 @@
+pub mod clipboard;
 pub mod delegate;
 mod drm_host;
-pub mod router;
+pub mod files;
+pub mod film;
+pub mod location;
+#[cfg(windows)]
+pub mod logins;
 pub mod net_interceptor;
+pub mod notify;
+#[cfg(windows)]
+pub mod pdf;
+#[cfg(windows)]
+pub mod print;
+pub mod prompts;
+pub mod router;
 pub mod servo_host;

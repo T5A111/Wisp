@@ -129,8 +129,8 @@ affects = "layout"
 type = "ColorOrAuto"
 initial = "generics::color::ColorOrAuto::Auto"
 struct = "inherited_ui"
-engine = "gecko"
 spec = "https://drafts.csswg.org/css-ui-4/#widget-accent"
+servo_restyle_damage = "repaint"
 ignored_when_colors_disabled = true
 affects = "paint"
 
@@ -320,7 +320,6 @@ affects = ""
 type = "Appearance"
 initial = "computed::Appearance::None"
 struct = "box"
-servo_pref = "layout.css.appearance.enabled"
 extra_prefixes = ["webkit"]
 spec = "https://drafts.csswg.org/css-ui-4/#propdef-appearance"
 animation_type = "discrete"
@@ -2757,7 +2756,6 @@ affects = "paint"
 type = "TextOverflow"
 initial = "computed::TextOverflow::get_initial_value()"
 struct = "text"
-servo_pref = "layout.css.text-overflow.enabled"
 animation_type = "discrete"
 boxed = true
 spec = "https://drafts.csswg.org/css-ui/#propdef-text-overflow"
@@ -4280,6 +4278,15 @@ gecko_ffi_name = "mBoxDirection"
 aliases = ["-webkit-box-direction"]
 type = "BoxDirection"
 initial = "computed::BoxDirection::Normal"
+
+[-webkit-box-orient]
+struct = "box"
+engine = "servo"
+spec = "https://drafts.csswg.org/css-flexbox-1/#propdef--webkit-box-orient"
+animation_type = "discrete"
+affects = "layout"
+type = "BoxOrient"
+initial = "computed::BoxOrient::Horizontal"
 
 [-moz-box-orient]
 struct = "xul"

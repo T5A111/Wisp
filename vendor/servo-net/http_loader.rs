@@ -26,7 +26,7 @@ use headers::{
 };
 use http::header::{
     self, ACCEPT, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS, AUTHORIZATION,
-    CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION, CONTENT_TYPE, HeaderValue, RANGE,
+    CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, HeaderValue, RANGE,
     WWW_AUTHENTICATE,
 };
 use http::{HeaderMap, Method, Request as HyperRequest, StatusCode};
@@ -575,6 +575,10 @@ async fn obtain_response(
     // https://url.spec.whatwg.org/#percent-encoded-bytes
     let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
 
+    // Safe to send again: nothing changes on the server, and there is no body.
+    let repeatable =
+        body_sender.is_none() && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+
     let request = if let Some(chunk_requester) = body_sender {
         let (sink, stream) = if source_is_null {
             // Step 4.2 of https://fetch.spec.whatwg.org/#concept-http-network-fetch
@@ -640,6 +644,26 @@ async fn obtain_response(
             )
     };
 
+    // Pages always go first. Media and event streams stay open for as long as the page likes.
+    let destination_kind = fetch_params.request.destination;
+    let waits_for_turn = !matches!(
+        destination_kind,
+        Destination::Document | Destination::Audio | Destination::Video
+    ) && headers
+        .get(http::header::ACCEPT)
+        .is_none_or(|accept| accept != "text/event-stream");
+    let turn = if waits_for_turn {
+        let is_picture = destination_kind == Destination::Image;
+        tokio::select! {
+            turn = crate::host_limit::turn(url, is_picture) => turn,
+            _ = context.cancellation_listener.clone().cancellation_notified() => {
+                return Err(NetworkError::LoadCancelled);
+            },
+        }
+    } else {
+        crate::host_limit::no_wait(url)
+    };
+
     // TODO(#21261) connect_start: set if a persistent connection is *not* used and the last non-redirected
     // fetch passes the timing allow check
     let connect_start = CrossProcessInstant::now();
@@ -670,6 +694,7 @@ async fn obtain_response(
 
     let host = request.uri().host().unwrap_or("").to_owned();
     let override_manager = context.state.override_manager.clone();
+    let strict = context.state.hsts_list.read().is_host_secure(&host);
     #[cfg(feature = "devtools")]
     let (request_id, pipeline_id, closure_url, method, send_start, headers) = (
         request_id.map(|value| value.to_owned()),
@@ -688,8 +713,7 @@ async fn obtain_response(
         .timing_info
         .set_attribute(ResourceAttribute::RequestStart);
 
-    let client_future = client
-        .request(request)
+    let client_future = send_request(client, request, repeatable)
         .and_then(move |res| {
             // TODO(#21271) response_start: immediately after receiving first byte of response
             #[cfg(feature = "devtools")]
@@ -733,8 +757,12 @@ async fn obtain_response(
                 None
             };
 
+            if res.version() == http::Version::HTTP_2 {
+                turn.uses_http2();
+            }
+            let res = res.map(|body| turn.hold(body).boxed());
             future::ready(Ok((
-                Decoder::detect(res.map(|r| r.boxed()), is_secure_scheme),
+                Decoder::detect(res, is_secure_scheme),
                 #[cfg(feature = "devtools")]
                 msg,
                 #[cfg(not(feature = "devtools"))]
@@ -743,10 +771,22 @@ async fn obtain_response(
         })
         .map_err(move |error| {
             warn!("network error: {error:?}");
-            NetworkError::from_hyper_error(
-                &error,
-                override_manager.remove_certificate_failing_verification(host.as_str()),
-            )
+            let certificate =
+                override_manager.remove_certificate_failing_verification(host.as_str());
+            // The innermost error names the cause. A server can choose part of the
+            // text, and it becomes part of an HTML page.
+            let mut cause: &dyn std::error::Error = &error;
+            while let Some(source) = cause.source() {
+                cause = source;
+            }
+            let reason = cause.to_string().replace(['<', '>', '&', '"', '\''], " ");
+            match certificate {
+                // RFC 6797 section 12.1: the user must not override errors for
+                // HSTS hosts. Without the bytes there is nothing to accept.
+                Some(_) if strict => NetworkError::SslValidation(reason, vec![]),
+                Some(certificate) => NetworkError::SslValidation(reason, certificate.to_vec()),
+                None => NetworkError::HttpError(reason),
+            }
         });
 
     #[cfg(feature = "tracing")]
@@ -758,6 +798,58 @@ async fn obtain_response(
     {
         client_future.await
     }
+}
+
+/// How often a request is sent again after its connection was lost.
+const LOST_CONNECTION_RETRIES: usize = 2;
+
+/// Sends a request. A server may close a connection at any time, and with HTTP/2 this
+/// ends every request on it, so a `repeatable` one is sent again on a new connection.
+async fn send_request(
+    client: &ServoClient,
+    request: HyperRequest<BoxBody<Bytes, hyper::Error>>,
+    repeatable: bool,
+) -> Result<HyperResponse<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+    if !repeatable {
+        return client.request(request).await;
+    }
+    let (parts, _) = request.into_parts();
+    let mut retries = LOST_CONNECTION_RETRIES;
+    loop {
+        let body = http_body_util::Empty::new()
+            .map_err(|_| unreachable!())
+            .boxed();
+        let error = match client
+            .request(HyperRequest::from_parts(parts.clone(), body))
+            .await
+        {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        if retries == 0 || error.is_connect() || !connection_lost(&error) {
+            return Err(error);
+        }
+        retries -= 1;
+        debug!("connection lost, sending again: {}", parts.uri);
+    }
+}
+
+/// Whether the connection ended before the server answered.
+fn connection_lost(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        if let Some(error) = error.downcast_ref::<std::io::Error>() {
+            return matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof |
+                    std::io::ErrorKind::ConnectionReset |
+                    std::io::ErrorKind::ConnectionAborted |
+                    std::io::ErrorKind::BrokenPipe
+            );
+        }
+        error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|error| error.is_incomplete_message() || error.is_canceled())
+    })
 }
 
 /// Setup the callback mechanism to forward chunks from the request received to the `chunk_requester`.
@@ -2410,6 +2502,23 @@ async fn http_network_fetch(
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
 
+    let set_cookie_headers = response.headers.clone();
+    let Some(response_stream) =
+        crate::wisp_downloads::divert_stream(request, &mut response, response_stream)
+    else {
+        if credentials_flag {
+            set_cookies_from_headers(&url, &set_cookie_headers, &context.state.cookie_jar);
+        }
+        context
+            .state
+            .hsts_list
+            .write()
+            .update_hsts_list_from_response(&url, &set_cookie_headers);
+        response_end_timer.neuter();
+        return response;
+    };
+    drop(set_cookie_headers);
+
     let response_body = response.body.clone();
 
     // We're about to spawn a future to be waited on here
@@ -2483,6 +2592,16 @@ async fn http_network_fetch(
 
     let timing_ptr2 = fetch_params.timing_info.clone();
     let url2 = request.url();
+    let on_truncation = Truncation {
+        aborted: response.aborted.clone(),
+        // Without a length, the end of the connection is the end of the file.
+        known_length: response_stream.version() == http::Version::HTTP_2 ||
+            response_stream.headers().contains_key(CONTENT_LENGTH) ||
+            response_stream.headers().contains_key(TRANSFER_ENCODING),
+        // Half a script or style sheet must not run. Half a page or picture is shown.
+        is_error: request.destination.is_script_like() ||
+            request.destination == Destination::Style,
+    };
     spawn_task(async move {
         handle_response_stream(
             response_stream,
@@ -2492,6 +2611,7 @@ async fn http_network_fetch(
             cancellation_listener,
             backpressure_state,
             timing_ptr2,
+            on_truncation,
             #[cfg(feature = "devtools")]
             devtools_context,
         )
@@ -2550,6 +2670,7 @@ async fn handle_response_stream(
     cancellation_listener: StdArc<CancellationListener>,
     mut backpressure_state: Option<BackpressureState>,
     timing_ptr: ResourceFetchTimingContainer,
+    on_truncation: Truncation,
     #[cfg(feature = "devtools")] devtools_context: ResponseDevtoolsContext,
 ) {
     let mut body_stream = response_stream.into_body();
@@ -2663,6 +2784,14 @@ async fn handle_response_stream(
             let mut body = response_body.lock();
 
             *body = ResponseBody::Done(vec![]);
+        } else if error.kind() != std::io::ErrorKind::Interrupted && on_truncation.known_length {
+            // The connection was lost in the middle of the file. The cache must not keep it.
+            on_truncation.aborted.store(true, Ordering::Release);
+            if on_truncation.is_error {
+                let _ = done_sender.send(Data::Error(NetworkError::HttpError(
+                    "The connection closed before the file was complete".into(),
+                )));
+            }
         }
         debug!("finished response for {:?}", url);
         let mut body = response_body.lock();
@@ -2674,6 +2803,13 @@ async fn handle_response_stream(
         timing_ptr.set_attribute(ResourceAttribute::ResponseEnd);
         let _ = done_sender.send(Data::Done);
     });
+}
+
+/// What to do when the connection ends before the file does.
+struct Truncation {
+    aborted: ServoArc<AtomicBool>,
+    known_length: bool,
+    is_error: bool,
 }
 
 struct BackpressureState {

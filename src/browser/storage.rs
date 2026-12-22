@@ -7,29 +7,82 @@ pub struct Site {
     pub name: String,
     pub rgba: Option<Vec<u8>>,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionTab {
+    pub space: usize,
+    pub url: Url,
+    pub title: String,
+    pub pinned: bool,
+    pub folder: String,
+    pub active: bool,
+    pub scroll: [f64; 2],
+}
+
+pub fn persistable_session_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.as_str().len() <= 4096
+}
+
 pub struct Storage(Connection);
 impl Storage {
     pub fn open() -> Result<Self, Box<dyn std::error::Error>> {
         let db = if cfg!(test) {
-            Connection::open_in_memory()?
+            if let Some(path) = std::env::var_os("WISP_TEST_DB_11B") {
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Connection::open(path)?
+            } else {
+                Connection::open_in_memory()?
+            }
         } else {
             let dir = std::path::PathBuf::from(
                 std::env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?,
             )
             .join("Wisp");
+            let path = dir.join("browser.sqlite3");
+            if super::private::on() {
+                let db = Self::init(Connection::open_in_memory()?)?;
+                if let Err(e) = db.borrow_from(&path) {
+                    eprintln!("Private window: {e}");
+                }
+                return Ok(db);
+            }
             std::fs::create_dir_all(&dir)?;
-            Connection::open(dir.join("browser.sqlite3"))?
+            Connection::open(path)?
         };
         Self::init(db).map_err(Into::into)
     }
     fn init(db: Connection) -> Result<Self> {
-        db.busy_timeout(std::time::Duration::from_millis(100))?;
+        db.busy_timeout(std::time::Duration::from_millis(250))?;
         db.execute_batch("PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS bookmarks(url TEXT UNIQUE NOT NULL,title TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS history(url TEXT UNIQUE NOT NULL,title TEXT NOT NULL,visited INTEGER NOT NULL);
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS shortcuts(url TEXT UNIQUE NOT NULL,name TEXT NOT NULL,rgba BLOB);
         CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT);
+        CREATE TABLE IF NOT EXISTS permissions(
+            origin TEXT NOT NULL,
+            feature TEXT NOT NULL,
+            allow INTEGER NOT NULL,
+            PRIMARY KEY(origin,feature)
+        );
+        CREATE TABLE IF NOT EXISTS session_tabs(
+            ord INTEGER PRIMARY KEY,
+            space INTEGER NOT NULL,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            pinned INTEGER NOT NULL,
+            folder TEXT NOT NULL,
+            active INTEGER NOT NULL,
+            x REAL NOT NULL,
+            y REAL NOT NULL
+        );
         INSERT OR IGNORE INTO shortcuts(url,name)
           SELECT column1,column2 FROM (VALUES ('https://www.google.com/','Google'),('https://github.com/','GitHub'),('https://www.youtube.com/','YouTube'))
           WHERE NOT EXISTS(SELECT 1 FROM preferences WHERE key='seeded');
@@ -37,6 +90,47 @@ impl Storage {
         COMMIT;
         CREATE TEMP TABLE snapshots(id INTEGER PRIMARY KEY,url TEXT NOT NULL,title TEXT NOT NULL,x REAL,y REAL);")?;
         Ok(Self(db))
+    }
+    /// Start a private window with the user's own settings and bookmarks. The
+    /// ordinary database is opened read-only, and changes are not written back.
+    fn borrow_from(&self, path: &std::path::Path) -> Result<()> {
+        if !path.is_file() {
+            return Ok(());
+        }
+        let Ok(mut uri) = Url::from_file_path(path) else {
+            return Ok(());
+        };
+        uri.set_query(Some("mode=ro"));
+        self.0.execute("ATTACH ? AS usual", [uri.as_str()])?;
+        let copied = self.0.execute_batch(
+            "INSERT OR REPLACE INTO bookmarks SELECT url,title FROM usual.bookmarks ORDER BY rowid;
+            DELETE FROM shortcuts;
+            INSERT INTO shortcuts SELECT url,name,rgba FROM usual.shortcuts ORDER BY rowid;
+            INSERT OR REPLACE INTO preferences
+              SELECT key,value FROM usual.preferences WHERE key<>'session_clean';",
+        );
+        self.0.execute("DETACH usual", [])?;
+        copied
+    }
+    pub fn permissions(&self) -> Result<Vec<(String, String, bool)>> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT origin,feature,allow FROM permissions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect()
+    }
+    pub fn set_permission(&self, origin: &str, feature: &str, allow: Option<bool>) -> Result<()> {
+        match allow {
+            Some(allow) => self.0.execute(
+                "INSERT OR REPLACE INTO permissions VALUES(?,?,?)",
+                params![origin, feature, allow],
+            )?,
+            None => self.0.execute(
+                "DELETE FROM permissions WHERE origin=? AND feature=?",
+                [origin, feature],
+            )?,
+        };
+        Ok(())
     }
     pub fn option(&self, key: &str) -> Option<u64> {
         self.0
@@ -46,6 +140,34 @@ impl Storage {
             .ok()?
             .parse()
             .ok()
+    }
+    pub fn text_option(&self, key: &str) -> Option<String> {
+        self.0
+            .query_row("SELECT value FROM preferences WHERE key=?", [key], |r| {
+                r.get(0)
+            })
+            .ok()
+    }
+    pub fn set_text_option(&self, key: &str, value: &str) {
+        if let Err(e) = self.0.execute(
+            "INSERT OR REPLACE INTO preferences VALUES(?,?)",
+            params![key, value],
+        ) {
+            eprintln!("Preferences: {e}");
+        }
+    }
+    /// The fonts the user chose for web pages.
+    pub fn fonts(&self) -> fonts::UserFonts {
+        fonts::UserFonts {
+            text: self.text_option("font_text").unwrap_or_default(),
+            monospace: self.text_option("font_monospace").unwrap_or_default(),
+            everywhere: self.option("font_everywhere") == Some(1),
+        }
+    }
+    pub fn set_fonts(&self, fonts: &fonts::UserFonts) {
+        self.set_text_option("font_text", &fonts.text);
+        self.set_text_option("font_monospace", &fonts.monospace);
+        self.set_option("font_everywhere", u64::from(fonts.everywhere));
     }
     pub fn set_option(&self, key: &str, value: u64) {
         if let Err(e) = self.0.execute(
@@ -145,6 +267,101 @@ impl Storage {
             eprintln!("Snapshot: {e}");
         }
     }
+    /// Returns recoverable tabs only when the previous instance exited abnormally
+    /// (`session_clean == 0`). Never returns URLs with credentials or unsafe schemes.
+    pub fn session_recovery(&self) -> Result<Vec<SessionTab>> {
+        if self.option("session_clean") != Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.0.prepare(
+            "SELECT space,url,title,pinned,folder,active,x,y FROM session_tabs ORDER BY ord ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut tabs = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(1)?;
+            let Ok(url) = Url::parse(&raw) else {
+                continue;
+            };
+            if !persistable_session_url(&url) {
+                continue;
+            }
+            let x: f64 = row.get(6)?;
+            let y: f64 = row.get(7)?;
+            tabs.push(SessionTab {
+                space: (row.get::<_, i64>(0)?.max(0) as usize).min(2),
+                url,
+                title: row.get(2)?,
+                pinned: row.get::<_, i64>(3)? != 0,
+                folder: row.get(4)?,
+                active: row.get::<_, i64>(5)? != 0,
+                scroll: [
+                    if x.is_finite() && x >= 0. { x } else { 0. },
+                    if y.is_finite() && y >= 0. { y } else { 0. },
+                ],
+            });
+        }
+        Ok(tabs)
+    }
+    /// Atomically replaces the crash-recovery session snapshot and marks the session dirty.
+    pub fn save_session(&self, tabs: &[SessionTab]) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM session_tabs", [])?;
+        let mut ord: i64 = 0;
+        for tab in tabs {
+            if !persistable_session_url(&tab.url) {
+                continue;
+            }
+            let x = if tab.scroll[0].is_finite() && tab.scroll[0] >= 0. {
+                tab.scroll[0]
+            } else {
+                0.
+            };
+            let y = if tab.scroll[1].is_finite() && tab.scroll[1] >= 0. {
+                tab.scroll[1]
+            } else {
+                0.
+            };
+            tx.execute(
+                "INSERT INTO session_tabs VALUES(?,?,?,?,?,?,?,?,?)",
+                params![
+                    ord,
+                    tab.space.min(2) as i64,
+                    tab.url.as_str(),
+                    tab.title,
+                    i64::from(tab.pinned),
+                    tab.folder,
+                    i64::from(tab.active),
+                    x,
+                    y,
+                ],
+            )?;
+            ord += 1;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO preferences VALUES('session_clean','0')",
+            [],
+        )?;
+        tx.commit()
+    }
+    /// Marks the session active without modifying any pending recovery rows.
+    pub fn mark_session_active(&self) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO preferences VALUES('session_clean','0')",
+            [],
+        )?;
+        Ok(())
+    }
+    /// Atomically clears crash-recovery rows and records a clean shutdown.
+    pub fn mark_session_clean(&self) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM session_tabs", [])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO preferences VALUES('session_clean','1')",
+            [],
+        )?;
+        tx.commit()
+    }
 }
 
 #[test]
@@ -176,7 +393,135 @@ fn persistence_and_session_scope() {
         db.bookmark(&url, "", true).unwrap();
         assert!(db.list(false).unwrap().is_empty());
     }
-    std::fs::remove_file(path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+}
+
+#[test]
+fn crash_recovery_lifecycle_and_url_filtering() {
+    let path = std::env::temp_dir().join(format!(
+        "wisp-session-11b-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let open = || Storage::init(Connection::open(&path).unwrap()).unwrap();
+    let a = Url::parse("https://example.org/docs#sec").unwrap();
+    let b = Url::parse("http://127.0.0.1:8080/page?q=1").unwrap();
+    let cred = Url::parse("https://user:secret@example.org/private").unwrap();
+    let user_only = Url::parse("https://user@example.org/private").unwrap();
+    let data = Url::parse("data:text/html,secret").unwrap();
+    let blank = Url::parse("about:blank").unwrap();
+    let oversized = Url::parse(&format!("https://example.org/{}", "a".repeat(4100))).unwrap();
+
+    // Launch 1: save session with safe + unsafe URLs, then simulate crash (no clean shutdown).
+    {
+        let db = open();
+        assert!(db.session_recovery().unwrap().is_empty());
+        db.save_session(&[
+            SessionTab {
+                space: 0,
+                url: a.clone(),
+                title: "文件".into(),
+                pinned: true,
+                folder: String::new(),
+                active: false,
+                scroll: [12., 480.],
+            },
+            SessionTab {
+                space: 1,
+                url: b.clone(),
+                title: "本機".into(),
+                pinned: false,
+                folder: "工作".into(),
+                active: true,
+                scroll: [0., 920.],
+            },
+            SessionTab {
+                space: 0,
+                url: cred,
+                title: "cred".into(),
+                pinned: false,
+                folder: String::new(),
+                active: false,
+                scroll: [0., 0.],
+            },
+            SessionTab {
+                space: 0,
+                url: user_only,
+                title: "user".into(),
+                pinned: false,
+                folder: String::new(),
+                active: false,
+                scroll: [0., 0.],
+            },
+            SessionTab {
+                space: 0,
+                url: data,
+                title: "data".into(),
+                pinned: false,
+                folder: String::new(),
+                active: false,
+                scroll: [0., 0.],
+            },
+            SessionTab {
+                space: 0,
+                url: blank,
+                title: "blank".into(),
+                pinned: false,
+                folder: String::new(),
+                active: false,
+                scroll: [0., 0.],
+            },
+            SessionTab {
+                space: 0,
+                url: oversized,
+                title: "long".into(),
+                pinned: false,
+                folder: String::new(),
+                active: false,
+                scroll: [0., 0.],
+            },
+        ])
+        .unwrap();
+    }
+
+    // Launch 2: abnormal exit detected; crash again before user acts (mark_session_active only).
+    {
+        let db = open();
+        let recovered = db.session_recovery().unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].url, a);
+        assert_eq!(recovered[0].scroll, [12., 480.]);
+        assert!(recovered[0].pinned);
+        assert_eq!(recovered[1].url, b);
+        assert_eq!(recovered[1].space, 1);
+        assert_eq!(recovered[1].folder, "工作");
+        assert!(recovered[1].active);
+        assert_eq!(recovered[1].scroll, [0., 920.]);
+        db.mark_session_active().unwrap();
+    }
+
+    // Launch 3: repeated crash still preserves the original session; then clean shutdown clears it.
+    {
+        let db = open();
+        let recovered = db.session_recovery().unwrap();
+        assert_eq!(recovered.len(), 2);
+        db.mark_session_clean().unwrap();
+    }
+
+    // Launch 4: after clean shutdown, no recovery is offered.
+    {
+        let db = open();
+        assert!(db.session_recovery().unwrap().is_empty());
+    }
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }
 #[test]
 fn shortcuts_keep_order_and_allow_empty() {
@@ -190,4 +535,37 @@ fn shortcuts_keep_order_and_allow_empty() {
     assert_eq!(db.sites().unwrap(), list);
     db.save_sites(&[]).unwrap();
     assert!(db.sites().unwrap().is_empty());
+}
+
+#[test]
+fn private_windows_copy_settings_but_never_write_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("browser # 1.sqlite3");
+    let usual = Storage::init(Connection::open(&path).unwrap()).unwrap();
+    let url = Url::parse("https://a.test/").unwrap();
+    usual.bookmark(&url, "A", false).unwrap();
+    usual.visit(&url, "A").unwrap();
+    usual.set_option("engine", 2);
+    let chosen = fonts::UserFonts {
+        text: "Noto Sans TC".into(),
+        monospace: String::new(),
+        everywhere: true,
+    };
+    usual.set_fonts(&chosen);
+    usual
+        .set_permission("https://a.test", "location", Some(true))
+        .unwrap();
+
+    let private = Storage::init(Connection::open_in_memory().unwrap()).unwrap();
+    private.borrow_from(&path).unwrap();
+    assert_eq!(private.option("engine"), Some(2));
+    assert_eq!(private.fonts(), chosen);
+    assert_eq!(private.list(false).unwrap().len(), 1);
+    assert_eq!(private.sites().unwrap().len(), 3);
+    assert!(private.list(true).unwrap().is_empty());
+    assert!(private.permissions().unwrap().is_empty());
+    private.bookmark(&url, "A", true).unwrap();
+    private.set_option("engine", 1);
+    assert_eq!(usual.option("engine"), Some(2));
+    assert_eq!(usual.list(false).unwrap().len(), 1);
 }

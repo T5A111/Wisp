@@ -8,6 +8,7 @@ pub mod audio_stream_reader;
 mod datachannel;
 mod device_monitor;
 pub mod media_capture;
+mod media_source;
 pub mod media_stream;
 mod media_stream_source;
 pub mod player;
@@ -134,6 +135,25 @@ impl GStreamerBackend {
 
         if !errors.is_empty() {
             return Err(ErrorLoadingPlugins(errors));
+        }
+
+        // Wisp: The Direct3D 12 decoders of GStreamer 1.28.9 show pictures from
+        // a thread of their own, and at the start both threads may wait for
+        // each other forever, which then also stops the page. Direct3D 11 uses
+        // the same hardware without that thread.
+        #[cfg(target_os = "windows")]
+        for codec in ["h264", "h265", "vp9", "av1"] {
+            let registry = gstreamer::Registry::get();
+            for (api, rank) in [
+                ("d3d11", gstreamer::Rank::PRIMARY + 2),
+                ("d3d12", gstreamer::Rank::MARGINAL),
+            ] {
+                if let Some(decoder) = registry
+                    .find_feature(&format!("{api}{codec}dec"), gstreamer::ElementFactory::static_type())
+                {
+                    decoder.set_rank(rank);
+                }
+            }
         }
 
         type MediaInstancesVec = Vec<(usize, Weak<Mutex<dyn MediaInstance>>)>;

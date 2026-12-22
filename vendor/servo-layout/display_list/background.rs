@@ -106,11 +106,9 @@ impl<'a> BackgroundPainter<'a> {
             Clip::PaddingBox => {
                 fragment_builder.padding_edge_clip(builder, state, force_clip_creation)
             },
-            Clip::BorderBox => {
+            // Layers with `text` are painted with the text and never get here.
+            Clip::BorderBox | Clip::BorderArea | Clip::Text | Clip::BorderAreaText => {
                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
-            },
-            Clip::BorderArea | Clip::Text | Clip::BorderAreaText => {
-                unreachable!("Should be disabled behind a pref")
             },
         }
     }
@@ -183,6 +181,44 @@ pub(super) fn layout_layer(
     let common =
         painter.common_properties(fragment_builder, builder, state, layer_index, painting_area);
 
+    let b = painter.style.get_background();
+    let tiles = layout_tiles(
+        positioning_area,
+        painting_area,
+        get_cyclic(&b.background_size.0, layer_index),
+        get_cyclic(&b.background_repeat.0, layer_index),
+        get_cyclic(&b.background_position_x.0, layer_index),
+        get_cyclic(&b.background_position_y.0, layer_index),
+        natural_sizes,
+    )?;
+    let blend_mode = *get_cyclic(&b.background_blend_mode.0, layer_index);
+    Some(BackgroundLayer {
+        common,
+        bounds: tiles.bounds,
+        tile_size: tiles.tile_size,
+        tile_spacing: tiles.tile_spacing,
+        repeat: tiles.repeat,
+        blend_mode,
+    })
+}
+
+/// The geometry of one tiled image layer. `mask-*` shares it with `background-*`.
+pub(super) struct TileLayout {
+    pub bounds: units::LayoutRect,
+    pub tile_size: units::LayoutSize,
+    pub tile_spacing: units::LayoutSize,
+    pub repeat: bool,
+}
+
+pub(super) fn layout_tiles(
+    positioning_area: units::LayoutRect,
+    painting_area: units::LayoutRect,
+    background_size: &Size,
+    &RepeatXY(repeat_x, repeat_y): &RepeatXY,
+    position_x: &LengthPercentage,
+    position_y: &LengthPercentage,
+    natural_sizes: NaturalSizes,
+) -> Option<TileLayout> {
     // https://drafts.csswg.org/css-backgrounds/#background-size
     enum ContainOrCover {
         Contain,
@@ -208,8 +244,6 @@ pub(super) fn layout_layer(
         tile_size
     };
 
-    let b = painter.style.get_background();
-    let background_size = get_cyclic(&b.background_size.0, layer_index);
     let mut tile_size = match background_size {
         Size::Contain => size_contain_or_cover(ContainOrCover::Contain),
         Size::Cover => size_contain_or_cover(ContainOrCover::Cover),
@@ -262,7 +296,6 @@ pub(super) fn layout_layer(
         return None;
     }
 
-    let RepeatXY(repeat_x, repeat_y) = *get_cyclic(&b.background_repeat.0, layer_index);
     // CSS Backgrounds 3, background-size steps 2 and 3. Both dimensions
     // must be final before resolving percentages on either axis.
     let round_x = matches!(repeat_x, Repeat::Round);
@@ -296,7 +329,7 @@ pub(super) fn layout_layer(
     let result_x = layout_1d(
         tile_size.width,
         repeat_x,
-        get_cyclic(&b.background_position_x.0, layer_index),
+        position_x,
         painting_area.min.x - positioning_area.min.x,
         painting_area.size().width,
         positioning_area.size().width,
@@ -304,7 +337,7 @@ pub(super) fn layout_layer(
     let result_y = layout_1d(
         tile_size.height,
         repeat_y,
-        get_cyclic(&b.background_position_y.0, layer_index),
+        position_y,
         painting_area.min.y - positioning_area.min.y,
         painting_area.size().height,
         positioning_area.size().height,
@@ -314,15 +347,11 @@ pub(super) fn layout_layer(
         Size2D::new(result_x.bounds_size, result_y.bounds_size),
     );
     let tile_spacing = units::LayoutSize::new(result_x.tile_spacing, result_y.tile_spacing);
-
-    let blend_mode = *get_cyclic(&b.background_blend_mode.0, layer_index);
-    Some(BackgroundLayer {
-        common,
+    Some(TileLayout {
         bounds,
         tile_size,
         tile_spacing,
         repeat: result_x.repeat || result_y.repeat,
-        blend_mode,
     })
 }
 

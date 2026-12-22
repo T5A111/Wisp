@@ -1,3 +1,5 @@
+use super::prompts::{Grant, Kind, Prompts};
+use crate::browser::permissions::{Feature, Permissions, origin};
 use libservo::{CreateNewWebViewRequest, LoadStatus, WebViewId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +11,13 @@ use std::{
 use libservo::{EventLoopWaker, ServoDelegate, ServoError, WebView, WebViewDelegate};
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
+
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub scroll: Option<[f64; 2]>,
+    pub reasons: Vec<String>,
+    pub ok: bool,
+}
 
 #[derive(Debug)]
 pub enum Event {
@@ -24,8 +33,35 @@ pub enum Event {
     Changed(WebViewId, bool),
     Playing(WebViewId),
     Idle(u64, u64),
-    Snapshot(u64, u64, url::Url, Option<[f64; 2]>),
+    Snapshot(u64, u64, url::Url, Snapshot),
+    Scroll(u64, url::Url, [f64; 2]),
     Repaint(std::time::Instant),
+    Download(net::wisp_downloads::Download),
+    Picked(u64, Option<Vec<std::path::PathBuf>>),
+    Notified(WebViewId),
+    Fullscreen(WebViewId, super::film::Change),
+    NativeFullscreen(u64, bool),
+    /// Playback started or stopped in a page.
+    Media(WebViewId),
+    Watching(WebViewId, bool),
+    /// A page asked to be printed.
+    #[cfg(windows)]
+    PrintPage(WebViewId),
+    #[cfg(windows)]
+    Print(u64, super::print::Step),
+    /// Print an open PDF document of this page.
+    #[cfg(windows)]
+    PrintSheets(WebViewId, Arc<super::pdf::Sheets>),
+    /// A new document began to load.
+    Started(WebViewId),
+    /// Text entry began. True for a password.
+    Typing(WebViewId, bool),
+    #[cfg(windows)]
+    Fillable(WebViewId, String),
+    #[cfg(windows)]
+    Submitted(WebViewId, super::logins::Login),
+    #[cfg(windows)]
+    SignedIn(WebViewId),
     Disconnected,
 }
 
@@ -74,7 +110,12 @@ pub struct Delegate {
     pub filter: std::rc::Rc<super::net_interceptor::Filter>,
     pub primary: Weak<libservo::OffscreenRenderingContext>,
     pub active: Cell<Option<WebViewId>>,
-    pub pending: Weak<RefCell<Vec<WebView>>>,
+    pub pending: Weak<RefCell<Vec<(WebView, WebViewId)>>>,
+    pub prompts: RefCell<Prompts>,
+    pub files: super::files::Files,
+    pub permissions: std::rc::Rc<Permissions>,
+    pub location: std::rc::Rc<super::location::Location>,
+    pub clipboard: std::rc::Rc<super::clipboard::PageClipboard>,
 
     pub window: Weak<Window>,
     pub waker: Waker,
@@ -85,6 +126,39 @@ pub struct Delegate {
             libservo::DeviceIntRect,
         )>,
     >,
+}
+
+impl Delegate {
+    pub fn shows(&self, id: WebViewId) -> bool {
+        self.active.get() == Some(id) || self.secondary.get() == Some(id)
+    }
+    /// Decide a permission from what the user chose earlier, or ask. Pages in
+    /// the background are refused, because nobody can see what they ask for.
+    fn permit(&self, view: WebView, feature: Feature, grant: Grant) {
+        let Some(site) = view.url().as_ref().and_then(origin) else {
+            return;
+        };
+        match (self.permissions.get(&site, feature), grant) {
+            (Some(true), Grant::Servo(request)) => request.allow(),
+            (None | Some(true), grant) if self.shows(view.id()) => {
+                self.ask(view, Kind::Permission { feature, grant });
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn ask_to_read(&self, view: WebView, request: libservo::StringRequest) {
+        self.permit(view, Feature::Clipboard, Grant::Paste(request));
+    }
+    /// Background requests wait until the user returns to their tab.
+    fn ask(&self, view: WebView, kind: Kind) {
+        let source = match view.url() {
+            Some(url) if url.has_host() => url.origin().ascii_serialization(),
+            _ => "此網頁".into(),
+        };
+        if self.prompts.borrow_mut().push(view.id(), source, kind) {
+            self.notify_new_frame_ready(view);
+        }
+    }
 }
 
 impl ServoDelegate for Delegate {
@@ -170,14 +244,46 @@ impl WebViewDelegate for Delegate {
             }
             let child = builder
                 .delegate(parent.delegate())
+                .clipboard_delegate(self.clipboard.clone())
+                .geolocation_delegate(self.location.clone())
                 .hidpi_scale_factor(parent.hidpi_scale_factor())
                 .build();
-            queue.borrow_mut().push(child);
+            queue.borrow_mut().push((child, parent.id()));
             let _ = self.waker.proxy.send_event(Event::Created);
         }
     }
     fn notify_closed(&self, view: WebView) {
         let _ = self.waker.proxy.send_event(Event::Closed(view.id()));
+    }
+    fn request_permission(&self, view: WebView, request: libservo::PermissionRequest) {
+        let feature = match request.feature() {
+            libservo::PermissionFeature::Geolocation => Feature::Location,
+            libservo::PermissionFeature::Notifications => Feature::Notifications,
+            _ => return request.deny(),
+        };
+        self.permit(view, feature, Grant::Servo(request));
+    }
+    fn show_notification(&self, view: WebView, notice: libservo::Notification) {
+        let Some(site) = view.url().as_ref().and_then(origin) else {
+            return;
+        };
+        // A page keeps an earlier answer until it is reloaded.
+        if self.permissions.get(&site, Feature::Notifications) != Some(true) {
+            return;
+        }
+        let (proxy, id) = (self.waker.proxy.clone(), view.id());
+        super::notify::show(
+            super::notify::Notice {
+                title: notice.title,
+                body: notice.body,
+                site,
+                tag: notice.tag,
+                silent: notice.silent == Some(true),
+            },
+            move || {
+                let _ = proxy.send_event(Event::Notified(id));
+            },
+        );
     }
     fn notify_media_session_event(&self, view: WebView, event: libservo::MediaSessionEvent) {
         if matches!(
@@ -190,8 +296,26 @@ impl WebViewDelegate for Delegate {
         {
             let _ = self.waker.proxy.send_event(Event::Playing(view.id()));
         }
+        if matches!(event, libservo::MediaSessionEvent::PlaybackStateChange(_)) {
+            let _ = self.waker.proxy.send_event(Event::Media(view.id()));
+        }
+    }
+    fn notify_fullscreen_state_changed(&self, view: WebView, on: bool) {
+        let change = if on {
+            super::film::Change::Asked
+        } else {
+            super::film::Change::Left
+        };
+        let _ = self
+            .waker
+            .proxy
+            .send_event(Event::Fullscreen(view.id(), change));
     }
     fn notify_load_status_changed(&self, view: WebView, status: LoadStatus) {
+        if status == LoadStatus::Started {
+            self.prompts.borrow_mut().new_document(view.id());
+            let _ = self.waker.proxy.send_event(Event::Started(view.id()));
+        }
         if status == LoadStatus::Complete {
             let _ = self.waker.proxy.send_event(Event::Changed(view.id(), true));
         }
@@ -199,8 +323,39 @@ impl WebViewDelegate for Delegate {
     fn notify_favicon_changed(&self, view: WebView) {
         let _ = self.waker.proxy.send_event(Event::Icon(view.id()));
     }
+    fn request_authentication(&self, view: WebView, request: libservo::AuthenticationRequest) {
+        self.ask(
+            view,
+            Kind::Auth {
+                request,
+                user: String::new(),
+                password: Default::default(),
+            },
+        );
+    }
     fn show_embedder_control(&self, view: WebView, control: libservo::EmbedderControl) {
-        if self.active.get() != Some(view.id()) && self.secondary.get() != Some(view.id()) {
+        // The page's script thread waits for an answer to a simple dialog.
+        let control = match control {
+            #[cfg(windows)]
+            libservo::EmbedderControl::SimpleDialog(libservo::SimpleDialog::Alert(alert))
+                if alert.message() == super::print::MESSAGE =>
+            {
+                alert.confirm();
+                if self.shows(view.id()) {
+                    let _ = self.waker.proxy.send_event(Event::PrintPage(view.id()));
+                }
+                return;
+            }
+            libservo::EmbedderControl::SimpleDialog(dialog) => {
+                let value = match &dialog {
+                    libservo::SimpleDialog::Prompt(p) => p.current_value().to_owned(),
+                    _ => String::new(),
+                };
+                return self.ask(view, Kind::Dialog { dialog, value });
+            }
+            other => other,
+        };
+        if !self.shows(view.id()) {
             return;
         }
         if let libservo::EmbedderControl::ContextMenu(menu) = &control {
@@ -211,13 +366,35 @@ impl WebViewDelegate for Delegate {
                 info.image_url.clone(),
             ));
         }
-        if let libservo::EmbedderControl::InputMethod(input) = control {
-            self.ime
-                .set(Some((view.id(), input.id(), input.position())));
-            self.notify_new_frame_ready(view);
+        match control {
+            libservo::EmbedderControl::InputMethod(input) => {
+                self.ime
+                    .set(Some((view.id(), input.id(), input.position())));
+                let secret = input.input_method_type() == libservo::InputMethodType::Password;
+                if self.active.get() == Some(view.id()) {
+                    let event = Event::Typing(view.id(), secret);
+                    let _ = self.waker.proxy.send_event(event);
+                }
+                self.notify_new_frame_ready(view);
+            }
+            libservo::EmbedderControl::SelectElement(select) => self.ask(
+                view,
+                Kind::Select {
+                    id: select.id(),
+                    select,
+                    highlight: None,
+                },
+            ),
+            libservo::EmbedderControl::FilePicker(picker) => {
+                if let Some(window) = self.window.upgrade() {
+                    self.files.ask(&view, picker, &window, &self.waker.proxy);
+                }
+            }
+            _ => {}
         }
     }
     fn hide_embedder_control(&self, view: WebView, id: libservo::EmbedderControlId) {
+        self.prompts.borrow_mut().hide(id);
         if self
             .ime
             .get()

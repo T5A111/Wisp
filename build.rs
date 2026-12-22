@@ -70,6 +70,8 @@ fn main() {
         ("Sleep", "assets/line/sleep.svg"),
         ("History", "assets/line/history.svg"),
         ("Profile", "assets/line/profile.svg"),
+        ("Private", "assets/line/private.svg"),
+        ("Print", "assets/line/print.svg"),
         ("Logo", "assets/wisp.svg"),
     ];
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

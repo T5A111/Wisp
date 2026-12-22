@@ -112,6 +112,8 @@ impl GStreamerRegistryScanner {
                 self.supported_codecs.insert("vp9");
                 self.supported_codecs.insert("x-vp9");
                 self.supported_codecs.insert("vp9.0");
+                // Wisp: The name with profile and level, which pages use for streaming.
+                self.supported_codecs.insert("vp09*");
             }
 
             if is_opus_supported {
@@ -133,9 +135,50 @@ impl GStreamerRegistryScanner {
             self.supported_codecs.insert("mp4v*");
         }
 
+        // Wisp: What pages may call efficient.
+        let hardware = gstreamer::ElementFactory::factories_with_type(
+            gstreamer::ElementFactoryType::DECODER
+                | gstreamer::ElementFactoryType::MEDIA_VIDEO
+                | gstreamer::ElementFactoryType::HARDWARE,
+            gstreamer::Rank::MARGINAL,
+        );
+        let _ = servo_media_player::mse::HARDWARE_CODECS.set(
+            [
+                ("video/x-h264", "avc"),
+                ("video/x-h265", "hvc1"),
+                ("video/x-h265", "hev1"),
+                ("video/x-vp9", "vp09"),
+                ("video/x-vp9", "vp9"),
+                ("video/x-av1", "av01"),
+            ]
+            .into_iter()
+            .filter(|(media_type, _)| has_element_for_media_type(&hardware, media_type))
+            .map(|(_, codec)| codec)
+            .collect(),
+        );
+
+        // Wisp: H.265 with a decoder that the computer has.
+        if has_element_for_media_type(&video_decoder_factories, "video/x-h265") &&
+            has_element_for_media_type(&video_parser_factories, "video/x-h265")
+        {
+            self.supported_codecs.insert("hvc1*");
+            self.supported_codecs.insert("hev1*");
+        }
+
         if has_element_for_media_type(&audio_decoder_factories, "audio/midi") {
             self.supported_mime_types.insert("audio/midi");
             self.supported_mime_types.insert("audio/riff-midi");
+        }
+
+        // Wisp: Usual in pieces of MP4 files.
+        for (media_type, codecs) in [
+            ("audio/x-flac", ["flac", "fLaC"]),
+            ("audio/x-ac3", ["ac-3", "mp4a.a5"]),
+            ("audio/x-eac3", ["ec-3", "mp4a.a6"]),
+        ] {
+            if has_element_for_media_type(&audio_decoder_factories, media_type) {
+                self.supported_codecs.extend(codecs);
+            }
         }
 
         if has_element_for_media_type(&audio_decoder_factories, "audio/x-ac3") {
@@ -173,11 +216,8 @@ impl GStreamerRegistryScanner {
             self.supported_mime_types.insert("video/x-msvideo");
         }
 
-        if has_element_for_media_type(&demux_factories, "application/x-hls") {
-            self.supported_mime_types
-                .insert("application/vnd.apple.mpegurl");
-            self.supported_mime_types.insert("application/x-mpegurl");
-        }
+        // Wisp: Do not offer HLS. The source hands GStreamer bytes without an address, so a
+        // playlist can never fetch its segments, and pages must know to choose another format.
 
         if has_element_for_media_type(&demux_factories, "application/x-wav") ||
             has_element_for_media_type(&demux_factories, "audio/x-wav")

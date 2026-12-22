@@ -68,7 +68,7 @@ impl Site {
         }
         Ok(())
     }
-    fn read<T>(
+    pub fn read<T>(
         &self,
         consume: impl FnOnce(&[u16], &[u8]) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
@@ -121,6 +121,12 @@ impl Site {
     }
     pub fn username(&self) -> io::Result<Option<String>> {
         self.read(|user, _| String::from_utf16(user).map_err(|_| io::ErrorKind::InvalidData.into()))
+    }
+    pub fn holds(&self, name: &str, password: &str) -> bool {
+        let same = self.read(|user, blob| {
+            Ok(user.iter().copied().eq(name.encode_utf16()) && blob == password.as_bytes())
+        });
+        matches!(same, Ok(Some(true)))
     }
     pub fn copy(&self, window: &Window, expected: &str) -> io::Result<CopyLease> {
         self.read(|user, blob| {

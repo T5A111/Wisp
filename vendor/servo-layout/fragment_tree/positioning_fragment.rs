@@ -43,6 +43,10 @@ pub(crate) struct PositioningFragment {
     /// Whether or not this [`PositioningFragment`] is a line box.
     is_line_box: bool,
 
+    /// The inline size a line had before `text-overflow` cut it. The hidden part still
+    /// counts as scrollable overflow.
+    uncut_inline_size: Option<Au>,
+
     /// The containing spatial tree node of this [`PositioningFragment`]. This is assigned
     /// during `StackingContextTree` construction, so isn't available before that time.
     /// This is used to for determining final viewport size and position of this node and
@@ -65,6 +69,26 @@ impl PositioningFragment {
             is_line_box,
             writing_mode,
         )
+    }
+
+    /// A line box, see [`Self::uncut_inline_size`]. Only horizontal lines are cut.
+    pub fn new_line_box(
+        style: ServoArc<ComputedValues>,
+        content_size: LogicalVec2<Au>,
+        children: FragmentChildren,
+        uncut_inline_size: Option<Au>,
+    ) -> Arc<Self> {
+        let writing_mode = style.writing_mode;
+        let children = children.into_physical_fragments(writing_mode, content_size);
+        let mut fragment = Self::new_unshared(
+            BaseFragmentInfo::anonymous(),
+            style,
+            content_size.to_physical_size(writing_mode),
+            children,
+            true,
+        );
+        fragment.uncut_inline_size = uncut_inline_size;
+        Arc::new(fragment)
     }
 
     pub fn new_anonymous_with_writing_mode_override(
@@ -105,7 +129,23 @@ impl PositioningFragment {
         children: Vec<Fragment>,
         is_line_box: bool,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::new_unshared(
+            base_fragment_info,
+            style,
+            content_size,
+            children,
+            is_line_box,
+        ))
+    }
+
+    fn new_unshared(
+        base_fragment_info: BaseFragmentInfo,
+        style: ServoArc<ComputedValues>,
+        content_size: PhysicalSize<Au>,
+        children: Vec<Fragment>,
+        is_line_box: bool,
+    ) -> Self {
+        Self {
             base: BaseFragment::new(base_fragment_info, content_size),
             style: style.into(),
             children,
@@ -113,8 +153,9 @@ impl PositioningFragment {
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
             cumulative_parent_content_rect: Default::default(),
             is_line_box,
+            uncut_inline_size: None,
             spatial_tree_node: Default::default(),
-        })
+        }
     }
 
     #[inline]
@@ -158,9 +199,16 @@ impl PositioningFragment {
     }
 
     fn calculate_scrollable_overflow(&self) -> PhysicalRect<Au> {
+        let uncut = self
+            .uncut_inline_size
+            .map_or_else(PhysicalRect::zero, |inline_size| {
+                let mut rect = self.base.rect();
+                rect.size.width = inline_size;
+                rect
+            });
         self.children
             .iter()
-            .fold(PhysicalRect::zero(), |acc, child| {
+            .fold(uncut, |acc, child| {
                 acc.union(
                     &child
                         .scrollable_overflow_for_parent()

@@ -9,12 +9,22 @@ pub fn background(view: &WebView) {
     view.evaluate_javascript(
         r#"(() => {
         const key = Symbol.for('wisp.background.pause');
+        const wasPlaying = Symbol.for('wisp.media.wasPlaying');
+        function markPaused(m) {
+            if (!m || m.ended) return;
+            m[wasPlaying] = true;
+            const clear = () => { delete m[wasPlaying]; };
+            m.addEventListener('ended', clear, { once: true });
+            m.addEventListener('emptied', clear, { once: true });
+        }
         function guard(doc) {
             if (!doc || doc[key]) return;
             const stop = e => {
                 if (e.target.localName === 'iframe') visit(e.target.contentDocument);
-                else if (e.target.localName === 'audio' || e.target.localName === 'video')
+                else if (e.target.localName === 'audio' || e.target.localName === 'video') {
+                    markPaused(e.target);
                     e.target.pause();
+                }
             };
             doc[key] = stop;
             doc.addEventListener('play', stop, true);
@@ -24,9 +34,14 @@ pub fn background(view: &WebView) {
             if (!doc) return;
             guard(doc);
             for (const m of doc.querySelectorAll('audio,video')) {
-                if (!m.paused) m.pause();
+                if (!m.paused && !m.ended) {
+                    markPaused(m);
+                    m.pause();
+                }
             }
-            for (const f of doc.querySelectorAll('iframe')) visit(f.contentDocument);
+            for (const f of doc.querySelectorAll('iframe')) {
+                try { visit(f.contentDocument); } catch (_) {}
+            }
         }
         visit(document);
     })()"#,
@@ -38,6 +53,7 @@ pub fn foreground(view: &WebView) {
     view.evaluate_javascript(
         r#"(() => {
         const key = Symbol.for('wisp.background.pause');
+        const wasPlaying = Symbol.for('wisp.media.wasPlaying');
         function visit(doc) {
             if (!doc) return;
             if (doc[key]) {
@@ -45,7 +61,12 @@ pub fn foreground(view: &WebView) {
                 doc.removeEventListener('load', doc[key], true);
                 delete doc[key];
             }
-            for (const f of doc.querySelectorAll('iframe')) visit(f.contentDocument);
+            for (const m of doc.querySelectorAll('audio,video')) {
+                delete m[wasPlaying];
+            }
+            for (const f of doc.querySelectorAll('iframe')) {
+                try { visit(f.contentDocument); } catch (_) {}
+            }
         }
         visit(document);
     })()"#,

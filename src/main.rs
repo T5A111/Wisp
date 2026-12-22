@@ -57,6 +57,7 @@ impl ApplicationHandler<Event> for App {
                         host.wake_pumps += 1;
                     }
                     host.pump();
+                    host.paint_covered();
                 }
             }
             Event::Disconnected => {
@@ -84,6 +85,7 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if let Some(host) = &mut self.host {
+            host.drop_files();
             events.set_control_flow(host.wait());
         }
     }
@@ -107,11 +109,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    let url = Url::parse(
-        &std::env::args()
-            .nth(1)
-            .unwrap_or_else(|| "wisp:home".into()),
-    )?;
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "multiprocess")]
+    if let [mode, token] = &args[..]
+        && mode == "--content-process"
+    {
+        libservo::run_content_process(token.clone());
+        return Ok(());
+    }
+    browser::private::sweep();
+    let wanted = args.iter().position(|arg| arg == "--private");
+    let private = wanted.map(|at| {
+        args.remove(at);
+        browser::private::enter()
+    });
+    let url = Url::parse(args.first().map_or("wisp:home", String::as_str))?;
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| "Could not set TLS provider")?;
@@ -124,5 +136,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         error: None,
     };
     events.run_app(&mut app)?;
-    app.error.map_or(Ok(()), Err)
+    if let Some(lock) = private {
+        browser::private::leave(lock);
+    }
+    let error = app.error.take();
+    drop(app);
+    #[cfg(windows)]
+    engine::pdf::leave(error.as_deref());
+    error.map_or(Ok(()), Err)
 }

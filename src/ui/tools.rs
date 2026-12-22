@@ -36,8 +36,8 @@ impl SitePanel {
         list.visuals_mut().override_text_color = Some(pal.ink);
         list.heading(format!("網站資料　{}", self.sites.len()));
         list.add_space(12.);
-        list.label("管理一般分頁的 Cookie、本機儲存與工作階段儲存。");
-        list.label("不含 DRM 分頁、IndexedDB、書籤與瀏覽紀錄。");
+        list.label("清除 Cookie、本機儲存、快取與網站權限。已儲存的密碼會保留。");
+        list.label("不含 DRM 分頁、書籤與瀏覽紀錄。");
         list.add_space(12.);
         let mut action = None;
         if let Some(target) = self.confirm.clone() {
@@ -102,6 +102,175 @@ impl SitePanel {
     }
 }
 
+/// Choose the fonts web pages are shown in.
+#[derive(Default)]
+pub(crate) struct FontPanel {
+    families: Vec<String>,
+    search: String,
+    monospace: bool,
+}
+
+impl FontPanel {
+    pub(super) fn show(&mut self, ui: &mut Ui, pal: &Palette) -> Option<Action> {
+        if self.families.is_empty() {
+            self.families = fonts::installed_families();
+        }
+        let panel = Rect::from_center_size(
+            ui.max_rect().center(),
+            vec2(530., 480.).min(ui.max_rect().size()),
+        );
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
+        pal.pane(ui.painter(), panel, 16, pal.start);
+        if pal.button(
+            ui,
+            panel.right_top() + vec2(-26., 26.),
+            Icon::Close,
+            "關閉網頁字型",
+            true,
+            false,
+        ) || ui.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
+        }) {
+            return Some(Action::Dismiss);
+        }
+        let current = fonts::user_fonts();
+        let mut action = None;
+        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
+        list.visuals_mut().override_text_color = Some(pal.ink);
+        list.heading("網頁字型");
+        list.add_space(12.);
+        let shown = |name: &str| {
+            if name.is_empty() {
+                "自動".to_owned()
+            } else {
+                name.to_owned()
+            }
+        };
+        for (monospace, label, name) in [
+            (false, "一般文字", &current.text),
+            (true, "等寬文字", &current.monospace),
+        ] {
+            if list
+                .selectable_label(
+                    self.monospace == monospace,
+                    format!("{label}　{}", shown(name)),
+                )
+                .clicked()
+            {
+                self.monospace = monospace;
+            }
+        }
+        list.add_space(6.);
+        let mut everywhere = current.everywhere;
+        if list
+            .checkbox(&mut everywhere, "也取代網站自己指定的字型（圖示字型除外）")
+            .changed()
+        {
+            action = Some(Action::SetFonts(fonts::UserFonts {
+                everywhere,
+                ..current.clone()
+            }));
+        }
+        list.add_space(6.);
+        list.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("搜尋已安裝的字型")
+                    .desired_width(215.),
+            );
+            if ui.button("重新載入目前分頁").clicked() {
+                action = Some(Action::Reload);
+            }
+        });
+        list.label("已開啟的頁面重新載入後才會套用。");
+        list.separator();
+        let query = self.search.trim().to_lowercase();
+        let selected = if self.monospace {
+            &current.monospace
+        } else {
+            &current.text
+        };
+        let automatic = String::new();
+        let rows: Vec<&String> = std::iter::once(&automatic)
+            .chain(&self.families)
+            .filter(|name| name.to_lowercase().contains(&query))
+            .collect();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(&mut list, 22., rows.len(), |ui, range| {
+                for name in &rows[range] {
+                    if ui
+                        .selectable_label(*name == selected, shown(name))
+                        .clicked()
+                    {
+                        let mut fonts = current.clone();
+                        if self.monospace {
+                            fonts.monospace = (*name).clone();
+                        } else {
+                            fonts.text = (*name).clone();
+                        }
+                        action = Some(Action::SetFonts(fonts));
+                    }
+                }
+            });
+        action
+    }
+}
+
+pub(super) fn permissions(ui: &mut Ui, pal: &Palette, tabs: &Tabs) -> Option<Action> {
+    let panel = Rect::from_center_size(
+        ui.max_rect().center(),
+        vec2(530., 410.).min(ui.max_rect().size()),
+    );
+    ui.painter()
+        .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
+    pal.pane(ui.painter(), panel, 16, pal.start);
+    if pal.button(
+        ui,
+        panel.right_top() + vec2(-26., 26.),
+        Icon::Close,
+        "關閉網站權限",
+        true,
+        false,
+    ) || ui.input(|i| {
+        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
+    }) {
+        return Some(Action::Dismiss);
+    }
+    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
+    list.visuals_mut().override_text_color = Some(pal.ink);
+    list.heading("網站權限");
+    list.add_space(12.);
+    list.label("移除後，網站下次需要時會重新詢問。已開啟的頁面請重新載入。");
+    list.add_space(8.);
+    let rows = tabs.permissions.list();
+    if rows.is_empty() {
+        list.separator();
+        list.label("目前沒有記住任何網站的選擇。");
+    }
+    let mut action = None;
+    egui::ScrollArea::vertical().show(&mut list, |ui| {
+        for (site, feature, allow) in rows {
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("移除").clicked() {
+                    action = Some(Action::Forget(site.clone(), feature));
+                }
+                let state = match (allow, feature) {
+                    (_, crate::browser::permissions::Feature::Passwords) => "不再",
+                    (true, _) => "已允許",
+                    _ => "已封鎖",
+                };
+                ui.label(format!("{state}　{}", feature.label()));
+                ui.add(egui::Label::new(&site).truncate())
+                    .on_hover_text(&site);
+            });
+        }
+    });
+    action
+}
+
 pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs, exiting: bool) -> Option<Action> {
     use crate::browser::downloads::State;
     let panel = Rect::from_center_size(
@@ -161,14 +330,37 @@ pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs, exiting: bool) 
     }
     if tabs.downloads.jobs.is_empty() {
         list.add_space(24.);
-        list.label("尚無下載。右鍵點選公開連結或圖片即可下載。");
+        list.label("尚無下載。");
     }
+    let mut action = None;
     egui::ScrollArea::vertical().show(&mut list, |ui| {
         for job in tabs.downloads.jobs.iter().rev() {
             ui.separator();
             ui.add(egui::Label::new(egui::RichText::new(&job.name).strong()).truncate())
                 .on_hover_text(&job.name);
+            ui.label(egui::RichText::new(format!("來源　{}", job.source)).size(12.));
             match job.state() {
+                State::Asking => {
+                    ui.horizontal(|ui| {
+                        ui.label("這個網頁想連續下載多個檔案");
+                        if ui.button("全部允許").clicked() {
+                            action = Some(Action::AllowDownloads);
+                        }
+                        if ui.button("取消").clicked() {
+                            job.cancel();
+                        }
+                    });
+                }
+                State::Queued => {
+                    ui.horizontal(|ui| {
+                        ui.label("等待中");
+                        if ui.button("取消").clicked() {
+                            job.cancel();
+                        }
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
                 State::Running(bytes, total) => {
                     ui.horizontal(|ui| {
                         ui.label(format!("{:.2} MiB", bytes as f64 / 1048576.));
@@ -193,9 +385,19 @@ pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs, exiting: bool) 
                 }
                 State::Done(path) => {
                     ui.label(format!("已完成　{}", path.display()));
-                    if ui.button("複製路徑").clicked() {
-                        ui.ctx().copy_text(path.to_string_lossy().into_owned());
-                    }
+                    ui.horizontal(|ui| {
+                        #[cfg(windows)]
+                        if ui.button("在資料夾中顯示").clicked() {
+                            use std::os::windows::process::CommandExt;
+                            // The name was sanitized and cannot contain a quote.
+                            let _ = std::process::Command::new("explorer.exe")
+                                .raw_arg(format!("/select,\"{}\"", path.display()))
+                                .spawn();
+                        }
+                        if ui.button("複製路徑").clicked() {
+                            ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                        }
+                    });
                 }
                 State::Failed(reason) => {
                     ui.label(format!("下載失敗　{reason}"));
@@ -206,7 +408,7 @@ pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs, exiting: bool) 
             }
         }
     });
-    None
+    action
 }
 
 pub(super) fn suggestions(
@@ -368,9 +570,14 @@ pub(super) fn settings(
     {
         a = Some(Action::Drm);
     }
-    if list.button("外觀、圖示與網址列　›").clicked() {
-        a = Some(Action::Settings);
-    }
+    list.horizontal(|ui| {
+        if ui.button("外觀、圖示與網址列　›").clicked() {
+            a = Some(Action::Settings);
+        }
+        if ui.button("網頁字型　›").clicked() {
+            a = Some(Action::Fonts);
+        }
+    });
     list.add_space(10.);
     list.horizontal(|ui| {
         ui.label("搜尋引擎　　　");
@@ -402,6 +609,9 @@ pub(super) fn settings(
         if ui.button("網站資料…").clicked() {
             a = Some(Action::SiteData);
         }
+        if ui.button("網站權限…").clicked() {
+            a = Some(Action::Permissions);
+        }
         if ui
             .button(if confirm {
                 "確定清除全部瀏覽紀錄"
@@ -425,6 +635,55 @@ pub(super) fn settings(
         tabs.items.len()
     ));
     a
+}
+
+pub(super) fn recover_session(ui: &mut Ui, pal: &Palette, tabs: &Tabs) -> Option<Action> {
+    let panel = Rect::from_center_size(
+        ui.max_rect().center(),
+        vec2(540., 400.).min(ui.max_rect().size()),
+    );
+    ui.painter()
+        .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(110));
+    pal.pane(ui.painter(), panel, 16, pal.start);
+    let mut box_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
+    box_ui.visuals_mut().override_text_color = Some(pal.ink);
+    box_ui.heading("上次未正常關閉");
+    box_ui.add_space(8.);
+    box_ui.label(format!(
+        "偵測到前一次工作階段異常結束，共可復原 {} 個分頁。",
+        tabs.recovery.len()
+    ));
+    box_ui.add_space(6.);
+    box_ui.label("可恢復：分頁順序、工作空間、釘選與資料夾、一般網頁網址及捲動位置（背景分頁將先休眠以節省記憶體）。");
+    box_ui.label("無法保證恢復：未提交的表單文字、進行中的上傳、影片播放進度、臨時登入狀態與網頁記憶體暫存。");
+    box_ui.add_space(10.);
+    let mut choice = None;
+    box_ui.horizontal(|ui| {
+        if ui.button("復原工作階段").clicked() {
+            choice = Some(Action::RecoverSession);
+        }
+        if ui.button("開始新工作階段").clicked() {
+            choice = Some(Action::DiscardSession);
+        }
+    });
+    if choice.is_some() {
+        return choice;
+    }
+    box_ui.add_space(8.);
+    box_ui.separator();
+    egui::ScrollArea::vertical().show(&mut box_ui, |ui| {
+        for item in &tabs.recovery {
+            let host = item.url.host_str().unwrap_or(item.url.as_str());
+            let title = if item.title.is_empty() {
+                host
+            } else {
+                &item.title
+            };
+            ui.add(egui::Label::new(format!("{title}  ·  {host}")).truncate())
+                .on_hover_text(item.url.as_str());
+        }
+    });
+    None
 }
 
 pub(super) fn results(

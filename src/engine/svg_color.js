@@ -323,7 +323,7 @@
         for (const record of records) {
             if (record.type === 'attributes') {
                 const node = record.target;
-                if (record.attributeName === 'style' && node.matches(inlineMask)) mask(node);
+                if (record.attributeName === 'style' && /mask-image/i.test(node.getAttribute('style'))) mask(node);
                 if (node.namespaceURI !== 'http://www.w3.org/2000/svg') continue;
                 if (record.attributeName === 'class' || record.attributeName === 'style') {
                     queueScan(node,true);

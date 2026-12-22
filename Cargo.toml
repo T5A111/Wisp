@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+bytes = "1"
 dirs = "7"
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
@@ -19,6 +20,12 @@ egui = "0.38"
 egui_glow = { version = "0.38", features = ["winit", "clipboard"] }
 libservo = { package = "servo", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", default-features = false, features = ["aws-lc-rs", "bundled", "js_jit", "media-gstreamer", "subtlecrypto", "webgl"] }
 euclid = "0.22"
+http = "1"
+servo-url = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+net = { package = "servo-net", path = "vendor/servo-net" }
+servo-constellation = { path = "vendor/servo-constellation" }
+fonts = { package = "servo-fonts", path = "vendor/servo-fonts" }
+percent-encoding = "2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 url = "2.5"
 winit = "0.30.13"
@@ -26,21 +33,27 @@ winit = "0.30.13"
 [target.'cfg(windows)'.dependencies]
 servo-allocator = { path = "vendor/servo-allocator", optional = true }
 clipboard-win = "5.5"
+memmap2 = "0.9"
 zeroize = "1"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+rfd = { version = "0.17", default-features = false }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_Storage_Xps", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
+windows-future = "0.3"
+windows = { version = "0.62", features = ["Data_Pdf", "Data_Xml_Dom", "Devices_Geolocation", "Foundation", "Storage_Streams", "UI_Notifications"] }
 wry = { version = '0.58', default-features = false }
+webview2-com = "0.39"
 surfman = { version = "0.14", default-features = false }
 
 [features]
 allocator-mimalloc = ["dep:servo-allocator", "servo-allocator/wisp-mimalloc"]
 video-interop-test = ["dep:cc"]
+# Experiment from Phase 12. Servo has no sandbox for its processes on Windows.
+multiprocess = ["libservo/multiprocess"]
 
 [build-dependencies]
 cc = { version = "1", optional = true }
 resvg = { version = "0.50", default-features = false }
 
 [dev-dependencies]
-bytes = "1"
 serde_json = "1"
 net = { package = "servo-net", path = "vendor/servo-net", features = ["wisp-network-metrics"] }
 cookie = "0.18"
@@ -57,6 +70,7 @@ resvg = { version = "0.50", default-features = false }
 debug = 0
 
 [patch.crates-io]
+wr_glyph_rasterizer = { path = "vendor/wr-glyph-rasterizer" }
 surfman = { path = "vendor/surfman" }
 xml5ever = { path = "vendor/xml5ever" }
 
@@ -68,6 +82,11 @@ servo-media-gstreamer = { path = "vendor/servo-media-gstreamer" }
 servo-allocator = { path = "vendor/servo-allocator" }
 servo-net = { path = "vendor/servo-net" }
 servo-layout = { path = "vendor/servo-layout" }
+servo-default-resources = { path = "vendor/servo-default-resources" }
+servo-fonts = { path = "vendor/servo-fonts" }
+servo-constellation = { path = "vendor/servo-constellation" }
+servo-script = { path = "vendor/servo-script" }
+servo-script-bindings = { path = "vendor/servo-script-bindings" }
 servo-paint = { path = "vendor/servo-paint" }
 servo-pixels = { path = "vendor/servo-pixels" }
 servo-media-player = { path = "vendor/servo-media-player" }

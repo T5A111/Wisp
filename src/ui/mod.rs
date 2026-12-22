@@ -8,5 +8,6 @@ pub mod layout;
 pub mod panes;
 #[cfg(windows)]
 mod passwords;
+mod prompts;
 mod tabs;
 mod tools;

@@ -314,7 +314,14 @@ impl BoxFragment {
         //
         // TODO(#50726): For now we clamp the first baseline here, but e.g. flex layout doesn't use this
         // method, so it remains unclamped.
-        if style.establishes_scroll_container(self.base.flags) {
+        //
+        // The user agent sheet makes a text field a scroll container. Browsers still align its
+        // text with the text next to it.
+        let is_text_field = self
+            .base
+            .flags
+            .contains(FragmentFlags::IS_TEXTUAL_OR_PASSWORD_INPUT_ELEMENT);
+        if style.establishes_scroll_container(self.base.flags) && !is_text_field {
             let content_rect_size =
                 LogicalVec2::from_physical_size(&self.content_rect().size, writing_mode);
             let padding = LogicalSides::from_physical(&self.sides.padding, writing_mode);

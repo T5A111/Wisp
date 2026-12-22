@@ -3,6 +3,8 @@
 (() => {
     if (typeof ResizeObserver !== 'function') return;
     const states = new WeakMap();
+    // Pictures that Wisp sizes. Removed ones leave with the next change.
+    const watched = new Set();
     const pending = new Map();
     const resize = new ResizeObserver(entries => {
         for (const {target,contentRect} of entries) {
@@ -55,6 +57,7 @@
             cancel(img);
             const state = {original,written:sizes,width:0};
             states.set(img,state);
+            watched.add(img);
             resize.observe(img);
             // Read all layout widths before any sizes mutation invalidates layout.
             writes.push([img,state,img.clientWidth]);
@@ -62,6 +65,7 @@
             cancel(img);
             resize.unobserve(img);
             states.delete(img);
+            watched.delete(img);
             if (owned && sizes !== original) writes.push([img,old,null]);
         }
     }
@@ -84,14 +88,18 @@
                 if (record.target.localName === 'img' && attrs.includes(record.attributeName))
                     images.add(record.target);
             } else {
-                for (const nodes of [record.removedNodes,record.addedNodes])
-                    for (const node of nodes) {
-                        if (node.localName === 'img') images.add(node);
-                        else if (node.firstElementChild) roots.add(node);
-                    }
+                if (record.removedNodes.length)
+                    for (const img of watched) if (!img.isConnected) images.add(img);
+                for (const node of record.addedNodes) {
+                    if (node.localName === 'img') images.add(node);
+                    else if (node.firstElementChild) roots.add(node);
+                }
             }
         }
-        for (const root of roots) {
+        // One search of the document is cheaper than many overlapping ones.
+        if (roots.size > 32) {
+            for (const img of document.querySelectorAll('img[sizes]')) images.add(img);
+        } else for (const root of roots) {
             if (roots.has(root.parentElement)) continue;
             for (const img of root.querySelectorAll('img[sizes]')) images.add(img);
         }

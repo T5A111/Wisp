@@ -432,6 +432,7 @@ fieldset {
 }
 
 legend {
+  inline-size: fit-content;
   padding-inline: 2px;
 }
 

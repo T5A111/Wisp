@@ -343,6 +343,77 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             .set_adjusted_display(new_display, false);
     }
 
+    /// Form controls are painted by layout, which only sees the style. Pages can ask for a
+    /// checkbox by name but not for its state, and the arrow of a select disappears together
+    /// with the appearance of the select, which it inherits.
+    #[cfg(feature = "servo")]
+    fn adjust_for_form_controls<E: TElement>(&mut self, element: Option<E>) {
+        use crate::values::computed::Appearance;
+        use dom::ElementState;
+        let appearance = *self.style.get_box().get_appearance();
+        if appearance != Appearance::Checkbox
+            && appearance != Appearance::Radio
+            && appearance != Appearance::None
+        {
+            return;
+        }
+        let Some(element) = element else { return };
+        if self.style.pseudo.is_some() {
+            return;
+        }
+        let checked = element.state().intersects(ElementState::CHECKED);
+        match appearance {
+            Appearance::Checkbox if element.state().intersects(ElementState::INDETERMINATE) => {
+                self.style
+                    .mutate_box()
+                    .set_appearance(Appearance::CheckboxMixed);
+            },
+            Appearance::Checkbox if checked => {
+                self.style
+                    .mutate_box()
+                    .set_appearance(Appearance::CheckboxChecked);
+            },
+            Appearance::Radio if checked => {
+                self.style
+                    .mutate_box()
+                    .set_appearance(Appearance::RadioChecked);
+            },
+            Appearance::None => {
+                if element.id().is_some_and(|id| &**id == "wisp-select-arrow")
+                    && element.containing_shadow().is_some()
+                {
+                    self.style
+                        .mutate_box()
+                        .set_adjusted_display(Display::None, false);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// Legacy `-webkit-box` containers: a vertical one behaves as a
+    /// block container, a horizontal one as a flex container.
+    #[cfg(feature = "servo")]
+    fn adjust_for_webkit_box(&mut self) {
+        use crate::values::specified::box_::{BoxOrient, DisplayOutside};
+        let box_style = self.style.get_box();
+        let disp = *box_style.get_display();
+        if disp.inside() != DisplayInside::WebkitBox {
+            return;
+        }
+        let vertical = *box_style.get__webkit_box_orient() == BoxOrient::Vertical;
+        let block = disp.outside() == DisplayOutside::Block;
+        let new_display = match (vertical, block) {
+            (true, true) => Display::FlowRoot,
+            (true, false) => Display::InlineBlock,
+            (false, true) => Display::Flex,
+            (false, false) => Display::InlineFlex,
+        };
+        self.style
+            .mutate_box()
+            .set_adjusted_display(new_display, false);
+    }
+
     /// CSS 2.1 section 9.7:
     ///
     ///    If 'position' has the value 'absolute' or 'fixed', [...] the computed
@@ -1255,6 +1326,10 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         self.blockify_if_necessary(layout_parent_style, element);
         #[cfg(feature = "gecko")]
         self.adjust_for_webkit_line_clamp();
+        #[cfg(feature = "servo")]
+        self.adjust_for_webkit_box();
+        #[cfg(feature = "servo")]
+        self.adjust_for_form_controls(element);
         self.adjust_for_position();
         self.adjust_for_overflow();
         #[cfg(feature = "gecko")]

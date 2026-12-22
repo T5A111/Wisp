@@ -46,3 +46,14 @@ SVG and reuses background tiling. This changes computed background values.
 It does not mask descendants, borders or text. External sources, luminance,
 non-border clipping and multilayer composition remain unsupported. Feature
 queries for individual properties cannot detect these painting limitations.
+
+## Page display work
+
+- `text-overflow`, `background-clip: text`, `appearance`, `accent-color`, `-webkit-line-clamp`,
+  `-webkit-box-orient` and `display: -webkit-box` are parsed in Servo. The unprefixed `line-clamp`
+  stays off as in Chromium.
+- style_adjuster.rs turns a vertical `-webkit-box` into a block container and a horizontal one into
+  a flex container. `adjust_for_form_controls` adds the state to a checkbox or radio button that
+  a page asked for by name, and hides the arrow in the shadow tree of a select without appearance.
+- `Appearance` has three more values for those states. Only user agent sheets can name them.
+- device/servo.rs: `ButtonFace` and `ButtonBorder` are the colors of Chromium.

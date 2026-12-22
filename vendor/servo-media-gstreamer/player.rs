@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, Weak};
 use std::time;
 
 use byte_slice_cast::AsSliceOf;
@@ -23,6 +23,7 @@ use servo_media::MediaInstanceError;
 use servo_media_player::audio::AudioRenderer;
 use servo_media_player::context::PlayerGLContext;
 use servo_media_player::metadata::Metadata;
+use servo_media_player::mse::{MediaSourceData, to_nanoseconds};
 use servo_media_player::video::VideoFrameRenderer;
 use servo_media_player::{
     PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg, StreamType,
@@ -32,6 +33,7 @@ use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
 
 use super::BACKEND_BASE_TIME;
 use crate::media_stream::GStreamerMediaStream;
+use crate::media_source::{self, Watcher, WispMediaSourceSrc, register_media_source_src};
 use crate::media_stream_source::{ServoMediaStreamSrc, register_servo_media_stream_src};
 use crate::render::GStreamerRender;
 use crate::source::{ServoSrc, register_servo_src};
@@ -118,10 +120,55 @@ impl AsRef<[f32]> for GStreamerAudioChunk {
     }
 }
 
+macro_rules! notify(
+    ($observer:expr_2021, $event:expr_2021) => {
+        $observer.lock().unwrap().send($event)
+    };
+);
+
+type Observer = Mutex<GenericCallback<PlayerEvent>>;
+
+/// Seconds of data from a `MediaSource` at which the clock stops, and with
+/// which it goes on.
+const STARVED_BELOW: f64 = 0.1;
+const PLAYABLE_FROM: f64 = 0.3;
+
+struct MediaSourceWatcher {
+    inner: Weak<Mutex<PlayerInner>>,
+    observer: Weak<Observer>,
+}
+
+impl Watcher for MediaSourceWatcher {
+    fn watch(&mut self) -> bool {
+        let (Some(inner), Some(observer)) = (self.inner.upgrade(), self.observer.upgrade()) else {
+            return false;
+        };
+        // Whoever holds the lock may be waiting for the pipeline.
+        inner.try_lock().is_ok_and(|inner| inner.watch(&observer))
+    }
+
+    fn restart(&mut self) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        let Ok(inner) = inner.try_lock() else {
+            return false;
+        };
+        let Some(position) = inner.player.position() else {
+            return false;
+        };
+        inner.leave_end();
+        inner.seeking.set(true);
+        inner.player.seek(position);
+        true
+    }
+}
+
 #[derive(PartialEq)]
 enum PlayerSource {
     Seekable(ServoSrc),
     Stream(ServoMediaStreamSrc),
+    MediaSource(WispMediaSourceSrc),
 }
 
 impl MallocSizeOf for PlayerSource {
@@ -157,6 +204,16 @@ struct PlayerInner {
     enough_data: Arc<AtomicBool>,
     /// To allow teardown to free seek_data that is waiting for the script thread.
     seek_lock: Option<SeekLock>,
+    /// Playback reached the end and nothing moved it since.
+    #[conditional_malloc_size_of]
+    ended: Arc<AtomicBool>,
+    rate_waiting: Cell<bool>,
+    #[ignore_malloc_size_of = "Counted by the page"]
+    media_source: Option<Arc<MediaSourceData>>,
+    /// Playback waits for the page to append more to its `MediaSource`.
+    starved: Cell<bool>,
+    /// The position means nothing until a seek is done.
+    seeking: Cell<bool>,
 }
 
 impl PlayerInner {
@@ -197,7 +254,7 @@ impl PlayerInner {
     }
 
     pub fn set_playback_rate(&mut self, playback_rate: f64) -> Result<(), PlayerError> {
-        if self.stream_type != StreamType::Seekable {
+        if self.stream_type == StreamType::Stream {
             return Err(PlayerError::NonSeekableStream);
         }
 
@@ -206,6 +263,12 @@ impl PlayerInner {
         }
 
         self.playback_rate.set(playback_rate);
+
+        // Wisp: GstPlay applies a rate by seeking, which would play the end again.
+        if self.ended.load(Ordering::Acquire) {
+            self.rate_waiting.set(true);
+            return Ok(());
+        }
 
         // The new playback rate will not be passed to the pipeline if the
         // current GstPlay state is less than GST_STATE_PAUSED, which will be
@@ -228,16 +291,30 @@ impl PlayerInner {
 
         self.paused.set(false);
         self.can_resume.set(false);
+        // The page went on after the end. GstPlay would begin at zero.
+        if self.media_source.is_some() &&
+            self.ended.load(Ordering::Acquire) &&
+            let Some(position) = self.player.position()
+        {
+            self.leave_end();
+            self.seeking.set(true);
+            self.player.seek(position);
+        }
+        self.ended.store(false, Ordering::Release);
+        self.starved.set(false);
         self.player.play();
         Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(), PlayerError> {
         self.player.stop();
+        self.ended.store(false, Ordering::Release);
         self.paused.set(true);
         self.can_resume.set(false);
         self.last_metadata = None;
-        self.source = None;
+        if let Some(PlayerSource::MediaSource(source)) = self.source.take() {
+            source.stop();
+        }
         Ok(())
     }
 
@@ -248,7 +325,11 @@ impl PlayerInner {
 
         self.paused.set(true);
         self.can_resume.set(true);
-        self.player.pause();
+        // Wisp: At the end GstPlay answers a pause by rewinding. The element
+        // must stay at the end, or `ended` turns false and replay fails.
+        if !self.ended.load(Ordering::Acquire) {
+            self.player.pause();
+        }
         Ok(())
     }
 
@@ -276,11 +357,24 @@ impl PlayerInner {
         }
     }
 
+    /// Before a seek: delivers what was held back at the end.
+    fn leave_end(&self) {
+        if self.ended.swap(false, Ordering::AcqRel) {
+            if self.rate_waiting.take() {
+                self.player.set_rate(self.playback_rate.get());
+            }
+            if self.paused.get() {
+                self.player.pause();
+            }
+        }
+    }
+
     pub fn seek(&mut self, time: f64) -> Result<(), PlayerError> {
-        if self.stream_type != StreamType::Seekable {
+        if self.stream_type == StreamType::Stream {
             return Err(PlayerError::NonSeekableStream);
         }
-        if let Some(ref metadata) = self.last_metadata &&
+        if self.stream_type == StreamType::Seekable &&
+            let Some(ref metadata) = self.last_metadata &&
             let Some(ref duration) = metadata.duration &&
             duration < &time::Duration::new(time as u64, 0)
         {
@@ -288,6 +382,12 @@ impl PlayerInner {
             return Err(PlayerError::SeekOutOfRange);
         }
 
+        self.leave_end();
+
+        self.seeking.set(true);
+        if self.starved.take() && !self.paused.get() {
+            self.player.play();
+        }
         let time = time * 1_000_000_000.;
         self.player
             .seek(gstreamer::ClockTime::from_nseconds(time as u64));
@@ -321,11 +421,42 @@ impl PlayerInner {
         Err(PlayerError::BufferPushFailed)
     }
 
+    /// Stops the clock when the page did not append enough, and lets it go on
+    /// when it did. Whether time is running or about to.
+    fn watch(&self, observer: &Observer) -> bool {
+        let Some(data) = &self.media_source else {
+            return false;
+        };
+        if self.paused.get() || self.ended.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.seeking.get() {
+            return true;
+        }
+        let Some(position) = self.player.position() else {
+            return true;
+        };
+        let position = position.seconds_f64();
+        let ahead = data.ahead(position);
+        if !self.starved.get() && ahead.is_none_or(|ahead| ahead < STARVED_BELOW) {
+            self.starved.set(true);
+            self.player.pause();
+            let _ = notify!(observer, PlayerEvent::PositionChanged(position));
+        } else if self.starved.get() && ahead.is_some_and(|ahead| ahead >= PLAYABLE_FROM) {
+            self.starved.set(false);
+            self.player.play();
+        }
+        true
+    }
+
     pub fn set_src(&mut self, source: PlayerSource) {
         self.source = Some(source);
     }
 
     pub fn buffered(&self) -> Vec<Range<f64>> {
+        if let Some(data) = &self.media_source {
+            return data.buffered();
+        }
         let mut buffered_ranges = vec![];
 
         let Some(duration) = self
@@ -419,12 +550,6 @@ impl PlayerInner {
     }
 }
 
-macro_rules! notify(
-    ($observer:expr_2021, $event:expr_2021) => {
-        $observer.lock().unwrap().send($event)
-    };
-);
-
 struct SeekChannel {
     sender: SeekLock,
     recv: GenericReceiver<SeekLockMsg>,
@@ -480,6 +605,9 @@ pub struct GStreamerPlayer {
     /// Whether to enable download buffering. This is only enabled heuristically for some media,
     /// because it causes issues in certain situations. See <https://github.com/servo/servo/issues/23241>.
     download_buffering_enabled: AtomicBool,
+    /// Wisp: What a page appended, and where playback starts.
+    #[ignore_malloc_size_of = "Counted by the page"]
+    media_source: RefCell<Option<(Arc<MediaSourceData>, f64)>>,
 }
 
 /// downloadbuffer keeps the download in the user cache directory and it will
@@ -530,6 +658,7 @@ impl GStreamerPlayer {
             stream_type,
             render: Arc::new(Mutex::new(GStreamerRender::new(gl_context))),
             download_buffering_enabled: AtomicBool::new(false),
+            media_source: RefCell::new(None),
         }
     }
 
@@ -591,9 +720,9 @@ impl GStreamerPlayer {
         // Set max size for the player buffer.
         pipeline.set_property("buffer-size", MAX_BUFFER_SIZE);
 
-        // Set player position interval update to 0.5 seconds.
+        // Wisp: pages read this position for progress bars and captions.
         let mut config = player.config();
-        config.set_position_update_interval(500u32);
+        config.set_position_update_interval(100u32);
         player
             .set_config(config)
             .map_err(|e| PlayerError::Backend(e.to_string()))?;
@@ -674,6 +803,15 @@ impl GStreamerPlayer {
                 })?;
                 "servosrc://".to_value()
             },
+            StreamType::MediaSource => {
+                if self.media_source.borrow().is_none() {
+                    return Err(PlayerError::SetStreamFailed);
+                }
+                register_media_source_src().map_err(|error| {
+                    PlayerError::Backend(format!("media source registration error: {error:?}"))
+                })?;
+                media_source::URI.to_value()
+            },
         };
         player.set_property("uri", &uri);
 
@@ -682,6 +820,7 @@ impl GStreamerPlayer {
             player.set_video_track_enabled(false);
         }
 
+        let ended = Arc::new(AtomicBool::new(false));
         *self.inner.borrow_mut() = Some(Arc::new(Mutex::new(PlayerInner {
             player,
             signal_adapter: signal_adapter.clone(),
@@ -700,14 +839,43 @@ impl GStreamerPlayer {
             cat: gstreamer::DebugCategory::get("servoplayer").unwrap(),
             enough_data: Arc::new(AtomicBool::new(false)),
             seek_lock: None,
+            ended: ended.clone(),
+            rate_waiting: Cell::new(false),
+            media_source: self
+                .media_source
+                .borrow()
+                .as_ref()
+                .map(|(data, _)| data.clone()),
+            starved: Cell::new(false),
+            seeking: Cell::new(false),
         })));
 
         let inner = self.inner.borrow();
         let inner = inner.as_ref().unwrap();
         let observer = self.observer.clone();
         // Handle `end-of-stream` signal.
-        signal_adapter.connect_end_of_stream(move |_| {
+        let at_end = ended.clone();
+        let appended = inner.lock().unwrap().media_source.clone();
+        signal_adapter.connect_end_of_stream(move |adapter| {
+            // The page may have gone on after it had declared the end.
+            if appended.as_ref().is_some_and(|data| !data.ended()) {
+                return;
+            }
+            at_end.store(true, Ordering::Release);
+            // The last regular update is a little before the end.
+            let duration = match &appended {
+                Some(data) => Some(data.duration()),
+                None => adapter
+                    .play()
+                    .duration()
+                    .map(|duration| duration.seconds_f64()),
+            };
+            if let Some(duration) = duration {
+                let _ = notify!(observer, PlayerEvent::PositionChanged(duration));
+            }
             let _ = notify!(observer, PlayerEvent::EndOfStream);
+            // The held pause would have reported this.
+            let _ = notify!(observer, PlayerEvent::StateChanged(PlaybackState::Paused));
         });
 
         let observer = self.observer.clone();
@@ -740,14 +908,21 @@ impl GStreamerPlayer {
         let observer = self.observer.clone();
         // Handle `position-update` signal.
         signal_adapter.connect_position_updated(move |_, position| {
+            if ended.load(Ordering::Acquire) {
+                return;
+            }
             if let Some(seconds) = position.map(|p| p.seconds_f64()) {
                 let _ = notify!(observer, PlayerEvent::PositionChanged(seconds));
             }
         });
 
         let observer = self.observer.clone();
+        let weak_inner = Arc::downgrade(inner);
         // Handle `seek-done` signal.
         signal_adapter.connect_seek_done(move |_, position| {
+            if let Some(inner) = weak_inner.upgrade() {
+                inner.lock().unwrap().seeking.set(false);
+            }
             let _ = notify!(observer, PlayerEvent::SeekDone(position.seconds_f64()));
         });
 
@@ -995,6 +1170,15 @@ impl GStreamerPlayer {
                         });
                         PlayerSource::Stream(media_stream_src)
                     },
+                    StreamType::MediaSource => {
+                        let source = source
+                            .dynamic_cast::<WispMediaSourceSrc>()
+                            .expect("Source element is expected to be a WispMediaSourceSrc!");
+                        is_ready_clone.call_once(|| {
+                            let _ = notify!(sender, Ok(()));
+                        });
+                        PlayerSource::MediaSource(source)
+                    },
                 };
 
                 inner.set_src(source);
@@ -1018,7 +1202,23 @@ impl GStreamerPlayer {
             &inner.lock().unwrap().signal_adapter,
             error_handler_id,
         );
-        result
+        result?;
+
+        if let Some((data, start)) = &*self.media_source.borrow() {
+            let source = match &inner.lock().unwrap().source {
+                Some(PlayerSource::MediaSource(source)) => source.clone(),
+                _ => return Err(PlayerError::SetStreamFailed),
+            };
+            source.start(
+                data.clone(),
+                to_nanoseconds(*start),
+                Box::new(MediaSourceWatcher {
+                    inner: Arc::downgrade(inner),
+                    observer: Arc::downgrade(&self.observer),
+                }),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1097,6 +1297,25 @@ impl Player for GStreamerPlayer {
             .store(enable, Ordering::Relaxed);
         self.setup()?;
         Ok(())
+    }
+
+    fn set_media_source(
+        &self,
+        source: Arc<MediaSourceData>,
+        start: f64,
+    ) -> Result<(), PlayerError> {
+        *self.media_source.borrow_mut() = Some((source, start));
+        self.setup()
+    }
+
+    fn set_media_source_duration(&self, duration: f64) {
+        let inner = self.inner.borrow();
+        let Some(inner) = inner.as_ref() else {
+            return;
+        };
+        if let Some(PlayerSource::MediaSource(source)) = &inner.lock().unwrap().source {
+            source.set_duration(gstreamer::ClockTime::try_from_seconds_f64(duration).ok());
+        }
     }
 
     fn render_use_gl(&self) -> bool {

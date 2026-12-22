@@ -166,7 +166,7 @@ fn background_clip_border_area_enabled(context: &ParserContext) -> bool {
 }
 
 fn background_clip_text_enabled(_: &ParserContext) -> bool {
-    crate::pref!("layout.css.background-clip.text.enabled", gecko = true)
+    cfg!(feature = "servo") || crate::pref!("layout.css.background-clip.text.enabled", gecko = true)
 }
 
 /// The specified value of the `background-clip` and `mask-clip` properties.

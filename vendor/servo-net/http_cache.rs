@@ -10,7 +10,7 @@
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc as StdArc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use headers::{
@@ -298,6 +298,8 @@ pub enum HttpCacheAssignment {
 pub struct HttpCache {
     /// cached responses.
     entries: QuickCache,
+    /// Body bytes completed since the last [`Self::enforce_body_budget`] sweep.
+    unswept_body_bytes: AtomicUsize,
     disk_cache: Option<std::sync::Arc<DiskCache>>,
 }
 
@@ -345,6 +347,7 @@ impl HttpCache {
 
         Self {
             entries: memory_cache,
+            unswept_body_bytes: AtomicUsize::new(0),
             disk_cache,
         }
     }
@@ -1045,7 +1048,71 @@ fn resolve_location_url(
         .and_then(|location| request.current_url().join(location).ok())
 }
 
+/// The most body data to keep in memory. Entry counts say little about memory
+/// use, as one entry can hold a script of several megabytes.
+const BODY_BUDGET: usize = 64 * 1024 * 1024;
+/// Sweeping visits every entry, so wait for this much new data first.
+const BODY_SWEEP_INTERVAL: usize = 4 * 1024 * 1024;
+
+/// Choose what to drop: the entries validated longest ago, until the rest fit in three
+/// quarters of the budget. The slack keeps consecutive sweeps from evicting each time.
+fn over_budget<K>(mut entries: Vec<(SystemTime, usize, K)>, budget: usize) -> Vec<K> {
+    let mut total: usize = entries.iter().map(|(_, bytes, _)| bytes).sum();
+    if total <= budget {
+        return Vec::new();
+    }
+    entries.sort_by_key(|(validated, _, _)| *validated);
+    let mut evicted = Vec::new();
+    for (_, bytes, key) in entries {
+        if total <= budget / 4 * 3 {
+            break;
+        }
+        total -= bytes;
+        evicted.push(key);
+    }
+    evicted
+}
+
 impl HttpCache {
+    /// Drop the oldest complete entries once their bodies exceed [`BODY_BUDGET`]. The
+    /// cache cannot weigh bodies itself: they are filled in after insertion, while it
+    /// expects the weight of an entry never to change.
+    async fn enforce_body_budget(&self, new_bytes: usize) {
+        let unswept = self.unswept_body_bytes.fetch_add(new_bytes, Ordering::Relaxed) + new_bytes;
+        if unswept < BODY_SWEEP_INTERVAL {
+            return;
+        }
+        self.unswept_body_bytes.store(0, Ordering::Relaxed);
+
+        let entries = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                // Whatever is locked is in use. Leave it for the next sweep.
+                let resources = entry.try_read().ok()?;
+                let mut bytes = 0;
+                let mut validated = SystemTime::UNIX_EPOCH;
+                for resource in resources.iter() {
+                    match &*resource.body.lock() {
+                        ResponseBody::Done(body) => bytes += body.capacity(),
+                        ResponseBody::Empty => {},
+                        ResponseBody::Receiving(_) => return None,
+                    }
+                    validated = validated.max(resource.last_validated);
+                }
+                (bytes > 0).then_some((validated, bytes, key))
+            })
+            .collect();
+        for key in over_budget(entries, BODY_BUDGET) {
+            let Some((key, entry)) = self.entries.remove(&key) else {
+                continue;
+            };
+            if let Some(disk_cache) = &self.disk_cache {
+                disk_cache.store(key, entry).await;
+            }
+        }
+    }
+
     /// Wake-up consumers of cached resources
     /// whose response body was still receiving data when the resource was constructed,
     /// and whose response has now either been completed or cancelled.
@@ -1058,6 +1125,10 @@ impl HttpCache {
         };
 
         let actual_response = response.actual_response();
+        let body_bytes = match &*actual_response.body.lock() {
+            ResponseBody::Done(body) => body.capacity(),
+            _ => 0,
+        };
 
         // Ensure we only wake-up consumers of relevant resources,
         // ie we don't want to wake-up 200 awaiting consumers with a 206.
@@ -1092,6 +1163,9 @@ impl HttpCache {
                 let _ = done_sender.send(to_send.clone());
             }
         }
+        drop(lock);
+        drop(cached_resources);
+        self.enforce_body_budget(body_bytes).await;
     }
 
     /// Returns descriptors for cache entries currently stored in this cache.

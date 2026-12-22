@@ -20,6 +20,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self};
 use std::pin::Pin;
+use std::time::Duration;
 
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
 use bytes::Bytes;
@@ -35,9 +36,14 @@ use hyper::header::{CONTENT_ENCODING, HeaderValue, TRANSFER_ENCODING};
 use tokio_util::codec::{BytesCodec, FramedRead};
 use tokio_util::io::StreamReader;
 
+use crate::async_runtime::spawn_task;
 use crate::connector::BoxedBody;
 
 pub const DECODER_BUFFER_SIZE: usize = 8192;
+
+/// How much to read, and how long to wait, after the end of the compressed data.
+const REST_LIMIT: usize = 64 * 1024;
+const REST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Marker wrapper for errors that originate from the network body stream
 #[derive(Debug)]
@@ -151,6 +157,35 @@ impl Decoder {
         }
     }
 
+    /// Reads the end of the message after the end of the compressed data.
+    ///
+    /// The data ends before the message does: an empty HTTP/2 frame or the last chunk of
+    /// HTTP/1 can still follow. Dropping the body before that cancels the stream, and a
+    /// server that sees hundreds of cancelled streams closes the whole connection. With
+    /// HTTP/1 the connection could not be used again.
+    fn finish(&mut self) {
+        let empty = Inner::PlainText(BodyStream::empty());
+        let mut body = match std::mem::replace(&mut self.inner, empty) {
+            Inner::Gzip(decoder) => decoder.into_inner().into_inner().into_inner(),
+            Inner::Brotli(decoder) => decoder.into_inner().into_inner().into_inner(),
+            Inner::Deflate(decoder) => decoder.into_inner().into_inner().into_inner(),
+            Inner::Zstd(decoder) => decoder.into_inner().into_inner().into_inner(),
+            Inner::PlainText(_) | Inner::Pending(_) => return,
+        };
+        spawn_task(async move {
+            let rest = async {
+                let mut left = REST_LIMIT;
+                while let Some(Ok(bytes)) = body.next().await {
+                    left = left.saturating_sub(bytes.len());
+                    if left == 0 {
+                        break;
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(REST_TIMEOUT, rest).await;
+        });
+    }
+
     /// Returns true if the content is encoded
     pub fn is_encoded(&self) -> bool {
         !matches!(self.inner, Inner::PlainText(_))
@@ -212,28 +247,40 @@ impl Stream for Decoder {
                 match futures_core::ready!(Pin::new(decoder).poll_next(cx)) {
                     Some(Ok(bytes)) => Poll::Ready(Some(Ok(bytes.freeze()))),
                     Some(Err(err)) => Poll::Ready(Some(Err(map_decode_error(err)))),
-                    None => Poll::Ready(None),
+                    None => {
+                        self.finish();
+                        Poll::Ready(None)
+                    },
                 }
             },
             Inner::Brotli(ref mut decoder) => {
                 match futures_core::ready!(Pin::new(decoder).poll_next(cx)) {
                     Some(Ok(bytes)) => Poll::Ready(Some(Ok(bytes.freeze()))),
                     Some(Err(err)) => Poll::Ready(Some(Err(map_decode_error(err)))),
-                    None => Poll::Ready(None),
+                    None => {
+                        self.finish();
+                        Poll::Ready(None)
+                    },
                 }
             },
             Inner::Deflate(ref mut decoder) => {
                 match futures_core::ready!(Pin::new(decoder).poll_next(cx)) {
                     Some(Ok(bytes)) => Poll::Ready(Some(Ok(bytes.freeze()))),
                     Some(Err(err)) => Poll::Ready(Some(Err(map_decode_error(err)))),
-                    None => Poll::Ready(None),
+                    None => {
+                        self.finish();
+                        Poll::Ready(None)
+                    },
                 }
             },
             Inner::Zstd(ref mut decoder) => {
                 match futures_core::ready!(Pin::new(decoder).poll_next(cx)) {
                     Some(Ok(bytes)) => Poll::Ready(Some(Ok(bytes.freeze()))),
                     Some(Err(err)) => Poll::Ready(Some(Err(map_decode_error(err)))),
-                    None => Poll::Ready(None),
+                    None => {
+                        self.finish();
+                        Poll::Ready(None)
+                    },
                 }
             },
         }

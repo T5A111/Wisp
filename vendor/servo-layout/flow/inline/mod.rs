@@ -90,7 +90,7 @@ use app_units::{Au, MAX_AU};
 use atomic_refcell::AtomicRef;
 use bitflags::bitflags;
 use construct::InlineFormattingContextBuilder;
-use fonts::{BaselineSet, FontMetrics, FontRef, ShapedTextSlice, TypographicMode};
+use fonts::{BaselineSet, FontMetrics, FontRef, ShapedTextSlice, ShapedTextSlicer, TypographicMode};
 use icu_locale_core::LanguageIdentifier;
 use icu_properties::props::{EnumeratedProperty, LineBreak as ICULineBreak};
 use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
@@ -114,8 +114,10 @@ use style::properties::ComputedValues;
 use style::values::computed::BaselineShift;
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::generics::font::LineHeight;
-use style::values::specified::box_::BaselineSource;
-use style::values::specified::text::TextAlignKeyword;
+use style::values::specified::box_::{
+    BaselineSource, BoxOrient, DisplayInside as StyloDisplayInside, Overflow,
+};
+use style::values::specified::text::{TextAlignKeyword, TextOverflowSide};
 use style::values::specified::{AlignmentBaseline, DominantBaseline, TextAlignLast, TextJustify};
 use text_run::{TextRun, get_font_for_first_font_for_style};
 use unicode_bidi::{BidiInfo, Level};
@@ -132,7 +134,7 @@ use crate::dom_traversal::NodeAndStyleInfo;
 use crate::flow::float::{FloatBox, SequentialLayoutState};
 use crate::flow::inline::shaping_queue::ShapingQueue;
 use crate::flow::inline::text_run::{
-    CaretPlaceholder, FontAndScriptInfo, TextRunItem, TextRunSegment,
+    CaretPlaceholder, FontAndScriptInfo, SharedTextRunData, TextRunItem, TextRunSegment,
 };
 use crate::flow::{
     BlockLevelBox, CollapsibleWithParentStartMargin, FloatSide, PlacementState,
@@ -141,7 +143,7 @@ use crate::flow::{
 };
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
-    CollapsedMargin, Fragment, FragmentChildren, FragmentFlags, PositioningFragment,
+    BaseFragmentInfo, CollapsedMargin, Fragment, FragmentChildren, FragmentFlags, PositioningFragment,
     WithLogicalRect,
 };
 use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
@@ -1073,6 +1075,15 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// Whether block-level boxes inside this inline formatting context should ignore their
     /// margins for the purpose of stretching in the block axis.
     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+
+    /// How many more lines `-webkit-line-clamp` leaves visible.
+    lines_left: Option<usize>,
+
+    /// The block end of the last visible line when there is a line limit.
+    clamped_block_end: Option<Au>,
+
+    /// Whether the line being finished is the last one of this container.
+    no_more_content: bool,
 }
 
 impl InlineFormattingContextLayout<'_> {
@@ -1217,7 +1228,9 @@ impl InlineFormattingContextLayout<'_> {
 
     fn finish_last_line(&mut self) {
         // First, process any deferred forced line breaks.
+        self.no_more_content = true;
         self.possibly_flush_deferred_forced_line_break();
+        self.no_more_content = false;
 
         // We are at the end of the IFC, and we need to do a few things to make sure that
         // the current segment is committed and that the final line is finished.
@@ -1232,10 +1245,141 @@ impl InlineFormattingContextLayout<'_> {
 
         // Finally we finish the line itself and convert all of the LineItems into
         // fragments.
+        self.no_more_content = true;
         self.finish_current_line_and_reset(
             true,  /* last_line_or_forced_line_break */
             false, /* for_block_level */
         );
+    }
+
+    /// The number of lines `-webkit-line-clamp` leaves visible in this container.
+    fn line_limit(style: &ComputedValues) -> Option<usize> {
+        let style_box = style.get_box();
+        if style_box._webkit_box_orient != BoxOrient::Vertical ||
+            !matches!(style_box.display.inside(), StyloDisplayInside::FlowRoot)
+        {
+            return None;
+        }
+        let lines = style_box.line_clamp.max_lines.lines_value()?;
+        usize::try_from(lines.0).ok()
+    }
+
+    /// Shorten the current line and end it with an ellipsis when `text-overflow` or a
+    /// line limit asks for it. Returns the width the line had before when its content
+    /// was cut by `text-overflow`, because it still counts as scrollable overflow.
+    fn possibly_add_ellipsis(&mut self, hanging_white_space: Au, clamped: bool) -> Option<Au> {
+        let ifc = self.ifc;
+        let style = self.containing_block().style;
+        let style_box = style.get_box();
+        let cut_overflow = style_box.overflow_x != Overflow::Visible &&
+            style.get_text().text_overflow.second != TextOverflowSide::Clip;
+        if !(cut_overflow || clamped) ||
+            ifc.has_right_to_left_content ||
+            ifc.is_single_line_text_input ||
+            !style.writing_mode.is_horizontal() ||
+            !style.writing_mode.is_bidi_ltr() ||
+            self.current_line.for_block_level
+        {
+            return None;
+        }
+
+        let start = self.current_line.start_position.inline;
+        let available = self.available_line_space() - start;
+        let width: Au = self
+            .current_line
+            .line_items
+            .iter()
+            .map(LineItem::inline_size)
+            .sum();
+        let overflows = width - hanging_white_space > available + Au(1);
+        if !(clamped || (cut_overflow && overflows)) {
+            return None;
+        }
+
+        let font = ifc.default_font.clone()?;
+        let text = match &style.get_text().text_overflow.second {
+            TextOverflowSide::String(text) if !clamped => text.to_string(),
+            _ if font.has_glyph_for('\u{2026}') => "\u{2026}".to_owned(),
+            _ => "...".to_owned(),
+        };
+        let info = FontAndScriptInfo::simple_for_font(font.clone());
+        let shaped_text = font.shape_text(&text, &(&info).into());
+        let ellipsis = ShapedTextSlicer::new(shaped_text).slice_until_character_offset(
+            Utf32CodeUnits(text.chars().count() as u32),
+            Default::default(),
+            false,
+        )?;
+
+        let mut remaining = available - ellipsis.total_advance();
+        let mut kept = Vec::with_capacity(self.current_line.line_items.len() + 1);
+        let mut kept_width = Au::zero();
+        let mut has_content = false;
+        let mut is_cut = false;
+        for item in mem::take(&mut self.current_line.line_items) {
+            let size = item.inline_size();
+            match item {
+                // These do not take part in the line; keep them wherever the line ends.
+                LineItem::AbsolutelyPositioned(..) | LineItem::Float(..) => {
+                    kept.push(item);
+                    continue;
+                },
+                _ if is_cut => continue,
+                LineItem::TextRun(identifier, mut text_run) => {
+                    let Some(slice) = text_run.shaped_text_slice.take() else {
+                        continue;
+                    };
+                    if size > remaining {
+                        is_cut = true;
+                        let Some(slice) = slice.start_that_fits(remaining, !has_content) else {
+                            continue;
+                        };
+                        let range = &mut text_run.character_range_in_dom_node;
+                        range.end = range.end.min(range.start + slice.character_count());
+                        kept_width += slice.total_advance();
+                        text_run.shaped_text_slice = Some(slice);
+                    } else {
+                        kept_width += size;
+                        text_run.shaped_text_slice = Some(slice);
+                    }
+                    has_content = true;
+                    kept.push(LineItem::TextRun(identifier, text_run));
+                },
+                item => {
+                    let is_content = matches!(item, LineItem::Atomic(..) | LineItem::Tab { .. });
+                    if size > remaining && (has_content || !is_content) {
+                        is_cut = true;
+                        continue;
+                    }
+                    is_cut |= size > remaining;
+                    has_content |= is_content;
+                    kept_width += size;
+                    kept.push(item);
+                },
+            }
+            remaining = available - ellipsis.total_advance() - kept_width;
+        }
+
+        kept_width += ellipsis.total_advance();
+        kept.push(LineItem::TextRun(
+            None,
+            TextRunLineItem {
+                text_fragment_run_data: Arc::new(SharedTextRunData::for_generated_text(
+                    ifc.text_content.clone(),
+                    ifc.shared_inline_styles.clone(),
+                )),
+                info,
+                base_fragment_info: BaseFragmentInfo::anonymous(),
+                shaped_text_slice: Some(ellipsis),
+                character_range_in_dom_node: Utf32CodeUnits(0)..Utf32CodeUnits(0),
+                is_empty_for_text_cursor: false,
+            },
+        ));
+        self.current_line.line_items = kept;
+        // A line that was too long starts where it did before it was cut.
+        if !overflows {
+            self.current_line.inline_position = start + kept_width;
+        }
+        (cut_overflow && overflows).then_some(start + width)
     }
 
     /// Finish layout of all inline boxes for the current line. This will gather all
@@ -1254,6 +1398,15 @@ impl InlineFormattingContextLayout<'_> {
             );
 
         self.possibly_push_empty_text_run_to_line_for_text_caret();
+
+        let clamped = !self.current_line.for_block_level &&
+            !self.current_line.is_phantom() &&
+            self.lines_left.is_some_and(|left| {
+                self.lines_left = left.checked_sub(1);
+                left == 1
+            });
+        let uncut_width =
+            self.possibly_add_ellipsis(hanging_white_space, clamped && !self.no_more_content);
 
         // Add space for any cloneable padding, border, and margin ends that will
         // be drawn for this line.
@@ -1342,6 +1495,9 @@ impl InlineFormattingContextLayout<'_> {
         if !line_to_layout.for_block_level {
             self.placement_state.current_block_direction_position = block_end_position;
         }
+        if clamped {
+            self.clamped_block_end = Some(block_end_position);
+        }
 
         if line_to_layout.has_floats_waiting_to_be_placed {
             place_pending_floats(self, &mut line_to_layout.line_items);
@@ -1406,11 +1562,11 @@ impl InlineFormattingContextLayout<'_> {
                 start_positioning_context_length,
             );
 
-        let fragment = Fragment::Positioning(PositioningFragment::new_anonymous(
+        let fragment = Fragment::Positioning(PositioningFragment::new_line_box(
             self.root_nesting_level.style.clone(),
             line_size,
             FragmentChildren(fragments),
-            true, /* is_line_box */
+            uncut_width,
         ));
         self.fragments
             .push(WithLogicalRect::new(fragment, logical_line_rect));
@@ -2353,6 +2509,9 @@ impl InlineFormattingContext {
             white_space_collapse: style_text.white_space_collapse,
             text_wrap_mode: style_text.text_wrap_mode,
             ignore_block_margins_for_stretch,
+            lines_left: InlineFormattingContextLayout::line_limit(style),
+            clamped_block_end: None,
+            no_more_content: false,
         };
 
         for item in self.inline_items.iter() {
@@ -2398,6 +2557,10 @@ impl InlineFormattingContext {
         layout.finish_last_line();
         let (content_block_size, collapsible_margins_in_children, baselines) =
             layout.placement_state.finish();
+        // Lines after the limit stay as overflow, but the container ends before them.
+        let content_block_size = layout
+            .clamped_block_end
+            .map_or(content_block_size, |end| end.min(content_block_size));
 
         IndependentFormattingContextLayoutResult {
             fragments: FragmentChildren(layout.fragments),
