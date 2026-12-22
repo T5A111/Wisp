@@ -65,6 +65,7 @@ pub fn leave(lock: Option<File>) {
 pub fn open() -> std::io::Result<()> {
     std::process::Command::new(std::env::current_exe()?)
         .arg("--private")
+        .arg(format!("--user={}", super::users::current()))
         .spawn()
         .map(drop)
 }

@@ -41,12 +41,8 @@ fn menu(
         (Icon::History, "歷史紀錄", "Ctrl+H", Action::History),
         (Icon::Download, "下載管理", "Ctrl+J", Action::Downloads),
         (Icon::Print, "列印", "Ctrl+P", Action::Print),
-        (
-            Icon::Profile,
-            "切換工作空間",
-            "Ctrl+Shift+S",
-            Action::Spaces,
-        ),
+        (Icon::Books, "切換工作空間", "Ctrl+Shift+S", Action::Spaces),
+        (Icon::Profile, "切換使用者", "", Action::Users),
         (Icon::Settings, "設定", "Ctrl+,", Action::Center),
     ];
     let site = tabs.current();

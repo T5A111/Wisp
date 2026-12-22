@@ -26,6 +26,198 @@ fn setting(name: &str) -> Id {
     Id::unique(("setting", name))
 }
 
+fn write(h: &mut ServoHost, field: &'static str, text: &str) {
+    press(h, Id::unique(field));
+    let input = h.chrome.gui.egui_winit.egui_input_mut();
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    input
+        .events
+        .push(key(egui::Key::A, egui::Modifiers::COMMAND));
+    input.events.push(egui::Event::Text(text.into()));
+    h.draw();
+}
+fn exists(h: &ServoHost, id: Id) -> bool {
+    h.chrome.gui.egui_ctx.read_response(id).is_some()
+}
+
+/// Press a button of the user pages.
+fn push(h: &mut ServoHost, key: &'static str) {
+    press(h, Id::unique(("button", key)));
+}
+
+/// Users and backups. File dialogs are skipped, everything after them is real.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows desktop: users and backups"]
+fn users_and_backups() {
+    use crate::browser::{
+        backup::{self, Outcome},
+        storage::Storage,
+        users,
+    };
+    use std::sync::Arc;
+    let root = tempfile::tempdir().unwrap();
+    // SAFETY: This test has a process of its own, and no other thread runs yet.
+    unsafe { std::env::set_var("WISP_TEST_USERS", root.path()) };
+
+    let mut b = Browser::open("data:text/html,<title>first</title>first");
+    b.title("first");
+    let h = b.host();
+    let _ = h.window.request_inner_size(LogicalSize::new(1280, 800));
+    b.wait("resize", |h| {
+        (h.context.size().width as f64 / h.window.scale_factor()).round() == 1280.
+    });
+    let h = b.host();
+    h.chrome.layout.theme = Theme::Dark;
+
+    // The picture in the sidebar leads to the list and from there to the settings.
+    press(h, Id::unique("user"));
+    assert!(h.chrome.modal());
+    capture_overlay(h, "users-list");
+    h.action(Action::ManageUsers);
+    assert!(!h.chrome.modal() && h.tabs.current().settings);
+
+    // Rename the first user and create two others.
+    press(h, Id::unique(("user", 0usize)));
+    write(h, "user-name", "小明");
+    press(h, Id::unique(("user-color", 1usize)));
+    capture_overlay(h, "users-edit");
+    push(h, "user-save");
+    assert_eq!(
+        (users::list()[0].name.as_str(), users::list()[0].color),
+        ("小明", 1)
+    );
+    for name in ["工作", "家人"] {
+        press(h, setting("新增使用者"));
+        write(h, "user-name", name);
+        push(h, "user-save");
+    }
+    let list = users::list();
+    assert_eq!(list.len(), 3);
+    assert!(users::title("x").contains("小明"));
+    capture_overlay(h, "users-dark");
+    // A name in use is refused, and the page stays.
+    press(h, setting("新增使用者"));
+    write(h, "user-name", "工作");
+    push(h, "user-save");
+    capture_overlay(h, "users-taken");
+    assert_eq!(users::list().len(), 3);
+    press(h, Id::unique("回到上一層"));
+
+    // Deleting takes two clicks.
+    press(h, Id::unique(("user", 2usize)).with(1usize));
+    push(h, "user-remove");
+    assert_eq!(users::list().len(), 3);
+    capture_overlay(h, "users-delete");
+    push(h, "user-delete");
+    assert_eq!(users::list().len(), 2);
+    assert!(!users::folder(&list[2].id).unwrap().exists());
+
+    // Starting again shows this window. Another user gets a process of their own.
+    assert!(matches!(users::claim().unwrap(), users::Claim::Ready));
+    users::opened(&h.window);
+    let second = |id: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["second_start", "--ignored", "--nocapture"])
+            .env("WISP_TEST_SECOND", id)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(second(users::FIRST).contains("second default shown"));
+    let other = &list[1].id;
+    assert!(second(other).contains(&format!("second {other} ready")));
+
+    // Something to back up.
+    let kept = Url::parse("https://kept.invalid/").unwrap();
+    h.tabs.db.bookmark(&kept, "Kept", false).unwrap();
+    h.tabs.db.visit(&kept, "Kept").unwrap();
+    h.action(Action::Engine(2));
+    h.action(Action::Delay(900));
+    h.chrome.layout.theme = Theme::Light;
+    section(h, 0);
+    capture_overlay(h, "users-light");
+    press(h, setting("匯出備份"));
+    write(h, "backup-password", "long enough");
+    write(h, "backup-again", "different");
+    capture_overlay(h, "users-export");
+    let look = h.chrome.layout.text();
+    let data = backup::collect(&h.tabs.db, look, true, true).unwrap();
+    assert_eq!(data.name, "小明");
+    let path = root.path().join("test.wispbackup");
+    backup::write(&path, &backup::seal(&data, "long enough").unwrap()).unwrap();
+    h.backup(Outcome::Saved("test.wispbackup".into()));
+    capture_overlay(h, "users-saved");
+    let content = Arc::new(std::fs::read(&path).unwrap());
+
+    // Changes made after the backup.
+    h.action(Action::Engine(1));
+    h.action(Action::Delay(60));
+    h.tabs.db.bookmark(&kept, "", true).unwrap();
+    let newer = Url::parse("https://newer.invalid/").unwrap();
+    h.tabs.db.bookmark(&newer, "Newer", false).unwrap();
+    h.chrome.layout.theme = Theme::Dark;
+
+    // A wrong password changes nothing and can be corrected.
+    press(h, setting("從備份還原"));
+    h.backup(Outcome::Chosen("test.wispbackup".into(), content));
+    write(h, "backup-password", "wrong password");
+    push(h, "backup-here");
+    capture_overlay(h, "users-busy");
+    b.wait("wrong password", |h| !h.chrome.settings.busy());
+    let h = b.host();
+    capture_overlay(h, "users-wrong");
+    assert_eq!(h.chrome.engine, 1);
+    write(h, "backup-password", "long enough");
+    push(h, "backup-here");
+    b.wait("restored", |h| h.chrome.engine == 2);
+    let h = b.host();
+    capture_overlay(h, "users-restored");
+    assert_eq!(h.tabs.delay.as_secs(), 900);
+    assert!(h.chrome.layout.theme == Theme::Light);
+    let marks: Vec<_> = h.chrome.bookmarks.iter().map(|(u, _)| u.clone()).collect();
+    assert!(marks.contains(&kept) && marks.contains(&newer));
+    assert!(!exists(h, Id::unique("backup-password")));
+
+    // The same file as a new user, which gets a free name.
+    let content = Arc::new(std::fs::read(&path).unwrap());
+    press(h, setting("從備份還原"));
+    h.backup(Outcome::Chosen("test.wispbackup".into(), content));
+    write(h, "backup-password", "long enough");
+    push(h, "backup-new");
+    b.wait("new user", |_| users::list().len() == 3);
+    let user = users::list().pop().unwrap();
+    assert_eq!((user.name.as_str(), user.color), ("小明 2", 1));
+    let folder = users::folder(&user.id).unwrap();
+    let db = Storage::at(&folder).unwrap();
+    assert_eq!(db.option("engine"), Some(2));
+    let list = db.list(false).unwrap();
+    assert!(list.iter().any(|(u, _)| u == &kept) && !list.iter().any(|(u, _)| u == &newer));
+    assert!(folder.join("appearance.txt").exists());
+
+    // Small windows keep every control reachable.
+    let _ = b
+        .host()
+        .window
+        .request_inner_size(LogicalSize::new(560, 520));
+    b.wait("small", |h| {
+        (h.context.size().width as f64 / h.window.scale_factor()).round() == 560.
+    });
+    let h = b.host();
+    section(h, 0);
+    capture_overlay(h, "users-small");
+    press(h, setting("匯出備份"));
+    capture_overlay(h, "users-small-export");
+    h.action(Action::Menu(egui::pos2(9., 41.)));
+    capture_overlay(h, "users-menu");
+}
+
 #[test]
 #[ignore = "requires a Windows desktop: the settings page"]
 fn settings_page() {
@@ -50,12 +242,12 @@ fn settings_page() {
     h.action(Action::Center);
     assert_eq!((h.tabs.active, h.tabs.items.len()), (page, 2));
 
-    for i in 0..7 {
+    for i in 0..8 {
         section(h, i);
         capture_overlay(h, &format!("settings-{i}"));
     }
 
-    section(h, 0);
+    section(h, 1);
     press(h, setting("搜尋引擎").with(1usize));
     assert_eq!(h.chrome.engine, 1);
     assert_eq!(h.tabs.db.option("engine"), Some(1));
@@ -74,19 +266,19 @@ fn settings_page() {
     press(h, setting("頁籤位置").with(0usize));
     assert!(!h.chrome.layout.horizontal);
 
-    section(h, 1);
+    section(h, 2);
     press(h, Id::unique(("theme", 1usize)));
     assert_eq!(h.chrome.layout.theme, Theme::Light);
-    for i in 0..5 {
+    for i in 0..6 {
         section(h, i);
         capture_overlay(h, &format!("settings-light-{i}"));
     }
-    section(h, 1);
+    section(h, 2);
     press(h, setting("一般文字"));
     capture_overlay(h, "settings-fonts");
     press(h, Id::unique("回到上一層"));
 
-    section(h, 2);
+    section(h, 3);
     let known = h.tabs.db.list(true).unwrap().len();
     h.tabs
         .db
@@ -106,7 +298,7 @@ fn settings_page() {
     press(h, setting("網站資料"));
     capture_overlay(h, "settings-data");
 
-    section(h, 4);
+    section(h, 5);
     press(h, setting("閒置多久後休眠").with(2usize));
     assert_eq!(h.tabs.delay.as_secs(), 900);
 
@@ -142,7 +334,7 @@ fn settings_page() {
             .is_some()
     );
     h.chrome.layout.theme = Theme::Obsidian;
-    section(h, 3);
+    section(h, 4);
     capture_overlay(h, "settings-obsidian");
 
     // Small windows keep every control reachable.
@@ -152,7 +344,7 @@ fn settings_page() {
     });
     let h = b.host();
     h.chrome.layout.theme = Theme::Light;
-    section(h, 0);
+    section(h, 1);
     capture_overlay(h, "settings-small");
     h.action(Action::Switch);
     capture_overlay(h, "settings-small-horizontal");

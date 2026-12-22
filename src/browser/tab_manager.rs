@@ -211,6 +211,7 @@ impl Tabs {
         }
     }
     pub fn clean_shutdown(&mut self) {
+        super::users::closing();
         self.persist_enabled = false;
         if let Err(e) = self.db.mark_session_clean() {
             eprintln!("Session: {e}");

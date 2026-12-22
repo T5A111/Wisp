@@ -10960,6 +10960,8 @@ name = "wisp"
 version = "0.1.0"
 dependencies = [
  "adblock",
+ "argon2",
+ "aws-lc-rs",
  "bytes",
  "cc",
  "chrono",
@@ -10982,6 +10984,7 @@ dependencies = [
  "rfd",
  "rusqlite",
  "rustls",
+ "serde",
  "serde_json",
  "servo",
  "servo-allocator",

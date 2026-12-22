@@ -5,11 +5,16 @@ use super::{
     icons::{self, Icon},
     layout::{Layout, Sidebar, Theme},
     tools::{self, FontPanel, SitePanel},
+    users::{Form, Page, avatar},
 };
-use crate::browser::tab_manager::Tabs;
+use crate::browser::{
+    tab_manager::Tabs,
+    users::{self, User},
+};
 use egui::{Color32 as Color, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-const SECTIONS: [(Icon, &str); 7] = [
+const SECTIONS: [(Icon, &str); 8] = [
+    (Icon::Profile, "使用者"),
     (Icon::Sliders, "一般"),
     (Icon::Palette, "外觀"),
     (Icon::Shield, "隱私與安全"),
@@ -18,7 +23,7 @@ const SECTIONS: [(Icon, &str); 7] = [
     (Icon::Keyboard, "快捷鍵"),
     (Icon::Info, "關於"),
 ];
-const PASSWORDS: usize = 3;
+const PASSWORDS: usize = 4;
 const SLEEP: [u64; 4] = [1, 5, 15, 30];
 const SHORTCUTS: [(&str, &[(&str, &str)]); 3] = [
     (
@@ -64,6 +69,7 @@ enum Sub {
     Allowed,
     Permissions,
     Data,
+    User(Page),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +91,10 @@ enum Key {
     Saved(usize),
     Sleep,
     Drm,
+    User(usize),
+    NewUser,
+    Export,
+    Import,
     Nothing,
 }
 
@@ -139,18 +149,119 @@ pub(crate) struct Settings {
     saved: Option<Vec<(crate::browser::credentials::Site, String)>>,
     address: String,
     address_error: bool,
+    pub users: Vec<User>,
+    form: Form,
 }
 
 impl Settings {
+    #[cfg(test)]
+    pub fn busy(&self) -> bool {
+        self.form.busy
+    }
+    pub fn load_users(&mut self) {
+        self.users = users::list();
+    }
+    /// The user of this window.
+    pub fn user(&self) -> User {
+        let mut list = self.users.iter();
+        list.find(|u| u.id == users::current())
+            .cloned()
+            .unwrap_or_else(|| User {
+                id: users::current().into(),
+                name: "Wisp".into(),
+                color: 0,
+            })
+    }
+    pub fn show_users(&mut self, ctx: &egui::Context) {
+        self.open(0, ctx);
+    }
+    fn enter(&mut self, page: Page) -> Option<Action> {
+        self.form = Form::new(page, &self.users);
+        self.sub = Some(Sub::User(page));
+        None
+    }
+    /// The result of something that was started on one of the user pages.
+    pub fn report(&mut self, ctx: &egui::Context, done: bool, notice: String) {
+        if done {
+            // Passwords are not needed any longer.
+            Form::forget(ctx);
+            self.form = Form::default();
+            if matches!(self.sub, Some(Sub::User(_))) {
+                self.sub = None;
+            }
+        }
+        self.form.busy = false;
+        self.form.notice = notice;
+        self.load_users();
+    }
+    pub fn chosen(&mut self, name: String, content: std::sync::Arc<Vec<u8>>) {
+        if self.sub == Some(Sub::User(Page::Import)) {
+            self.form.chosen(name, content);
+        }
+    }
+    fn people(&self) -> Vec<Group> {
+        let group = |title, rows| Group {
+            title,
+            themes: false,
+            rows,
+        };
+        if crate::browser::private::on() {
+            let text = Control::Text("請在一般視窗中管理".into());
+            return vec![group(
+                "使用者",
+                vec![row(Key::Nothing, "使用者與備份", "", text)],
+            )];
+        }
+        let (mut own, mut others) = (vec![], vec![]);
+        for (i, user) in self.users.iter().enumerate() {
+            if user.id == users::current() {
+                own.push(row(Key::User(i), &user.name, "這個視窗", button("編輯")));
+            } else {
+                let both = choice(&["開啟", "管理"], None);
+                others.push(row(Key::User(i), &user.name, "", both));
+            }
+        }
+        others.push(row(
+            Key::NewUser,
+            "新增使用者",
+            "有自己的設定、書籤、密碼與登入狀態",
+            button("新增…"),
+        ));
+        vec![
+            group("目前的使用者", own),
+            group("其他使用者", others),
+            group(
+                "備份",
+                vec![
+                    row(
+                        Key::Export,
+                        "匯出備份",
+                        "把設定、書籤與紀錄存成一個加密檔案",
+                        button("匯出…"),
+                    ),
+                    row(
+                        Key::Import,
+                        "從備份還原",
+                        "換電腦或重裝後取回資料",
+                        button("還原…"),
+                    ),
+                ],
+            ),
+        ]
+    }
+
     /// What the page shows may have changed elsewhere.
     pub fn refresh(&mut self) {
+        self.load_users();
         #[cfg(windows)]
         {
             self.saved = None;
         }
     }
 
-    fn open(&mut self, section: usize) {
+    fn open(&mut self, section: usize, ctx: &egui::Context) {
+        Form::forget(ctx);
+        self.form = Form::default();
         self.section = section;
         self.sub = None;
         self.query.clear();
@@ -168,7 +279,8 @@ impl Settings {
             rows,
         };
         match section {
-            0 => {
+            0 => self.people(),
+            1 => {
                 let sidebar = Row {
                     enabled: !layout.horizontal,
                     ..row(
@@ -226,7 +338,7 @@ impl Settings {
                     ),
                 ]
             }
-            1 => {
+            2 => {
                 let fonts = fonts::user_fonts();
                 let name = |name: &str| if name.is_empty() { "自動" } else { name }.to_owned();
                 vec![
@@ -269,7 +381,7 @@ impl Settings {
                     ),
                 ]
             }
-            2 => {
+            3 => {
                 let filter = &tabs.filter;
                 let allowed = filter.sites().len();
                 let known = tabs.permissions.list().len();
@@ -364,7 +476,7 @@ impl Settings {
                 let rows = vec![];
                 vec![group("已儲存的密碼", rows)]
             }
-            4 => {
+            5 => {
                 let minutes = SLEEP.map(|m| format!("{m} 分鐘"));
                 let mut groups = vec![group(
                     "分頁休眠",
@@ -391,7 +503,7 @@ impl Settings {
                 }
                 groups
             }
-            5 => SHORTCUTS
+            6 => SHORTCUTS
                 .iter()
                 .map(|(title, keys)| {
                     group(
@@ -473,6 +585,16 @@ impl Settings {
             }
             Key::Sleep => return Some(Action::Delay(SLEEP[value] * 60)),
             Key::Drm => return Some(Action::Drm),
+            Key::User(i) => {
+                let user = self.users.get(i)?;
+                if value == 0 && user.id != users::current() {
+                    return Some(Action::OpenUser(user.id.clone()));
+                }
+                return self.enter(Page::Edit(Some(i)));
+            }
+            Key::NewUser => return self.enter(Page::Edit(None)),
+            Key::Export => return self.enter(Page::Export),
+            Key::Import => return self.enter(Page::Import),
             _ => {}
         }
         None
@@ -580,7 +702,7 @@ impl Settings {
                 );
             }
             if response.clicked() {
-                self.open(i);
+                self.open(i, ui.ctx());
             }
             if !wide {
                 response.on_hover_text(*name);
@@ -636,6 +758,11 @@ impl Settings {
                 };
                 pal.text(ui, r, title, strong(20.), pal.ink);
                 ui.add_space(18.);
+                if query.is_empty() && self.section == 0 && !self.form.notice.is_empty() {
+                    let text = egui::RichText::new(&self.form.notice).color(pal.ink);
+                    ui.add(egui::Label::new(text).wrap());
+                    ui.add_space(14.);
+                }
                 if groups.is_empty() {
                     let (r, _) = ui.allocate_exact_size(vec2(width, 40.), Sense::hover());
                     pal.label(ui, r, "找不到符合的設定", 14., pal.muted);
@@ -654,7 +781,7 @@ impl Settings {
                         themes(ui, pal, width, layout);
                     }
                     if !g.rows.is_empty()
-                        && let Some(found) = card(ui, pal, width, &g.rows)
+                        && let Some(found) = card(ui, pal, width, &g.rows, &self.users)
                     {
                         hit = Some(found);
                     }
@@ -740,6 +867,10 @@ impl Settings {
             Sub::Allowed => "允許清單",
             Sub::Permissions => "網站權限",
             Sub::Data => "網站資料",
+            Sub::User(Page::Edit(None)) => "新增使用者",
+            Sub::User(Page::Edit(_)) => "編輯使用者",
+            Sub::User(Page::Export) => "匯出備份",
+            Sub::User(Page::Import) => "從備份還原",
         };
         let head = Rect::from_min_size(area.min + vec2(0., 28.), vec2(width, 32.));
         if pal.button(
@@ -751,6 +882,8 @@ impl Settings {
             false,
         ) {
             self.sub = None;
+            Form::forget(ui.ctx());
+            self.form = Form::default();
             return None;
         }
         pal.text(
@@ -769,6 +902,7 @@ impl Settings {
         match sub {
             Sub::Font(monospace) => self.fonts.show(ui, monospace),
             Sub::Data => self.site_data.show(ui),
+            Sub::User(page) => self.form.show(ui, pal, page, &self.users),
             Sub::Permissions => tools::permissions(ui, tabs),
             Sub::Allowed => {
                 let sites = tabs.filter.sites();
@@ -794,7 +928,13 @@ impl Settings {
 }
 
 /// Rows in one bordered card. Returns the row that was used and the chosen value.
-fn card(ui: &mut Ui, pal: &Palette, width: f32, rows: &[Row]) -> Option<(Key, usize)> {
+fn card(
+    ui: &mut Ui,
+    pal: &Palette,
+    width: f32,
+    rows: &[Row],
+    users: &[User],
+) -> Option<(Key, usize)> {
     let font = FontId::proportional(13.5);
     let measure = |ui: &Ui, text: &str| {
         ui.painter()
@@ -845,8 +985,18 @@ fn card(ui: &mut Ui, pal: &Palette, width: f32, rows: &[Row]) -> Option<(Key, us
         } else {
             line.right() - 34. - size
         };
+        let user = match r.key {
+            Key::User(i) => users.get(i).map(|user| (i, user)),
+            _ => None,
+        };
+        let mut start = 18.;
+        if let Some((_, user)) = user {
+            let at = line.min + vec2(34., text_height / 2.);
+            avatar(&p, at, 15., user);
+            start = 62.;
+        }
         let text = Rect::from_min_max(
-            line.min + vec2(18., 0.),
+            line.min + vec2(start, 0.),
             pos2(end.max(line.left() + 60.), line.top() + text_height),
         );
         let ink = if r.enabled {
@@ -890,7 +1040,11 @@ fn card(ui: &mut Ui, pal: &Palette, width: f32, rows: &[Row]) -> Option<(Key, us
         } else {
             Sense::hover()
         };
-        let id = Id::unique(("setting", r.title.as_str()));
+        // Users may have any name, also that of a setting.
+        let id = match user {
+            Some((i, _)) => Id::unique(("user", i)),
+            None => Id::unique(("setting", r.title.as_str())),
+        };
         match &r.control {
             Control::Text(text) => pal.label(ui, control, text, 13.5, pal.muted),
             Control::Switch(on) => {

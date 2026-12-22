@@ -59,7 +59,7 @@ impl Filter {
         let mut filter = Self::parse(list.unwrap_or_default());
         filter.easylist = full;
         filter.enabled.set(full && enabled);
-        filter.exceptions = RefCell::new(allowed.split_whitespace().map(Into::into).collect());
+        filter.set_sites(allowed);
         filter
     }
     fn parse(text: String) -> Self {
@@ -83,6 +83,10 @@ impl Filter {
         if !sites.remove(host) {
             sites.insert(host.to_owned());
         }
+    }
+    pub fn set_sites(&self, allowed: &str) {
+        self.exceptions
+            .replace(allowed.split_whitespace().map(Into::into).collect());
     }
     /// Sites whose ads are not blocked.
     pub fn sites(&self) -> Vec<String> {

@@ -144,7 +144,7 @@ pub struct ServoHost {
 impl ServoHost {
     pub fn new(events: &ActiveEventLoop, waker: Waker, url: Url) -> Result<Self, Box<dyn Error>> {
         let attrs = Window::default_attributes()
-            .with_title("Wisp")
+            .with_title(crate::browser::users::caption())
             .with_decorations(false)
             .with_min_inner_size(LogicalSize::new(560, 400))
             .with_inner_size(LogicalSize::new(1200, 800));
@@ -156,6 +156,10 @@ impl ServoHost {
                 .with_corner_preference(CornerPreference::Round)
         };
         let window = Rc::new(events.create_window(attrs)?);
+        #[cfg(all(windows, not(test)))]
+        if !crate::browser::private::on() {
+            crate::browser::users::opened(&window);
+        }
         let size = window.inner_size();
         let context = Rc::new(
             WindowRenderingContext::new(
@@ -222,6 +226,7 @@ impl ServoHost {
         fonts::set_user_fonts(tabs.db.fonts());
         chrome.engine = tabs.db.option("engine").unwrap_or(0).min(2) as usize;
         chrome.bookmarks = tabs.db.list(false)?;
+        chrome.settings.load_users();
         let delegate = Rc::new_cyclic(|owner| Delegate {
             prompts: Default::default(),
             files: Default::default(),
@@ -337,10 +342,11 @@ impl ServoHost {
         let profile = std::env::var_os("WISP_TEST_PROFILE_7B").map(std::path::PathBuf::from);
         #[cfg(not(test))]
         let profile = if cfg!(windows) && !crate::browser::private::on() {
+            use crate::browser::users;
+            let folder = users::folder(users::current());
             Some(
-                dirs::data_local_dir()
+                folder
                     .ok_or("Missing local profile directory")?
-                    .join("Wisp")
                     .join("Servo"),
             )
         } else {
@@ -348,15 +354,12 @@ impl ServoHost {
         };
         if let Some(dir) = &profile {
             std::fs::create_dir_all(dir)?;
-            let lock = std::fs::File::options()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(dir.join("profile.lock"))?;
-            lock.try_lock()
-                .map_err(|_| "Wisp 的網站資料夾已被其他執行個體使用")?;
-            profile_lock = Some(lock);
+            // Only one process may use the folder. It was locked at the start.
+            profile_lock = crate::browser::users::take_lock();
+            #[cfg(not(test))]
+            if profile_lock.is_none() {
+                return Err("Wisp 的網站資料夾已被其他執行個體使用".into());
+            }
             opts.storage_directory = Some(dir.clone());
         }
         let builder = ServoBuilder::default().opts(opts).preferences(prefs);
@@ -1300,6 +1303,8 @@ impl ServoHost {
                     self.look_for_login(id);
                 }
             }
+            #[cfg(windows)]
+            Event::Backup(outcome) => self.backup(outcome),
             Event::Picked(token, paths) => {
                 self.delegate.files.picked(token, paths);
                 self.sync_focus(self.window.has_focus());
@@ -1417,11 +1422,12 @@ impl ServoHost {
         self.sync_native();
         self.sync_focus(self.window.has_focus());
 
+        use crate::browser::users;
         self.window.set_title(
             &self
                 .view
                 .page_title()
-                .map_or_else(|| "Wisp".into(), |t| format!("{t} — Wisp")),
+                .map_or_else(users::caption, |t| users::title(&t)),
         );
     }
     fn open_tab(&mut self, url: Url, home: bool) -> u64 {
@@ -1460,7 +1466,7 @@ impl ServoHost {
             self.chrome.home.focus = false;
         }
         self.chrome.settings.refresh();
-        self.window.set_title("設定 — Wisp");
+        self.window.set_title(&crate::browser::users::title("設定"));
     }
     fn action(&mut self, action: Action) -> bool {
         #[cfg(windows)]
@@ -1718,6 +1724,14 @@ impl ServoHost {
                 }
             }
             Action::Center => self.open_settings(),
+            #[cfg(windows)]
+            Action::ManageUsers
+            | Action::OpenUser(_)
+            | Action::SaveUser(..)
+            | Action::RemoveUser(_)
+            | Action::Export { .. }
+            | Action::PickBackup
+            | Action::Import(..) => self.manage(action),
             Action::Engine(n) => {
                 self.chrome.engine = n;
                 self.tabs.db.set_option("engine", n as u64);
@@ -2718,6 +2732,9 @@ fn wheel_pixels(delta: MouseScrollDelta) -> WheelDelta {
     }
 }
 
+#[cfg(windows)]
+#[path = "accounts.rs"]
+mod accounts;
 #[cfg(test)]
 mod tests {
     use super::*;

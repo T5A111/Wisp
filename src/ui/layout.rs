@@ -110,9 +110,10 @@ impl Layout {
             Sidebar::Open
         };
     }
+    pub const FILE: &str = "appearance.txt";
     fn path() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|dir| PathBuf::from(dir).join("Wisp").join("appearance.txt"))
+        use crate::browser::users;
+        users::folder(users::current()).map(|dir| dir.join(Self::FILE))
     }
     pub fn load() -> Self {
         if cfg!(test) {
@@ -121,6 +122,9 @@ impl Layout {
         let Some(raw) = Self::path().and_then(|p| fs::read_to_string(p).ok()) else {
             return Self::default();
         };
+        Self::parse(&raw)
+    }
+    pub fn parse(raw: &str) -> Self {
         let mut it = raw.split_whitespace();
         Self {
             horizontal: it.next() == Some("true"),
@@ -144,22 +148,19 @@ impl Layout {
             spotlight: it.next() != Some("false"),
         }
     }
+    pub fn text(self) -> String {
+        format!(
+            "{} {:.0} {:?} {:?} {} {}",
+            self.horizontal, self.width, self.sidebar, self.theme, self.color_icons, self.spotlight
+        )
+    }
     pub fn save(self) {
         if cfg!(test) || crate::browser::private::on() {
             return;
         }
         if let Some(path) = Self::path() {
-            let raw = format!(
-                "{} {:.0} {:?} {:?} {} {}",
-                self.horizontal,
-                self.width,
-                self.sidebar,
-                self.theme,
-                self.color_icons,
-                self.spotlight
-            );
-            if let Err(e) =
-                fs::create_dir_all(path.parent().unwrap()).and_then(|_| fs::write(path, raw))
+            if let Err(e) = fs::create_dir_all(path.parent().unwrap())
+                .and_then(|_| fs::write(path, self.text()))
             {
                 eprintln!("Wisp appearance: {e}");
             }

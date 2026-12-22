@@ -123,6 +123,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         args.remove(at);
         browser::private::enter()
     });
+    let wanted = args.iter().position(|arg| arg.starts_with("--user="));
+    let wanted = wanted.map(|at| args.remove(at));
+    browser::users::enter(
+        wanted
+            .as_deref()
+            .and_then(|arg| arg.strip_prefix("--user=")),
+    );
+    #[cfg(not(test))]
+    if private.is_none() {
+        use browser::users::{Claim, claim};
+        match claim()? {
+            Claim::Ready => {}
+            Claim::Shown => return Ok(()),
+            Claim::Busy => {
+                #[cfg(windows)]
+                rfd::MessageDialog::new()
+                    .set_title("Wisp")
+                    .set_description(
+                        "這位使用者的 Wisp 仍在執行或正在結束。請關閉它的視窗，或稍後再試。",
+                    )
+                    .show();
+                return Ok(());
+            }
+        }
+    }
     let url = Url::parse(args.first().map_or("wisp:home", String::as_str))?;
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()

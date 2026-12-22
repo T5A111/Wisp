@@ -57,6 +57,8 @@ pub enum Event {
     PrintSheets(WebViewId, Arc<super::pdf::Sheets>),
     /// A page asked for a decryption module and then played nothing.
     Protected(WebViewId),
+    /// A step of making or reading a backup ended.
+    Backup(crate::browser::backup::Outcome),
     /// A new document began to load.
     Started(WebViewId),
     /// Text entry began. True for a password.
@@ -465,7 +467,8 @@ impl WebViewDelegate for Delegate {
         }
         if let Some(window) = self.window.upgrade() {
             window.request_redraw();
-            window.set_title(&title.map_or_else(|| "Wisp".into(), |t| format!("{t} — Wisp")));
+            use crate::browser::users;
+            window.set_title(&title.map_or_else(users::caption, |t| users::title(&t)));
         }
     }
 }

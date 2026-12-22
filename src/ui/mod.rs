@@ -12,3 +12,4 @@ mod prompts;
 pub(crate) mod settings;
 mod tabs;
 mod tools;
+mod users;

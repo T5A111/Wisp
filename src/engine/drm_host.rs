@@ -105,7 +105,14 @@ impl DrmHost {
         #[cfg(windows)]
         {
             let (screen, sound, opener) = (proxy.clone(), proxy.clone(), proxy.clone());
-            let child = wry::WebViewBuilder::new()
+            // The first user keeps the folder that the component chooses by itself.
+            use crate::browser::users;
+            let own = (users::current() != users::FIRST)
+                .then(|| users::folder(users::current()))
+                .flatten()
+                .map(|dir| dir.join("WebView2"));
+            let mut place = wry::WebContext::new(own);
+            let child = wry::WebViewBuilder::new_with_web_context(&mut place)
                 .with_bounds(rect(v))
                 .with_visible(false)
                 .with_incognito(crate::browser::private::on())

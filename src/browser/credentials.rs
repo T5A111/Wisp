@@ -14,15 +14,74 @@ use zeroize::{Zeroize, Zeroizing};
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Site(String);
 
-const PREFIX: &str = "Wisp:v1:";
+/// Each user has their own entries. The first one keeps the names used before.
+fn prefix(user: &str) -> String {
+    if user == super::users::FIRST {
+        "Wisp:v1:".into()
+    } else {
+        format!("Wisp:user:{user}:v1:")
+    }
+}
 
 /// The sites Wisp has a password for, with the account names. Passwords are not read.
 pub fn saved() -> io::Result<Vec<(Site, String)>> {
+    saved_by(super::users::current())
+}
+
+/// Delete everything a user saved.
+pub fn forget(user: &str) -> io::Result<()> {
+    if user == super::users::FIRST {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for (site, _) in saved_by(user)? {
+        site.delete_for(user)?;
+    }
+    Ok(())
+}
+
+/// Site, account name and password of everything the current user saved.
+pub fn export() -> io::Result<Vec<(String, String, String)>> {
+    let mut all = vec![];
+    for (site, _) in saved()? {
+        let entry = site.read(|user, blob| {
+            let text = |_| io::Error::from(io::ErrorKind::InvalidData);
+            Ok((
+                String::from_utf16(user).map_err(|_| io::ErrorKind::InvalidData)?,
+                std::str::from_utf8(blob).map_err(text)?.to_owned(),
+            ))
+        })?;
+        if let Some((name, password)) = entry {
+            all.push((site.0, name, password));
+        }
+    }
+    Ok(all)
+}
+
+/// Save passwords for sites that have none yet. Returns how many could not be saved.
+pub fn import(user: &str, entries: &[(String, String, String)]) -> usize {
+    entries
+        .iter()
+        .filter(|(origin, name, password)| {
+            let site = url::Url::parse(origin).ok();
+            let Some(site) = site.as_ref().and_then(Site::from_url) else {
+                return true;
+            };
+            match site.read_for(user, |_, _| Ok(())) {
+                Ok(Some(())) => false,
+                Ok(None) => site.save_for(user, name, password).is_err(),
+                Err(_) => true,
+            }
+        })
+        .count()
+}
+
+fn saved_by(user: &str) -> io::Result<Vec<(Site, String)>> {
     // Tests must not depend on, or show, what the user of this computer saved.
-    if cfg!(test) {
+    if cfg!(test) && user == super::users::FIRST {
         return Ok(vec![]);
     }
-    let filter: Vec<u16> = format!("{PREFIX}*").encode_utf16().chain([0]).collect();
+    let prefix = prefix(user);
+    let filter: Vec<u16> = format!("{prefix}*").encode_utf16().chain([0]).collect();
     let (mut count, mut list) = (0, ptr::null_mut());
     // SAFETY: filter is a live NUL-terminated buffer and both results are writable.
     if unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut list) } == 0 {
@@ -51,7 +110,9 @@ pub fn saved() -> io::Result<Vec<(Site, String)>> {
         .filter_map(|record| {
             // SAFETY: every entry points into the same allocation.
             let record = unsafe { record.as_ref()? };
-            let site = text(record.TargetName)?.strip_prefix(PREFIX)?.to_owned();
+            let site = text(record.TargetName)?
+                .strip_prefix(prefix.as_str())?
+                .to_owned();
             // Passwords came along unasked. Do not leave copies in freed memory.
             if !record.CredentialBlob.is_null() {
                 // SAFETY: the blob is a writable part of the allocation Wisp owns.
@@ -83,13 +144,16 @@ impl Site {
     pub fn label(&self) -> &str {
         &self.0
     }
-    fn target(&self) -> Vec<u16> {
-        format!("{PREFIX}{}", self.0)
+    fn target(&self, user: &str) -> Vec<u16> {
+        format!("{}{}", prefix(user), self.0)
             .encode_utf16()
             .chain([0])
             .collect()
     }
     pub fn save(&self, user: &str, password: &str) -> io::Result<()> {
+        self.save_for(super::users::current(), user, password)
+    }
+    fn save_for(&self, owner: &str, user: &str, password: &str) -> io::Result<()> {
         if user.trim().is_empty()
             || user.contains('\0')
             || password.is_empty()
@@ -99,7 +163,7 @@ impl Site {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut target = self.target();
+        let mut target = self.target(owner);
         let mut name: Vec<_> = user.encode_utf16().chain([0]).collect();
         let mut secret = Zeroizing::new(password.as_bytes().to_vec());
         let record = CREDENTIALW {
@@ -119,7 +183,10 @@ impl Site {
         Ok(())
     }
     pub fn delete(&self) -> io::Result<()> {
-        let target = self.target();
+        self.delete_for(super::users::current())
+    }
+    fn delete_for(&self, owner: &str) -> io::Result<()> {
+        let target = self.target(owner);
         // SAFETY: target is a live NUL-terminated UTF-16 buffer for this call.
         if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
             return Err(io::Error::last_os_error());
@@ -130,7 +197,14 @@ impl Site {
         &self,
         consume: impl FnOnce(&[u16], &[u8]) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
-        let target = self.target();
+        self.read_for(super::users::current(), consume)
+    }
+    fn read_for<T>(
+        &self,
+        owner: &str,
+        consume: impl FnOnce(&[u16], &[u8]) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let target = self.target(owner);
         let mut raw = ptr::null_mut();
         // SAFETY: target remains valid, raw is a writable out parameter.
         if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) } == 0 {
@@ -283,4 +357,40 @@ fn scope_is_the_exact_secure_origin() {
     ] {
         assert!(site(invalid).is_none());
     }
+}
+
+#[test]
+fn users_do_not_share_passwords() {
+    // Users that Wisp cannot create, so nothing real is touched.
+    let users = ["testa", "testb"].map(|name| format!("{name}{}", std::process::id()));
+    struct Cleanup([String; 2]);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for user in &self.0 {
+                let _ = forget(user);
+            }
+        }
+    }
+    let users = Cleanup(users);
+    let [a, b] = &users.0;
+    let site = Site("https://wisp-users.invalid".into());
+    let entry = |name: &str, password: &str| (site.0.clone(), name.to_owned(), password.to_owned());
+    let bad = ("http://plain.invalid".into(), "x".into(), "y".into());
+    assert_eq!(import(a, &[entry("me", "one"), bad]), 1);
+    assert_eq!(import(b, &[entry("you", "two")]), 0);
+    // What is there stays.
+    assert_eq!(import(a, &[entry("other", "three")]), 0);
+    let read = |user: &str| {
+        let entry = site.read_for(user, |_, blob| Ok(blob.to_vec()));
+        entry.unwrap()
+    };
+    assert_eq!(
+        (read(a), read(b)),
+        (Some(b"one".to_vec()), Some(b"two".to_vec()))
+    );
+    assert!(site.read(|_, _| Ok(())).unwrap().is_none());
+    assert_eq!(saved_by(a).unwrap().len(), 1);
+    forget(a).unwrap();
+    assert!(read(a).is_none() && read(b).is_some());
+    assert!(forget(super::users::FIRST).is_err());
 }

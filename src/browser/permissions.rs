@@ -59,6 +59,9 @@ pub fn origin(url: &Url) -> Option<String> {
 pub struct Permissions(RefCell<BTreeMap<(String, Feature), bool>>);
 
 impl Permissions {
+    pub fn reload(&self, db: &Storage) {
+        self.0.replace(Self::load(db).0.into_inner());
+    }
     pub fn load(db: &Storage) -> Self {
         let rows = db.permissions().unwrap_or_else(|e| {
             eprintln!("Permissions: {e}");

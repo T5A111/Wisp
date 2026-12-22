@@ -8,10 +8,26 @@ use egui_glow::EguiGlow;
 use libservo::{RenderingContext, WebView, WindowRenderingContext};
 use url::Url;
 use winit::{event::WindowEvent, event_loop::ActiveEventLoop, window::Window};
+use zeroize::Zeroizing;
 
 pub enum Action {
     #[cfg(windows)]
     Passwords(crate::browser::credentials::Site),
+    /// The list of users.
+    Users,
+    ManageUsers,
+    OpenUser(String),
+    /// Change a user, or create one.
+    SaveUser(Option<String>, String, usize),
+    RemoveUser(String),
+    Export {
+        password: Zeroizing<String>,
+        passwords: bool,
+        history: bool,
+    },
+    PickBackup,
+    /// Into a new user, or into the current one.
+    Import(std::sync::Arc<Vec<u8>>, Zeroizing<String>, bool),
     SiteData,
     RemoveData(Option<String>),
     Forget(String, crate::browser::permissions::Feature),
@@ -88,6 +104,7 @@ pub(super) enum Dialog {
     Downloads,
     Web(Pos2),
     Spaces,
+    Users,
     Find,
     Tab(u64, Pos2),
     Name(u64, bool),
@@ -411,6 +428,13 @@ impl Chrome {
             Action::SiteData | Action::RemoveData(_) | Action::Forget(..) | Action::Private => {
                 unreachable!("host site data")
             }
+            Action::ManageUsers
+            | Action::OpenUser(_)
+            | Action::SaveUser(..)
+            | Action::RemoveUser(_)
+            | Action::Export { .. }
+            | Action::PickBackup
+            | Action::Import(..) => unreachable!("host users"),
             #[cfg(windows)]
             Action::Fill => unreachable!("host page"),
             Action::Match(_)
@@ -473,6 +497,10 @@ impl Chrome {
             }
             Action::OpenUrl(_) | Action::CopyLink(_) => unreachable!("host navigation"),
             Action::Spaces => self.dialog = Some(Dialog::Spaces),
+            Action::Users => {
+                self.settings.load_users();
+                self.dialog = Some(Dialog::Users);
+            }
             Action::Space(_)
             | Action::MoveSpace(..)
             | Action::Pane(..)
@@ -573,6 +601,7 @@ impl Chrome {
         }
         let expanded = &mut self.expanded;
         let bookmarks = &self.bookmarks;
+        let user = self.settings.user();
         let focus = std::mem::take(&mut self.focus_requested) || std::mem::take(&mut home.focus);
         let editing = &mut self.editing;
         self.gui.run(window, |root| {
@@ -984,7 +1013,7 @@ impl Chrome {
                 divider(h - base - 48.);
                 if ui
                     .interact(
-                        Rect::from_min_max(pos2(left + 7., h - 45.), pos2(visible - 108., h - 6.)),
+                        Rect::from_min_max(pos2(left + 44., h - 45.), pos2(visible - 108., h - 6.)),
                         Id::unique("space"),
                         Sense::click(),
                     )
@@ -993,16 +1022,27 @@ impl Chrome {
                 {
                     action = Some(Action::Spaces);
                 }
-                icons::draw(
-                    &p,
-                    pos2(left + 24., h - 25.),
-                    Icon::Profile,
-                    pal.muted,
-                    false,
-                );
+                let face = pos2(left + 25., h - 25.);
+                let response = ui
+                    .interact(
+                        Rect::from_center_size(face, vec2(34., 38.)),
+                        Id::unique("user"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.hovered() || response.has_focus() {
+                    p.circle_filled(face, 16., pal.hover);
+                }
+                super::users::avatar(&p, face, 12.5, &user);
+                if response
+                    .on_hover_text(format!("{}　切換使用者", user.name))
+                    .clicked()
+                {
+                    action = Some(Action::Users);
+                }
                 pal.label(
                     ui,
-                    Rect::from_min_max(pos2(left + 40., h - 42.), pos2(visible - 103., h - 8.)),
+                    Rect::from_min_max(pos2(left + 49., h - 42.), pos2(visible - 103., h - 8.)),
                     &format!(
                         "{}{}",
                         crate::browser::tab_manager::SPACES[tabs.space],
@@ -1245,6 +1285,27 @@ impl Chrome {
                     },
                     rows,
                 );
+            } else if modal == Some(Dialog::Users) {
+                let list = &self.settings.users;
+                let mut rows: Vec<_> = list
+                    .iter()
+                    .map(|u| {
+                        let mark = if u.id == user.id { "✓" } else { "　" };
+                        (
+                            format!("{mark}  {}", u.name),
+                            Action::OpenUser(u.id.clone()),
+                        )
+                    })
+                    .collect();
+                if !crate::browser::private::on() {
+                    rows.push(("　  管理使用者…".into(), Action::ManageUsers));
+                }
+                let at = if horizontal {
+                    pos2(10., 42.)
+                } else {
+                    pos2(10., h - 66. - rows.len() as f32 * 34.)
+                };
+                action = super::tabs::choices(root, &pal, at, rows);
             } else if modal == Some(Dialog::Passwords) {
                 #[cfg(windows)]
                 {

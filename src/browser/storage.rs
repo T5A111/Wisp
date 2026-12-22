@@ -27,8 +27,96 @@ pub fn persistable_session_url(url: &Url) -> bool {
         && url.as_str().len() <= 4096
 }
 
+const FILE: &str = "browser.sqlite3";
+
+/// Rows that describe this installation rather than what the user chose.
+const LOCAL: &str = "key NOT IN ('session_clean','seeded')";
+
+fn web(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| persistable_session_url(&url))
+}
+
 pub struct Storage(Connection);
 impl Storage {
+    /// The database of a user whose window is not open.
+    pub fn at(folder: &std::path::Path) -> Result<Self> {
+        Self::init(Connection::open(folder.join(FILE))?)
+    }
+    pub fn export(&self, history: bool) -> Result<super::backup::Data> {
+        fn rows<T>(
+            db: &Connection,
+            sql: &str,
+            read: impl FnMut(&rusqlite::Row<'_>) -> Result<T>,
+        ) -> Result<Vec<T>> {
+            db.prepare(sql)?.query_map([], read)?.collect()
+        }
+        let db = &self.0;
+        let mut data = super::backup::Data::default();
+        data.preferences = rows(
+            db,
+            &format!("SELECT key,value FROM preferences WHERE value IS NOT NULL AND {LOCAL}"),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        data.bookmarks = rows(db, "SELECT url,title FROM bookmarks ORDER BY rowid", |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        data.shortcuts = rows(
+            db,
+            "SELECT url,name,rgba FROM shortcuts ORDER BY rowid",
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if history {
+            data.history = rows(
+                db,
+                "SELECT url,title,visited FROM history ORDER BY visited",
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        }
+        data.permissions = self.permissions()?;
+        Ok(data)
+    }
+    /// Settings become those of the backup. Everything else is added to what is there,
+    /// and nothing that is there gets lost.
+    pub fn import(&self, data: &super::backup::Data, fresh: bool) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(&format!("DELETE FROM preferences WHERE {LOCAL}"), [])?;
+        for (key, value) in &data.preferences {
+            tx.execute(
+                &format!("INSERT OR REPLACE INTO preferences SELECT * FROM (SELECT ?1 AS key,?2) WHERE {LOCAL}"),
+                params![key, value],
+            )?;
+        }
+        for (url, title) in data.bookmarks.iter().filter(|(url, _)| web(url)) {
+            tx.execute(
+                "INSERT OR IGNORE INTO bookmarks VALUES(?,?)",
+                params![url, title],
+            )?;
+        }
+        if fresh {
+            tx.execute("DELETE FROM shortcuts", [])?;
+        }
+        for (url, name, icon) in data.shortcuts.iter().filter(|(url, ..)| web(url)) {
+            // The new tab page has room for seven.
+            tx.execute(
+                "INSERT OR IGNORE INTO shortcuts SELECT ?,?,? WHERE (SELECT count(*) FROM shortcuts)<7",
+                params![url, name, icon],
+            )?;
+        }
+        for (url, title, visited) in data.history.iter().filter(|(url, ..)| web(url)) {
+            tx.execute(
+                "INSERT INTO history VALUES(?,?,min(?,unixepoch())) ON CONFLICT(url)
+                 DO UPDATE SET title=excluded.title,visited=excluded.visited WHERE excluded.visited>visited",
+                params![url, title, visited],
+            )?;
+        }
+        for (origin, feature, allow) in data.permissions.iter().filter(|(url, ..)| web(url)) {
+            tx.execute(
+                "INSERT OR IGNORE INTO permissions VALUES(?,?,?)",
+                params![origin, feature, allow],
+            )?;
+        }
+        tx.commit()
+    }
     pub fn open() -> Result<Self, Box<dyn std::error::Error>> {
         let db = if cfg!(test) {
             if let Some(path) = std::env::var_os("WISP_TEST_DB_11B") {
@@ -40,11 +128,9 @@ impl Storage {
                 Connection::open_in_memory()?
             }
         } else {
-            let dir = std::path::PathBuf::from(
-                std::env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?,
-            )
-            .join("Wisp");
-            let path = dir.join("browser.sqlite3");
+            let dir = super::users::folder(super::users::current())
+                .ok_or("Missing local profile directory")?;
+            let path = dir.join(FILE);
             if super::private::on() {
                 let db = Self::init(Connection::open_in_memory()?)?;
                 if let Err(e) = db.borrow_from(&path) {
@@ -212,7 +298,7 @@ impl Storage {
     }
     pub fn list(&self, history: bool) -> Result<Vec<(Url, String)>> {
         let mut stmt = self.0.prepare(if history {
-            "SELECT url,title FROM history ORDER BY rowid DESC LIMIT 500"
+            "SELECT url,title FROM history ORDER BY visited DESC,rowid DESC LIMIT 500"
         } else {
             "SELECT url,title FROM bookmarks ORDER BY rowid DESC"
         })?;
@@ -568,4 +654,72 @@ fn private_windows_copy_settings_but_never_write_them() {
     private.set_option("engine", 1);
     assert_eq!(usual.option("engine"), Some(2));
     assert_eq!(usual.list(false).unwrap().len(), 1);
+}
+
+#[test]
+fn a_backup_adds_without_losing_anything() {
+    let open = || Storage::init(Connection::open_in_memory().unwrap()).unwrap();
+    let url = |raw: &str| Url::parse(raw).unwrap();
+    let (a, b, c) = (
+        url("https://a.test/"),
+        url("https://b.test/"),
+        url("https://c.test/"),
+    );
+    let old = open();
+    old.bookmark(&a, "A", false).unwrap();
+    old.bookmark(&b, "B", false).unwrap();
+    old.set_option("engine", 2);
+    old.visit(&a, "A").unwrap();
+    old.0.execute("UPDATE history SET visited=100", []).unwrap();
+    old.set_permission("https://a.test", "location", Some(true))
+        .unwrap();
+    old.save_sites(&[Site {
+        url: c.clone(),
+        name: "C".into(),
+        rgba: Some(vec![1, 2]),
+    }])
+    .unwrap();
+    let mut data = old.export(true).unwrap();
+    assert!(data.preferences.iter().all(|(key, _)| key != "seeded"));
+    assert!(old.export(false).unwrap().history.is_empty());
+
+    let new = open();
+    new.import(&data, true).unwrap();
+    assert_eq!(new.list(false).unwrap(), old.list(false).unwrap());
+    assert_eq!(new.sites().unwrap(), old.sites().unwrap());
+    assert_eq!(new.option("engine"), Some(2));
+    assert_eq!(new.permissions().unwrap(), old.permissions().unwrap());
+
+    // Into a user who has data: own titles, permissions and later visits stay.
+    let mine = open();
+    mine.bookmark(&a, "Mine", false).unwrap();
+    mine.bookmark(&c, "C", false).unwrap();
+    mine.visit(&a, "Later").unwrap();
+    mine.set_option("engine", 1);
+    mine.set_option("session_clean", 0);
+    mine.set_permission("https://a.test", "location", Some(false))
+        .unwrap();
+    data.bookmarks
+        .push(("javascript:alert(1)".into(), "bad".into()));
+    data.history
+        .push(("https://b.test/".into(), "Old".into(), 50));
+    data.preferences.push(("session_clean".into(), "1".into()));
+    mine.import(&data, false).unwrap();
+    mine.import(&data, false).unwrap();
+    let marks = mine.list(false).unwrap();
+    assert_eq!(marks.len(), 3);
+    assert!(marks.contains(&(a.clone(), "Mine".into())));
+    assert_eq!(
+        mine.list(true).unwrap(),
+        [(a, "Later".into()), (b, "Old".into())]
+    );
+    assert_eq!(
+        (mine.option("engine"), mine.option("session_clean")),
+        (Some(2), Some(0))
+    );
+    assert_eq!(
+        mine.permissions().unwrap(),
+        [("https://a.test".into(), "location".into(), false)]
+    );
+    assert_eq!(mine.sites().unwrap().len(), 4);
 }
