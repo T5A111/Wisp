@@ -9,6 +9,7 @@ pub const SPACES: [&str; 3] = ["個人", "工作", "娛樂"];
 enum TabEngineBackend {
     Servo(WebView),
     NativeDrm(WebView), // hidden Servo return context, never the native controller
+    DormantDrm,
     Hibernated,
 }
 pub struct Tab {
@@ -30,11 +31,14 @@ impl Tab {
     pub fn live(&self) -> Option<&WebView> {
         match &self.backend {
             TabEngineBackend::Servo(v) | TabEngineBackend::NativeDrm(v) => Some(v),
-            TabEngineBackend::Hibernated => None,
+            TabEngineBackend::Hibernated | TabEngineBackend::DormantDrm => None,
         }
     }
     pub fn native(&self) -> bool {
-        matches!(self.backend, TabEngineBackend::NativeDrm(_))
+        matches!(
+            self.backend,
+            TabEngineBackend::NativeDrm(_) | TabEngineBackend::DormantDrm
+        )
     }
     pub fn enter_native(&mut self, url: Url) {
         debug_assert!(crate::engine::router::eligible(&url));
@@ -272,6 +276,11 @@ impl Tabs {
     }
     fn arm(&mut self, i: usize, delay: Duration) {
         let t = &mut self.items[i];
+        // The hidden Servo context of a DRM tab has a different URL.
+        // Never snapshot it over the native navigation target.
+        if t.native() {
+            return;
+        }
         t.cancel();
         let (id, generation, proxy) = (t.id, t.generation, self.proxy.clone());
         // Timers own only IDs. WebView and GL resources stay on the window thread.
@@ -294,7 +303,11 @@ impl Tabs {
             media_policy::background(v);
             v.set_focused(false);
             v.hide();
-            if !self.items[old].native() {
+            if self.items[old].native() {
+                // The host dropped the controller before select. Release the
+                // return document too, without snapshotting it over the DRM URL.
+                self.items[old].backend = TabEngineBackend::DormantDrm;
+            } else {
                 self.arm(old, self.delay);
             }
         }
@@ -306,7 +319,12 @@ impl Tabs {
         let t = &mut self.items[i];
         let returning = t.timer.is_some();
         t.cancel();
-        if t.live().is_none() {
+        if matches!(t.backend, TabEngineBackend::DormantDrm) {
+            let view = build(Url::parse("about:blank").unwrap());
+            view.set_focused(false);
+            view.hide();
+            t.backend = TabEngineBackend::NativeDrm(view);
+        } else if t.live().is_none() {
             t.restore = self
                 .db
                 .position(id)
@@ -329,13 +347,24 @@ impl Tabs {
         let i = self.index(id);
         let mut t = self.items.remove(i);
         t.cancel();
-        if self.closed.len() >= 20 {
-            self.closed.remove(0);
+        if self.active == id {
+            // The host still owns the outgoing view until it installs the
+            // successor. Detach it now so select() won't schedule an idle
+            // snapshot or inject a background media listener into a dying page.
+            if let Some(view) = t.live() {
+                view.set_focused(false);
+                view.hide();
+            }
+            self.active = 0;
         }
-        if t.url.as_str().len() <= 1_048_576 {
+        let url = t.pending_url.unwrap_or(t.url);
+        if url.as_str().len() <= 1_048_576 {
+            if self.closed.len() >= 20 {
+                self.closed.remove(0);
+            }
             self.closed.push(Closed {
                 space: t.space,
-                url: t.pending_url.unwrap_or(t.url),
+                url,
                 home: t.home,
                 pinned: t.pinned,
                 folder: t.folder,
@@ -394,7 +423,11 @@ impl Tabs {
     }
     fn background(&self, id: u64, generation: u64) -> Option<usize> {
         self.items.iter().position(|t| {
-            t.id == id && self.active != id && t.generation == generation && t.live().is_some()
+            t.id == id
+                && self.active != id
+                && t.generation == generation
+                && !t.native()
+                && t.live().is_some()
         })
     }
     pub fn idle(&mut self, id: u64, generation: u64) {

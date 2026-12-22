@@ -1626,9 +1626,8 @@ async fn http_network_or_cache_fetch(
     }
 
     // TODO(#33616) Step 8.22 If there’s a proxy-authentication entry, use it as appropriate.
-    let should_wait = {
-        // Enter critical section on cache entry.
-        let mut cache_guard = block_for_cache_ready(
+    let should_wait = 'cache: {
+        block_for_cache_ready(
             context,
             http_request,
             done_chan,
@@ -1643,20 +1642,29 @@ async fn http_network_or_cache_fetch(
         if response.is_none() {
             // Step 10.1 If httpRequest’s cache mode is "only-if-cached", then return a network error.
             if http_request.cache_mode == CacheMode::OnlyIfCached {
-                // Exit critical section of cache entry.
                 return Response::network_error(NetworkError::CacheError);
             }
 
             // Step 10.2 Let forwardResponse be the result of running HTTP-network fetch given httpFetchParams,
             // includeCredentials, and isNewConnectionFetch.
-            drop(cache_guard);
+            #[cfg(feature = "wisp-network-metrics")]
+            crate::wisp_metrics::record(|m| m.network += 1);
             let forward_response =
                 http_network_fetch(http_fetch_params, include_credentials, done_chan, context)
                     .await;
 
             let http_request = &mut http_fetch_params.request;
+            // Unsafe methods must still invalidate affected entries. Reload can store.
+            if http_request.method.is_safe() && !revalidating_flag &&
+                (http_request.method != Method::GET ||
+                    http_request.cache_mode == CacheMode::NoStore ||
+                    !pref!(network_http_cache_enabled))
+            {
+                response = Some(forward_response);
+                break 'cache false;
+            }
             let request_key = CacheKey::new(http_request);
-            cache_guard = context
+            let mut cache_guard = context
                 .state
                 .http_cache
                 .get_or_guard(request_key.clone())
@@ -1687,6 +1695,8 @@ async fn http_network_or_cache_fetch(
                 match &mut response {
                     Some(response) => {
                         response.cache_state = CacheState::Validated;
+                        #[cfg(feature = "wisp-network-metrics")]
+                        crate::wisp_metrics::record(|m| m.validated304 += 1);
                     },
                     // The validated entry was no longer in the cache when we expected it to be.
                     None => {
@@ -1720,7 +1730,16 @@ async fn http_network_or_cache_fetch(
         // we must wait for it to finish in case it is still receiving from the network.
         // Note: this means only the fetch from which the original network response originated
         // will be able to stream it; all others receive a cached response in one chunk.
+        #[cfg(feature = "wisp-network-metrics")]
+        let pending = done_chan.is_some().then(std::time::Instant::now);
         wait_for_inflight_requests(done_chan, &mut response).await;
+        #[cfg(feature = "wisp-network-metrics")]
+        if let Some(start) = pending {
+            crate::wisp_metrics::record(|m| {
+                m.inflight += 1;
+                m.inflight_us += start.elapsed().as_micros();
+            });
+        }
     }
 
     let http_request = &mut http_fetch_params.request;
@@ -1886,13 +1905,27 @@ async fn http_network_or_cache_fetch(
 /// Note that this is a different workflow from the one involving `wait_for_cached_response`.
 /// That one happens when a fetch gets a cache hit, and the resource is pending completion from the network.
 #[servo_tracing::instrument(skip_all)]
-async fn block_for_cache_ready<'a>(
-    context: &'a FetchContext,
+async fn block_for_cache_ready(
+    context: &FetchContext,
     http_request: &mut Request,
     done_chan: &mut DoneChannel,
     revalidating_flag: &mut bool,
     response: &mut Option<Response>,
-) -> CachedResourcesOrGuard<'a> {
+) {
+    *done_chan = None;
+    // Skip discarded reads before acquiring a per-key guard or joining a pending body.
+    if http_request.method != Method::GET ||
+        matches!(http_request.cache_mode, CacheMode::NoStore | CacheMode::Reload) ||
+        (http_request.cache_mode == CacheMode::OnlyIfCached &&
+            http_request.mode != RequestMode::SameOrigin) ||
+        !pref!(network_http_cache_enabled)
+    {
+        #[cfg(feature = "wisp-network-metrics")]
+        crate::wisp_metrics::record(|m| m.bypassed += 1);
+        return;
+    }
+    #[cfg(feature = "wisp-network-metrics")]
+    let start = std::time::Instant::now();
     let entry_key = CacheKey::new(http_request);
     let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
 
@@ -1976,7 +2009,13 @@ async fn block_for_cache_ready<'a>(
             }
         },
     }
-    guard_result
+    drop(guard_result);
+    #[cfg(feature = "wisp-network-metrics")]
+    crate::wisp_metrics::record(|m| {
+        m.lookups += 1;
+        m.hits += u64::from(response.is_some());
+        m.lookup_us += start.elapsed().as_micros();
+    });
 }
 
 /// The cached (stale) response has already been returned to the caller; here we

@@ -54,6 +54,8 @@ nsstring = []
 
 [dependencies]
 base64 = "0.22.1"
+data-url = "0.3.2"
+roxmltree = "0.21.3"
 app_units = "0.7.8"
 arrayvec = "0.7"
 atomic_refcell = "0.1"

@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Loading</title>
+<style>
+body{margin:0;background:#eee;display:grid;grid-template-columns:repeat(6,1fr);gap:10px;padding:12px}
+article{background:#fff;border-radius:12px;overflow:hidden;position:relative;height:160px}
+img{display:block;width:100%;height:100%;object-fit:cover}
+i{position:absolute;top:16px;left:10px;width:32px;height:32px;background:#132439cc;border-radius:50%}
+</style>
+<script>
+const mode=location.hash.slice(1);
+const images=['images','mixed','scroll'].includes(mode);
+const animate=['motion','mixed'].includes(mode);
+const icons=[],intervals=[];
+let previous, frames=0;
+window.sample9=()=>{
+    const sorted=intervals.slice().sort((a,b)=>a-b);
+    return JSON.stringify({frames,p95:sorted[Math.ceil(sorted.length*.95)-1]??null,
+        height:innerHeight,width:innerWidth,dpr:devicePixelRatio,scrollY});
+};
+function tick(t){
+    if(previous!==undefined && intervals.length<12000) intervals.push(t-previous);
+    previous=t;
+    frames++;
+    if(animate) icons.forEach((el,i)=>el.style.transform='translateX('+(48+46*Math.sin(t/550+i))+'px)');
+    if(mode==='scroll') scrollTo(0,Math.round((1-Math.cos(t/1200))*650));
+    requestAnimationFrame(tick);
+}
+addEventListener('DOMContentLoaded',()=>{
+    if(mode==='blank') return;
+    const canvas=document.createElement('canvas');
+    canvas.width=512;canvas.height=320;
+    const c=canvas.getContext('2d');
+    for(let n=0;n<96;n++){
+        const card=document.createElement('article');
+        if(images){
+            const g=c.createLinearGradient(0,0,512,320);
+            g.addColorStop(0,'hsl('+n*3+',70%,52%)');
+            g.addColorStop(1,'hsl('+(n*3+90)+',80%,78%)');
+            c.fillStyle=g;c.fillRect(0,0,512,320);
+            const image=new Image();
+            image.src=canvas.toDataURL();
+            card.append(image);
+        }
+        const icon=document.createElement('i');
+        icons.push(icon);card.append(icon);document.body.append(card);
+    }
+});
+onload=()=>{
+    if(document.images.length!==(images?96:0)||[...document.images].some(i=>i.naturalWidth!==512)){
+        document.title='Broken';return;
+    }
+    if(animate||mode==='scroll')requestAnimationFrame(tick);
+    requestAnimationFrame(()=>requestAnimationFrame(()=>{
+        document.title=['P9',mode,innerWidth,innerHeight,devicePixelRatio].join('-');
+    }));
+};
+</script>

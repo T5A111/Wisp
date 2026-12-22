@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+body { margin: 32px; background:white; display:flex; gap:24px }
+body > * { width:64px; height:64px; flex:none; border-radius:12px; background:black }
+section { overflow:hidden; background:white }
+section div { width:100%; height:100%; background:black }
+img { background:white }
+body > img:last-of-type { border-radius:50% }
+aside { position:absolute; top:120px; box-sizing:border-box; background:white;
+        overflow:hidden; border:4px solid white; border-radius:16px }
+aside img { display:block; width:100%; height:100%; border-radius:0 }
+</style>
+<div></div><section><div></div></section><img><img>
+<aside style="left:32px; border-width:1px; border-radius:8px"><img></aside>
+<aside style="left:120px"><img></aside>
+<aside style="left:208px; overflow:auto"><img></aside>
+<aside style="left:296px; border:none; border-radius:50%"><img></aside>
+<script>
+const canvas = document.createElement('canvas');
+canvas.width = canvas.height = 96;
+canvas.getContext('2d').fillRect(0,0,96,96);
+for (const image of document.images) image.src = canvas.toDataURL();
+onload = () => {
+    const ready = () => document.title = 'Corners ' + devicePixelRatio;
+    onresize = ready;
+    ready();
+};
+</script>

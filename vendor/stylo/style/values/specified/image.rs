@@ -289,7 +289,12 @@ impl Image {
         if !matches!(image, Self::None) {
             if let Self::Url(url) = &image {
                 let data = url.as_str();
-                if data.len() <= 32768 && data.starts_with("data:image/png;base64,") {
+                // Preserve external image masks through CSSOM assignment. Wisp's
+                // icon loader resolves these with anonymous CORS before painting.
+                if data.len() <= 32768 && (data.starts_with("data:image/png;base64,")
+                    || data.starts_with("data:image/svg+xml,")
+                    || data.starts_with("data:image/svg+xml;")
+                    || data.starts_with("https://") || data.starts_with("http://")) {
                     return Ok(image);
                 }
             }

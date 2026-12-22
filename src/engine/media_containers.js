@@ -91,19 +91,23 @@
         // A style read can synchronously flush layout. Yield between media
         // chains, with a count limit even when the browser rounds its clock.
         const deadline = performance.now() + 2;
-        let count = 0;
+        let count = 0, steps = 0;
         const visited = new Set();
         for (const media of pending) {
-            if (count && (count >= 32 || performance.now() >= deadline)) break;
+            if (steps >= 128 || count >= 32 || (steps && performance.now() >= deadline)) break;
             pending.delete(media);
-            if (!media.isConnected) continue;
+            if (!media.isConnected || visited.has(media)) { steps++; continue; }
             for (let node = media; node && !visited.has(node); node = node.parentElement) {
-                if (count >= 32 || (count && performance.now() >= deadline)) {
+                if (steps >= 128 || count >= 32 || (steps && performance.now() >= deadline)) {
                     pending.add(node);
                     break;
                 }
-                count++;
+                // Bound traversal separately. Leaf images do not read style,
+                // so they must not consume the ancestor's style-read budget.
+                steps++;
                 visited.add(node);
+                if (!node.style || (!node.firstElementChild && !observed.has(node))) continue;
+                count++;
                 watch(node);
             }
         }
@@ -124,6 +128,8 @@
                 walker = document.createTreeWalker(root,1);
             }
             const node = walker.currentNode;
+            // This traversal already includes the queued descendant.
+            roots.delete(node);
             if (node.isConnected && node.firstElementChild && !visited.has(node)) watch(node);
             if (!walker.nextNode()) walker = null;
         }
@@ -146,12 +152,14 @@
     function initial() {
         for (const node of document.querySelectorAll('form,input,img,video,canvas,[style*="container" i]')) pending.add(node);
         if (document.body) roots.add(document.body);
-        changes.observe(document,{subtree:true,childList:true,attributeFilter:['class','style']});
+        changes.observe(['class','style']);
         schedule();
     }
-    const changes = new MutationObserver(records => {
+    const changes = documentChanges(records => {
         for (const record of records) {
             if (record.type === 'attributes') {
+                // SVG paint attributes also arrive on the shared observer.
+                if (record.attributeName !== 'class' && record.attributeName !== 'style') continue;
                 const target = record.target;
                 if (target.firstElementChild && (record.attributeName === 'class' ||
                     observed.has(target) || target.getAttribute('style')?.includes('container')))
@@ -182,7 +190,7 @@
         document.removeEventListener('load', loaded, true);
         document.removeEventListener('loadedmetadata', loaded, true);
         document.removeEventListener('DOMContentLoaded', initial);
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         timer = 0;
         settling.clear();
         sizes.disconnect();

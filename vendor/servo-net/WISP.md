@@ -22,3 +22,13 @@ TLS provider selection and request processing.
 On upgrade compare the upstream rasterizer and usvg parser options again.
 Remove this override once upstream passes tests/phase45a.html including
 alignment, intentional stretching, intrinsic padding and external images.
+
+Phase 9F adds a per-pipeline static raster reuse index in raster_reuse.rs.
+Only fully received, CORS-safe, byte-identical sources with matching requesting
+origin and CORS setting can share immutable RGBA pixel storage. No lookup
+before network completion, no shared WebRender key, no SVG or animated records.
+The FIFO holds at most 32 encoded buffers and 256 KiB of buffer capacity.
+Decoded bytes are weak references. Normal cache clearing drops the index.
+Content-Length reservations start at most at 256 KiB and grow with real data.
+The diagnostic-only counters separate avoided decodes from concurrent decodes
+that only merge on completion. See docs/phase-9f.md for the measurements.

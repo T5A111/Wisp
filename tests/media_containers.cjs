@@ -1,6 +1,5 @@
 // node tests/media_containers.cjs
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const vm = require('node:vm');
 const handlers = new Map();
 const frames = new Map();
@@ -21,7 +20,7 @@ container.style = {
     getPropertyValue:() => '',
     setProperty:(key,value) => writes.push([key,value])
 };
-vm.runInNewContext(fs.readFileSync(require.resolve('../src/engine/media_containers.js'), 'utf8'), {
+vm.runInNewContext(require('./compat_script.cjs')(require.resolve('../src/engine/media_containers.js')), {
     ...events, document, innerWidth:800, innerHeight:600, performance:{now:() => clock},
     ResizeObserver:class { constructor(fn) { deliver = fn; } observe() {} disconnect() {} },
     MutationObserver:class { observe() {} disconnect() {} },
@@ -55,6 +54,17 @@ tick();
 tick();
 assert.equal(reads, 100);
 assert.equal(frames.size, 0);
+// A deep branch must continue on the next frame without restarting at the leaf.
+let branch = null;
+for (let n=0; n<70; n++) {
+    branch = {isConnected:true,style:{},firstElementChild:{},parentElement:branch};
+}
+handlers.get('load')({target:{localName:'img',isConnected:true,parentElement:branch}});
+for (const expected of [132,164,170]) {
+    tick();
+    assert.equal(reads,expected);
+}
+assert.equal(frames.size,0);
 const resize = width => deliver([{target:container,contentRect:{width,height:80}}]);
 resize(455);
 resize(456);

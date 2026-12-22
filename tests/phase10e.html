@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Preparing</title>
+<style>i{display:block;width:36px;height:36px;border-radius:50%;background:#254abe}</style>
+<i></i>
+<script>
+const dot = document.querySelector('i');
+const ring = [], gaps = [];
+let previous, frame = 0;
+function step() {
+    const now = performance.now();
+    if (frame) gaps.push(now - previous);
+    previous = now;
+    const batch = new Array(16000);
+    for (let i=0; i<batch.length; i++) batch[i] = {frame, i, key:frame*16000+i, next:i+1};
+    ring[frame%32] = batch;
+    dot.style.transform = 'translateX(' + (300+260*Math.sin(frame/12)) + 'px)';
+    if (++frame < 300) return requestAnimationFrame(step);
+    gaps.sort((a,b)=>a-b);
+    const percentile = p => gaps[Math.ceil(p*gaps.length)-1].toFixed(2);
+    if (ring.length !== 32 || ring.some((row,i) => row[15999].frame !== 299-(299-i)%32)) {
+        document.title = '10E failed';
+        return;
+    }
+    document.title = '10E '+frame+' p95='+percentile(.95)+' p99='+percentile(.99)+
+        ' over50='+gaps.filter(x=>x>50).length+' elapsed='+gaps.reduce((a,b)=>a+b,0).toFixed(0);
+}
+function dropObjects() {
+    ring.length = 0;
+    setTimeout(()=>document.title='idle',4000);
+}
+requestAnimationFrame(step);
+</script>

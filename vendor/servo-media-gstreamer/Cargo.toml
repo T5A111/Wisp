@@ -1,0 +1,54 @@
+[package]
+name = "servo-media-gstreamer"
+version = "0.9.0"
+authors = ["The Servo Project Developers"]
+license = "MPL-2.0"
+edition = "2024"
+publish = false
+rust-version = "1.88.0"
+repository = "https://github.com/servo/servo"
+description = "A component of the servo web-engine."
+
+[lib]
+name = "servo_media_gstreamer"
+path = "lib.rs"
+
+[features]
+glx = ["servo-media-gstreamer-render-unix/gl-x11"]
+wayland = ["servo-media-gstreamer-render-unix/gl-wayland"]
+v1_28 = ["gstreamer/v1_28"]
+
+[dependencies]
+bytes = "1"
+byte-slice-cast = "1.2.3"
+data-url = "0.3"
+glib = "0.22"
+glib-sys = "0.22"
+gstreamer = { version = "0.25", features = ["v1_18"] }
+gstreamer-app = "0.25"
+gstreamer-audio = "0.25"
+gstreamer-base = "0.25"
+gstreamer-play = "0.25"
+gstreamer-sdp = "0.25"
+gstreamer-sys = "0.25"
+gstreamer-video = "0.25"
+gstreamer-webrtc = { version = "0.25", features = ["v1_18"] }
+log = "0.4.32"
+malloc_size_of = { package = "servo-malloc-size-of", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+malloc_size_of_derive = "0.1"
+servo-base = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-audio = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-gstreamer-render = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-player = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-streams = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-traits = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-webrtc = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+url = "2.5"
+webrtc = { package = "servo-webrtc", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
+servo-media-gstreamer-render-unix = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", features = ["gl-egl"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+servo-media-gstreamer-render-android = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }

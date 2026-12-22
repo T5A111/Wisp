@@ -5,7 +5,7 @@
 use std::cell::{Cell, OnceCell};
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::{mem, thread_local};
@@ -40,6 +40,9 @@ use webrender_api::ImageKey as WebRenderImageKey;
 use webrender_api::units::DeviceIntSize;
 
 use crate::image_cache::KeyCacheState::PipelineClosed;
+
+#[path = "raster_reuse.rs"]
+mod raster_reuse;
 
 const MAX_SVG_DEPTH: u32 = 500;
 
@@ -184,6 +187,11 @@ fn parse_svg_document_in_memory(
             },
         )?;
         let viewport = SvgViewport::from_root(xml.root_element());
+        if let Some(expanded) = crate::conic_svg::expand(text, &xml)
+            && let Ok(tree) = usvg::Tree::from_str(&expanded, &usvg_options)
+        {
+            return Ok((tree, viewport));
+        }
         usvg::Tree::from_xmltree(&xml, &usvg_options).map(|tree| (tree, viewport))
     };
     parse()
@@ -409,7 +417,11 @@ impl ImageBytes {
 
     fn set_capacity(&mut self, size: usize) {
         match self {
-            ImageBytes::InProgress(items) => items.reserve(size.saturating_sub(items.len())),
+            // Content-Length is a hint, not a reason to commit an entire large
+            // response before receiving it. Grow normally as chunks arrive.
+            ImageBytes::InProgress(items) => {
+                items.reserve(size.min(256 * 1024).saturating_sub(items.len()))
+            }
             ImageBytes::Complete(_) => error!("Want to set capacity on already completed image."),
         }
     }
@@ -554,9 +566,6 @@ struct KeyCache {
     cache: KeyCacheState,
     /// These images are loaded but have no key assigned to yet.
     images_pending_keys: VecDeque<PendingKey>,
-    /// A set of `LoadKey` and image size pairs which have been evicted
-    /// but are either being rasterized or are in images_pending_key
-    evicted_images: HashSet<(LoadKey, DeviceIntSize)>,
 }
 
 impl KeyCache {
@@ -564,7 +573,6 @@ impl KeyCache {
         KeyCache {
             cache: KeyCacheState::Ready(Vec::new()),
             images_pending_keys: VecDeque::new(),
-            evicted_images: HashSet::new(),
         }
     }
 }
@@ -596,6 +604,7 @@ impl SvgRasterizationTaskStore {
 /// ## Image cache implementation.
 #[derive(MallocSizeOf)]
 struct ImageCacheStore {
+    reuse: raster_reuse::RasterReuse,
     /// Images that are loading over network, or decoding.
     pending_loads: AllPendingLoads,
 
@@ -672,10 +681,7 @@ impl ImageCacheStore {
     /// keys is received. Only call this if the image does not have a `LoadKey` yet.
     fn load_image_with_keycache(&mut self, pending_image: PendingKey) {
         if let PendingKey::Svg((pending_id, ref _raster_image, requested_size)) = pending_image
-            && self
-                .key_cache
-                .evicted_images
-                .remove(&(pending_id, requested_size))
+            && !self.rasterized_vector_images.contains_key(&(pending_id, requested_size))
         {
             self.svg_rasterization_task_store
                 .remove_being_rasterized(pending_id, requested_size);
@@ -698,15 +704,6 @@ impl ImageCacheStore {
         }
     }
 
-    fn evict_image_from_keycache(
-        &mut self,
-        image_id: &PendingImageId,
-        requested_size: &DeviceIntSize,
-    ) {
-        self.key_cache
-            .evicted_images
-            .insert((*image_id, *requested_size));
-    }
 
     fn fetch_more_image_keys(&mut self) {
         self.key_cache.cache = KeyCacheState::PendingBatch;
@@ -843,35 +840,27 @@ impl ImageCacheStore {
         }
     }
 
-    fn remove_rasterized_vector_image(
-        &mut self,
-        image_id: &PendingImageId,
-        device_size: &DeviceIntSize,
-    ) {
-        if let Some(entry) = self
-            .rasterized_vector_images
-            .remove(&(*image_id, *device_size))
-        {
-            if let Some(result) = entry.result {
-                if let Some(image_id) = result.id {
-                    self.paint_api.update_images(
-                        self.webview_id.into(),
-                        vec![ImageUpdate::DeleteImage(image_id)].into(),
-                    );
-                }
-            } else {
-                // If there is no corresponding rasterized_vector_image result,
-                // then the vector image is either being rasterized or is in
-                // self.store.key_cache.pending_image_keys. Either way, we need to notify the
-                // KeyCache that it was evicted.
-                self.evict_image_from_keycache(image_id, device_size);
+    // An inline SVG revision owns every size rasterized for its unique load ID.
+    // Drop queued pixels now. Late workers check the task map before claiming a key.
+    fn evict_svg_revision(&mut self, id: PendingImageId) {
+        self.pending_loads.remove(&id);
+        self.vector_images.remove(&id);
+        self.svg_rasterization_task_store.remove_all_for_id(id);
+        self.key_cache.images_pending_keys.retain(|key| {
+            !matches!(key, PendingKey::Svg((pending, _, _)) if *pending == id)
+        });
+        let mut deletions = smallvec::SmallVec::new();
+        self.rasterized_vector_images.retain(|(pending, _), task| {
+            if *pending != id {
+                return true;
             }
-        } else {
-            // If there is no corresponding rasterized_vector_image result,
-            // then the vector image is either being rasterized or is in
-            // self.store.key_cache.pending_image_keys. Either way, we need to notify the
-            // KeyCache that it was evicted.
-            self.evict_image_from_keycache(image_id, device_size);
+            if let Some(key) = task.result.as_ref().and_then(|image| image.id) {
+                deletions.push(ImageUpdate::DeleteImage(key));
+            }
+            false
+        });
+        if !deletions.is_empty() {
+            self.paint_api.update_images(self.webview_id.into(), deletions);
         }
     }
 
@@ -896,7 +885,11 @@ impl ImageCacheStore {
     fn handle_decoder(&mut self, msg: DecoderMsg) {
         let image = match msg.image {
             None => LoadResult::FailedToLoadOrDecode,
-            Some(DecodedImage::Raster(raster_image)) => {
+            Some(DecodedImage::Raster(mut raster_image)) => {
+                let Some(load) = self.pending_loads.loads.get(&msg.key) else {
+                    return;
+                };
+                self.reuse.remember(load, &mut raster_image);
                 self.load_image_with_keycache(PendingKey::RasterImage((msg.key, raster_image)));
                 return;
             }
@@ -960,6 +953,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
 
         Arc::new(ImageCacheImpl {
             store: Arc::new(Mutex::new(ImageCacheStore {
+                reuse: Default::default(),
                 pending_loads: AllPendingLoads::new(),
                 completed_loads: HashMap::new(),
                 vector_images: FxHashMap::default(),
@@ -1000,6 +994,27 @@ pub struct ImageCacheImpl {
 
 impl ImageCache for ImageCacheImpl {
     fn memory_reports(&self, prefix: &str, ops: &mut MallocSizeOfOps) -> Vec<Report> {
+        #[cfg(feature = "wisp-network-metrics")]
+        if std::env::var_os("WISP_TEST_9G").is_some() {
+            let store = self.store.lock();
+            let (entries, encoded) = store.reuse.usage();
+            let mut seen = FxHashSet::default();
+            let mut pixels = 0;
+            let mut sources = 0;
+            let mut restored = 0;
+            for load in store.completed_loads.values() {
+                if let ImageResponse::Loaded(Image::Raster(image), _) = &load.image_response
+                    && seen.insert(Arc::as_ptr(&image.bytes))
+                {
+                    pixels += image.bytes.capacity();
+                    let (source, original) = image.preview_usage();
+                    sources += source;
+                    restored += original;
+                }
+            }
+            pixels += restored;
+            println!("9G entries={entries} encoded={encoded} rasters={} pixels={pixels} preview_sources={sources} restored={restored}", seen.len());
+        }
         let store_size = self.store.lock().size_of(ops);
         let fontdb_size = self.usvg_options.conditional_size_of(ops);
         let broken_image_size = self.broken_image_icon_data.conditional_size_of(ops);
@@ -1185,13 +1200,7 @@ impl ImageCache for ImageCacheImpl {
                 self.svg_id_image_id_map.lock().insert(svg_id, image_id)
             && old_mapped_image_id != image_id
         {
-            store.vector_images.remove(&old_mapped_image_id);
-            store
-                .rasterized_vector_images
-                .remove(&(old_mapped_image_id, requested_size));
-            store
-                .svg_rasterization_task_store
-                .remove_all_for_id(old_mapped_image_id);
+            store.evict_svg_revision(old_mapped_image_id);
         }
 
         let natural_size = vector_image.svg_tree.size().to_int_size();
@@ -1272,6 +1281,7 @@ impl ImageCache for ImageCacheImpl {
                 };
 
                 RasterImage {
+                    preview: None,
                     metadata: ImageMetadata {
                         width: tinyskia_requested_size.width(),
                         height: tinyskia_requested_size.height(),
@@ -1340,17 +1350,7 @@ impl ImageCache for ImageCacheImpl {
     fn evict_rasterized_image(&self, svg_id: &Uuid) {
         let mut store = self.store.lock();
         if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
-            store.pending_loads.remove(&mapped_image_id);
-            store.vector_images.remove(&mapped_image_id);
-            let images_to_remove = store
-                .rasterized_vector_images
-                .keys()
-                .filter(|(id, _size)| *id == mapped_image_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            for (id, requested_size) in images_to_remove {
-                store.remove_rasterized_vector_image(&id, &requested_size);
-            }
+            store.evict_svg_revision(mapped_image_id);
         }
     }
 
@@ -1414,17 +1414,21 @@ impl ImageCache for ImageCacheImpl {
                     Ok(_) => {
                         let (bytes, cors_status, content_type) = {
                             let mut store = self.store.lock();
-                            if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
+                            let ImageCacheStore { pending_loads, reuse, .. } = &mut *store;
+                            if let Some(pending_load) = pending_loads.get_by_key_mut(&id) {
                                 pending_load.result = Some(Ok(()));
                                 pending_load.response_end = Some(
                                     timing.response_end.unwrap_or_else(CrossProcessInstant::now),
                                 );
                                 debug!("Async decoding {} ({:?})", pending_load.url, key);
-                                (
-                                    pending_load.bytes.mark_complete(),
-                                    pending_load.cors_status,
-                                    pending_load.content_type.clone(),
-                                )
+                                let bytes = pending_load.bytes.mark_complete();
+                                if let Some(image) = reuse.find(pending_load) {
+                                    #[cfg(feature = "wisp-network-metrics")]
+                                    crate::wisp_metrics::REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    store.load_image_with_keycache(PendingKey::RasterImage((id, image)));
+                                    return;
+                                }
+                                (bytes, pending_load.cors_status, pending_load.content_type.clone())
                             } else {
                                 debug!("Pending load for id {:?} already evicted from cache", id);
                                 return;
@@ -1434,13 +1438,27 @@ impl ImageCache for ImageCacheImpl {
                         let local_store = self.store.clone();
                         let usvg_options = self.usvg_options.clone();
                         self.thread_pool.spawn(move || {
-                            let msg = decode_bytes_sync(
+                            let mut msg = decode_bytes_sync(
                                 key,
                                 &bytes,
                                 cors_status,
                                 content_type,
                                 usvg_options,
                             );
+                            if std::env::var_os("WISP_RASTER_PREVIEW").as_deref() == Some(std::ffi::OsStr::new("1"))
+                                && let Some(DecodedImage::Raster(image)) = &mut msg.image
+                            {
+                                // Never lock the image store from a residency transition.
+                                // Memory reporting takes the store and then the pixel lock.
+                                let paint = std::sync::Mutex::new(local_store.lock().paint_api.clone());
+                                image.make_preview(&bytes, Box::new(move |original| {
+                                    if let Some(key) = original.id {
+                                        let paint = paint.lock().unwrap();
+                                        let (desc, data, _) = original.webrender_image_descriptor_and_data_for_frame(0);
+                                        paint.update_image(key, desc, SerializableImageData::Raw(data), None);
+                                    }
+                                }));
+                            }
                             local_store.lock().handle_decoder(msg);
                         });
                     }
@@ -1535,6 +1553,7 @@ impl ImageCacheStore {
         // explicitly on pipeline close, and again on Drop (as a safeguard,
         // since we could forget to explicitly clear).
         self.completed_loads = Default::default();
+        self.reuse = Default::default();
         self.vector_images = Default::default();
         self.rasterized_vector_images = Default::default();
         self.svg_rasterization_task_store = Default::default();

@@ -64,6 +64,25 @@
             ? performance.getEntriesByType(type) : [];
         const navigation = entries('navigation')[0] || {};
         const resources = entries('resource');
+        const paints = entries('paint');
+        const milestones = ['first-contentful-paint', 'first-paint'].map(name =>
+            [name, paints.find(p => p.name === name)?.startTime]);
+        milestones.push(['DOMContentLoaded', marks.DOMContentLoaded], ['load', marks.load]);
+        const [milestone, atMs] = milestones.find(([,t]) => Number.isFinite(t) && t > 0)
+            || [null, null];
+        // Resource Timing only exposes recorded entries. A zero timestamp may be redacted.
+        const early = resources.filter(r => atMs !== null && Number.isFinite(r.startTime)
+            && r.startTime >= 0 && r.startTime <= atMs);
+        const ttfb = r => Number.isFinite(r.requestStart) && r.requestStart > 0 &&
+            Number.isFinite(r.responseStart) && r.responseStart >= r.requestStart
+            ? r.responseStart - r.requestStart : null;
+        const waits = early.map(ttfb).filter(Number.isFinite).sort((a,b) => a-b);
+        const percentile = p => waits[Math.ceil(waits.length * p) - 1] ?? null;
+        const earlyNetwork = {milestone, atMs, navigationTtfbMs:ttfb(navigation),
+            started: atMs === null ? null : early.length,
+            completed: atMs === null ? null : early.filter(r => Number.isFinite(r.responseEnd)
+                && r.responseEnd > 0 && r.responseEnd <= atMs).length,
+            ttfbSamples:waits.length, p50Ms:percentile(.5), p95Ms:percentile(.95)};
         const durations = resources.map(r=>r.duration).filter(Number.isFinite).sort((a,b)=>a-b);
         function visible(node) {
             if (!node) return false;
@@ -209,9 +228,9 @@
             });
         }
         return JSON.stringify({marks, errors, media, layout, icons, dpr:devicePixelRatio, ready: document.readyState,
-            heading,thumbs,
+            heading,thumbs,earlyNetwork,
             responseStart: navigation.responseStart, responseEnd: navigation.responseEnd,
-            paint: entries('paint').map(p=>[p.name,Math.round(p.startTime)]),
+            paint: paints.map(p=>[p.name,Math.round(p.startTime)]),
             samples: durations.length, longest: durations.slice(-3),
             scripts: document.scripts.length, results: document.querySelectorAll('ytd-video-renderer').length,
             fonts: typeof document.fonts, resize:typeof ResizeObserver, db:typeof indexedDB,

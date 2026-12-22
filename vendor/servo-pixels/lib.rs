@@ -201,11 +201,11 @@ pub fn rgba8_premultiply_inplace(pixels: &mut [u8]) -> bool {
         let [r, g, b, a] = *rgba;
         // Fast path: full alpha keeps the color and zero alpha clears it.
         match a {
-            u8::MAX => {},
+            u8::MAX => {}
             0 => {
                 *rgba = [0; 4];
                 is_opaque = false;
-            },
+            }
             _ => {
                 *rgba = [
                     multiply_u8_color(r, a),
@@ -214,7 +214,7 @@ pub fn rgba8_premultiply_inplace(pixels: &mut [u8]) -> bool {
                     a,
                 ];
                 is_opaque = false;
-            },
+            }
         }
     }
     is_opaque
@@ -342,8 +342,27 @@ pub struct SharedRasterImage {
     pub is_opaque: bool,
 }
 
+type Promote = dyn Fn(&RasterImage) + Send + Sync;
+
+#[derive(Default, MallocSizeOf)]
+struct Resident {
+    original: Option<RasterImage>,
+    uploaded: bool,
+    pinned: bool,
+}
+
+#[derive(MallocSizeOf)]
+pub struct Preview {
+    encoded: Vec<u8>,
+    resident: std::sync::Mutex<Resident>,
+    #[ignore_malloc_size_of = "Paint channel and image key"]
+    promote: Box<Promote>,
+}
+
 #[derive(Clone, MallocSizeOf)]
 pub struct RasterImage {
+    #[conditional_malloc_size_of]
+    pub preview: Option<Arc<Preview>>,
     pub metadata: ImageMetadata,
     pub format: PixelFormat,
     pub id: Option<ImageKey>,
@@ -404,6 +423,124 @@ impl ImageFrameView<'_> {
 }
 
 impl RasterImage {
+    /// Keep natural dimensions independent of the premultiplied upload frame.
+    /// Only static images decoded successfully by this same decoder qualify.
+    pub fn make_preview(&mut self, encoded: &[u8], promote: Box<Promote>) {
+        let (w, h) = (self.metadata.width, self.metadata.height);
+        if self.preview.is_some()
+            || self.frames.len() != 1
+            || self.loop_count.is_some()
+            || self.format != PixelFormat::RGBA8
+            || w.min(h) < 512
+            || self.bytes.len() < 2 * 1024 * 1024
+            || self.bytes.len() > 32 * 1024 * 1024
+            || encoded.len() > self.bytes.len() / 8
+            || !(encoded.starts_with(b"\x89PNG\r\n\x1a\n") || encoded.starts_with(b"\xff\xd8\xff"))
+        {
+            return;
+        }
+        let divisor = if w.min(h) >= 1024 { 4 } else { 2 };
+        let Some(source) =
+            image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, self.bytes.as_slice())
+        else {
+            return;
+        };
+        let reduced = image::imageops::thumbnail(&source, w.div_ceil(divisor), h.div_ceil(divisor));
+        let frame = &mut self.frames[0];
+        frame.width = reduced.width();
+        frame.height = reduced.height();
+        frame.byte_range = 0..reduced.len();
+        self.bytes = Arc::new(reduced.into_raw());
+        self.preview = Some(Arc::new(Preview {
+            encoded: encoded.to_vec(),
+            resident: Default::default(),
+            promote,
+        }));
+    }
+
+    pub fn preview_usage(&self) -> (usize, usize) {
+        self.preview.as_ref().map_or((0, 0), |preview| {
+            (
+                preview.encoded.capacity(),
+                preview
+                    .resident
+                    .lock()
+                    .unwrap()
+                    .original
+                    .as_ref()
+                    .map_or(0, |img| img.bytes.capacity()),
+            )
+        })
+    }
+
+    fn original(&self) -> Self {
+        let preview = self.preview.as_ref().unwrap();
+        let mut state = preview.resident.lock().unwrap();
+        // A Canvas snapshot owns its own Arc, even after a later eviction.
+        state
+            .original
+            .get_or_insert_with(|| self.decode_original(preview))
+            .clone()
+    }
+
+    fn decode_original(&self, preview: &Preview) -> Self {
+        let mut image = load_from_memory(&preview.encoded, self.cors_status).unwrap_or_else(|| {
+            // If a second decode fails, never hand a small buffer to
+            // consumers expecting natural dimensions.
+            error!("Could not restore original pixels, resampling preview");
+            let mut fallback = self.clone();
+            fallback.preview = None;
+            let frame = &mut fallback.frames[0];
+            let (w, h) = (self.metadata.width, self.metadata.height);
+            let pixels = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_fn(w, h, |x, y| {
+                let x = x as usize * frame.width as usize / w as usize;
+                let y = y as usize * frame.height as usize / h as usize;
+                let offset = 4 * (y * frame.width as usize + x);
+                Rgba(std::array::from_fn(|i| self.bytes[offset + i]))
+            });
+            frame.width = w;
+            frame.height = h;
+            frame.byte_range = 0..pixels.len();
+            fallback.bytes = Arc::new(pixels.into_raw());
+            fallback
+        });
+        image.id = self.id;
+        image.load_time = self.load_time;
+        image
+    }
+
+    pub fn request_size(&self, size: DeviceIntSize) {
+        if self.needs_original(size) {
+            // Untracked uses (e.g. CSS backgrounds) can share the image key.
+            self.set_residency(true, true);
+        }
+    }
+
+    pub fn needs_original(&self, size: DeviceIntSize) -> bool {
+        self.preview.is_some()
+            && (size.width > self.frames[0].width as i32
+                || size.height > self.frames[0].height as i32)
+    }
+
+    pub fn set_residency(&self, full: bool, pin: bool) {
+        let Some(preview) = &self.preview else { return };
+        let mut state = preview.resident.lock().unwrap();
+        state.pinned |= pin;
+        if full && !state.uploaded {
+            let original = state
+                .original
+                .get_or_insert_with(|| self.decode_original(preview));
+            (preview.promote)(original);
+            state.uploaded = true;
+        } else if !full && !state.pinned {
+            if state.uploaded {
+                (preview.promote)(self);
+                state.uploaded = false;
+            }
+            state.original = None;
+        }
+    }
+
     pub fn should_animate(&self) -> bool {
         self.frames.len() > 1
     }
@@ -427,13 +564,16 @@ impl RasterImage {
     }
 
     pub fn as_snapshot(&self) -> Snapshot {
+        if self.preview.is_some() {
+            return self.original().as_snapshot();
+        }
         let size = Size2D::new(self.metadata.width, self.metadata.height);
         let format = match self.format {
             PixelFormat::BGRA8 => SnapshotPixelFormat::BGRA,
             PixelFormat::RGBA8 => SnapshotPixelFormat::RGBA,
             pixel_format => {
                 unimplemented!("unsupported pixel format ({pixel_format:?})");
-            },
+            }
         };
 
         let alpha_mode = SnapshotAlphaMode::Transparent {
@@ -491,15 +631,19 @@ impl RasterImage {
                     // be added to the Painter's image cache.
                     false,
                 )
-            },
+            }
             PixelFormat::K8 | PixelFormat::KA8 => {
                 panic!("Not support by webrender yet");
-            },
+            }
         };
         let mut flags = ImageDescriptorFlags::ALLOW_MIPMAPS;
         flags.set(ImageDescriptorFlags::IS_OPAQUE, self.is_opaque);
 
-        let size = DeviceIntSize::new(self.metadata.width as i32, self.metadata.height as i32);
+        let size = if self.preview.is_some() {
+            DeviceIntSize::new(frame.width as i32, frame.height as i32)
+        } else {
+            DeviceIntSize::new(self.metadata.width as i32, self.metadata.height as i32)
+        };
         let descriptor = ImageDescriptor {
             size,
             stride: None,
@@ -513,9 +657,9 @@ impl RasterImage {
     /// For animations the image already exists in a cache in 'Painter'. We just send the description.
     /// Currently we do not support 'PixelFormat::RGB8'
     pub fn webrender_image_descriptor_and_offset_for_frame(&self) -> Option<ImageDescriptor> {
-        if self.format == PixelFormat::RGB8 ||
-            self.format == PixelFormat::K8 ||
-            self.format == PixelFormat::KA8
+        if self.format == PixelFormat::RGB8
+            || self.format == PixelFormat::K8
+            || self.format == PixelFormat::KA8
         {
             return None;
         }
@@ -526,7 +670,7 @@ impl RasterImage {
             PixelFormat::KA8 | PixelFormat::K8 => {
                 error!("Pixel format currently not supported");
                 return None;
-            },
+            }
         };
         let mut flags = ImageDescriptorFlags::ALLOW_MIPMAPS;
         flags.set(ImageDescriptorFlags::IS_OPAQUE, self.is_opaque);
@@ -543,6 +687,9 @@ impl RasterImage {
     }
 
     pub fn to_shared(&self) -> Arc<SharedRasterImage> {
+        if self.preview.is_some() {
+            return self.original().to_shared();
+        }
         Arc::new(SharedRasterImage {
             metadata: self.metadata,
             format: self.format,
@@ -594,7 +741,7 @@ pub fn load_from_memory(buffer: &[u8], cors_status: CorsStatus) -> Option<Raster
         Err(msg) => {
             debug!("{}", msg);
             None
-        },
+        }
         Ok(format) => {
             let Ok(image_decoder) = decoding::DefaultImageDecoder::make_decoder(format, buffer)
             else {
@@ -606,7 +753,7 @@ pub fn load_from_memory(buffer: &[u8], cors_status: CorsStatus) -> Option<Raster
             } else {
                 decoding::decode_static_image(cors_status, image_decoder.decoder())
             }
-        },
+        }
     }
 }
 
@@ -667,13 +814,13 @@ pub fn transform_inplace(pixels: &mut [u8], multiply: Multiply, swap_rb: bool, c
         (Multiply::PreMultiply, false, true) => generic_transform_inplace::<1, false, true>(pixels),
         (Multiply::PreMultiply, false, false) => {
             generic_transform_inplace::<1, false, false>(pixels)
-        },
+        }
         (Multiply::UnMultiply, true, true) => generic_transform_inplace::<2, true, true>(pixels),
         (Multiply::UnMultiply, true, false) => generic_transform_inplace::<2, true, false>(pixels),
         (Multiply::UnMultiply, false, true) => generic_transform_inplace::<2, false, true>(pixels),
         (Multiply::UnMultiply, false, false) => {
             generic_transform_inplace::<2, false, false>(pixels)
-        },
+        }
     }
 }
 
@@ -694,19 +841,19 @@ pub fn generic_transform_inplace<
                 rgba[0] = multiply_u8_color(rgba[0], a);
                 rgba[1] = multiply_u8_color(rgba[1], a);
                 rgba[2] = multiply_u8_color(rgba[2], a);
-            },
+            }
             2 => {
                 let a = rgba[3];
 
-                if let Some(a) = NonZeroU8::new(a) &&
-                    a != NonZeroU8::MAX
+                if let Some(a) = NonZeroU8::new(a)
+                    && a != NonZeroU8::MAX
                 {
                     rgba[0] = unmultiply_u8_color(rgba[0], a);
                     rgba[1] = unmultiply_u8_color(rgba[1], a);
                     rgba[2] = unmultiply_u8_color(rgba[2], a);
                 }
-            },
-            _ => {},
+            }
+            _ => {}
         }
         if SWAP_RB {
             rgba.swap(0, 2);

@@ -1169,8 +1169,11 @@ impl BoxFragmentWithStyle<'_> {
             .translate(containing_block_rect.origin.to_vector())
             .to_webrender();
 
+        // The scrollport uses the padding box. Inset each corner by the
+        // adjacent border widths, just like the padding-edge background clip.
+        let radii = BuilderForBoxFragment::new(self, containing_block_rect.origin).border_radius();
         let clip_id = stacking_context_tree.clip_store.add(
-            BuilderForBoxFragment::new(self, containing_block_rect.origin).border_radius(),
+            offset_radii(radii, -self.border().to_webrender()),
             scroll_frame_rect,
             parent_scroll_node_id,
             parent_clip_id,

@@ -1,0 +1,105 @@
+{
+  "meta": {
+    "cores": 28,
+    "exe": "001AA2106AF87CCEDCCFEFDCC182B707ECC7F539E59CA64DA5281382A768C733",
+    "os": "Microsoft Windows NT 10.0.26300.0",
+    "fixture": "D03FA57B36D32BC7B33967766844A4F0595A73696FA8B1881935CD5DFDDAA095",
+    "rounds": 1,
+    "seconds": 8,
+    "diagnostic": "0FACD1BDA0ABAA89F3DABE27FDBB40FC37120DF9FBE576B407635DCF4278384E",
+    "cases": [
+      "blank",
+      "static",
+      "images",
+      "motion",
+      "mixed",
+      "scroll"
+    ]
+  },
+  "scenes": {
+    "P9-blank-953-751-1": {
+      "ready_ms": 727,
+      "CPU": 0.02,
+      "GPU": 0,
+      "PrivateWS": 111.97,
+      "Private": 277.68,
+      "RSS": 203.49,
+      "Dedicated": 104.223,
+      "Shared": 39.723,
+      "draws_per_s": 0.0,
+      "paints_per_s": 0.0,
+      "pumps_per_s": 0.0,
+      "raf_p95_ms": null
+    },
+    "P9-static-953-751-1": {
+      "ready_ms": 531,
+      "CPU": 0.007,
+      "GPU": 0,
+      "PrivateWS": 116.0,
+      "Private": 314.59,
+      "RSS": 209.34,
+      "Dedicated": 135.352,
+      "Shared": 38.738,
+      "draws_per_s": 0.0,
+      "paints_per_s": 0.0,
+      "pumps_per_s": 0.0,
+      "raf_p95_ms": null
+    },
+    "P9-images-953-751-1": {
+      "ready_ms": 785,
+      "CPU": 0,
+      "GPU": 0,
+      "PrivateWS": 254.93,
+      "Private": 491.55,
+      "RSS": 349.61,
+      "Dedicated": 151.414,
+      "Shared": 65.488,
+      "draws_per_s": 0.0,
+      "paints_per_s": 0.0,
+      "pumps_per_s": 0.0,
+      "raf_p95_ms": null
+    },
+    "P9-motion-953-751-1": {
+      "ready_ms": 522,
+      "CPU": 1.477,
+      "GPU": 1.881,
+      "PrivateWS": 157.365,
+      "Private": 350.135,
+      "RSS": 253.08,
+      "Dedicated": 130.285,
+      "Shared": 39.746,
+      "draws_per_s": 60.372,
+      "paints_per_s": 60.372,
+      "pumps_per_s": 206.24,
+      "raf_p95_ms": 19.85
+    },
+    "P9-mixed-953-751-1": {
+      "ready_ms": 765,
+      "CPU": 2.342,
+      "GPU": 2.24,
+      "PrivateWS": 289.825,
+      "Private": 525.945,
+      "RSS": 388.785,
+      "Dedicated": 146.344,
+      "Shared": 65.754,
+      "draws_per_s": 59.958,
+      "paints_per_s": 59.708,
+      "pumps_per_s": 192.365,
+      "raf_p95_ms": 22.02
+    },
+    "P9-scroll-953-751-1": {
+      "ready_ms": 1155,
+      "CPU": 1.696,
+      "GPU": 1.82,
+      "PrivateWS": 261.315,
+      "Private": 503.36,
+      "RSS": 356.15,
+      "Dedicated": 146.355,
+      "Shared": 71.988,
+      "draws_per_s": 57.476,
+      "paints_per_s": 57.476,
+      "pumps_per_s": 182.299,
+      "raf_p95_ms": 21.99
+    }
+  }
+}

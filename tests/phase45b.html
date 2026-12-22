@@ -17,10 +17,12 @@ div { width:80px; height:24px; margin-bottom:8px; background:#107040 }
         background:linear-gradient(to right,#107040 40px,#004488 0%) }
 .hole { clip-path:polygon(evenodd,0 0,80px 0,80px 24px,0 24px,0 0,24px 4px,56px 4px,56px 20px,24px 20px,24px 4px,0 0) }
 .solid { clip-path:polygon(0 0,50% 0,50% 100%,0 100%) }
+.vector { mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'%3E%3Cpath d='M4 0H8V8H4Z'/%3E%3C/svg%3E") 0 0/16px 24px repeat-x }
 </style>
 <div class="repeat"></div><div class="offset"></div><div class="partial"></div>
 <div class="plain"></div><div class="vertical"></div>
 <div class="poly"></div><div class="hole"></div><div class="solid"></div>
+<div class="vector"></div>
 <script>
 addEventListener('load',()=>{
     let frames=0;

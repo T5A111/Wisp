@@ -64,7 +64,15 @@ impl LoopStats {
     }
 }
 
+#[cfg(test)]
+#[path = "gpu_probe.rs"]
+mod gpu_probe;
+
 pub struct ServoHost {
+    #[cfg(test)]
+    gpu_probe: Option<gpu_probe::Probe>,
+    #[cfg(test)]
+    direct_copy: bool,
     native: Option<super::drm_host::DrmHost>,
     mount_token: u64,
     secondary: Option<Secondary>,
@@ -84,16 +92,25 @@ pub struct ServoHost {
     repaint: Option<Instant>,
     animation_due: Option<Instant>,
     occluded: bool,
+    suspended: bool,
     capture: Option<bool>,
     shortcuts: HashSet<KeyCode>,
     site_content: Rc<libservo::UserContentManager>,
     #[cfg(test)]
     page_paints: usize,
     #[cfg(test)]
+    pub(crate) wake_pumps: usize,
+    #[cfg(test)]
+    animation_fallbacks: usize,
+    #[cfg(test)]
+    ui_redraws: usize,
+    #[cfg(test)]
     pump_stats: std::cell::Cell<LoopStats>,
     #[cfg(test)]
     draw_stats: std::cell::Cell<LoopStats>,
     servo: Servo,
+    // Keep exclusive ownership until Servo finishes flushing this profile.
+    _profile_lock: Option<std::fs::File>,
     context: Rc<WindowRenderingContext>,
     window: Rc<Window>,
     cursor: DevicePoint,
@@ -171,6 +188,11 @@ impl ServoHost {
         chrome.engine = tabs.db.option("engine").unwrap_or(0).min(2) as usize;
         chrome.bookmarks = tabs.db.list(false)?;
         let delegate = Rc::new(Delegate {
+            redraw_pending: false.into(),
+            #[cfg(test)]
+            redraw_counts: Default::default(),
+            #[cfg(test)]
+            unbatched: std::env::var_os("WISP_TEST_UNBATCHED").is_some(),
             drm: tabs.drm.clone(),
             filter: tabs.filter.clone(),
             main_dirty: true.into(),
@@ -187,6 +209,27 @@ impl ServoHost {
         // Servo counts cache entries, not bytes. Allow tuning for image-heavy
         // sessions without silently persisting browsing data across launches.
         let prefs = libservo::Preferences::default();
+        // Servo de9da00 lacks complete incremental GC pre-barriers. Only
+        // tune heap growth; leave barriers, compaction and heap limits alone.
+        let prefs = if std::env::var("WISP_GC_GROWTH").as_deref() == Ok("balanced") {
+            libservo::Preferences {
+                js_mem_gc_low_frequency_heap_growth: 135,
+                js_mem_gc_high_frequency_heap_growth_min: 135,
+                js_mem_gc_high_frequency_heap_growth_max: 200,
+                ..prefs
+            }
+        } else {
+            prefs
+        };
+        #[cfg(test)]
+        let prefs = if std::env::var("WISP_TEST_9G").as_deref() == Ok("chunks") {
+            libservo::Preferences {
+                js_mem_gc_empty_chunk_count_min: 0,
+                ..prefs
+            }
+        } else {
+            prefs
+        };
         #[cfg(test)]
         let fallback = std::env::var_os("WISP_TEST_FALLBACK").is_some();
         #[cfg(not(test))]
@@ -203,6 +246,8 @@ impl ServoHost {
                 })
                 .unwrap_or_else(|| prefs.user_agent.clone()),
             dom_fontface_enabled: true,
+            // Servo also gates the secure-context CacheStorage API on this pref.
+            dom_serviceworker_enabled: true,
             // Prefer Servo's geometry and observer lifecycle in every realm.
             // Keep the previous script implementation for comparison tests.
             dom_intersection_observer_enabled: !fallback,
@@ -218,10 +263,43 @@ impl ServoHost {
                 == Ok("1"),
             ..prefs
         };
-        let builder = ServoBuilder::default().preferences(prefs);
+        let mut opts = libservo::Opts::default();
+        let mut profile_lock = None;
+        #[cfg(test)]
+        let profile = std::env::var_os("WISP_TEST_PROFILE_7B").map(std::path::PathBuf::from);
+        #[cfg(not(test))]
+        let profile = if cfg!(windows) {
+            Some(
+                dirs::data_local_dir()
+                    .ok_or("Missing local profile directory")?
+                    .join("Wisp")
+                    .join("Servo"),
+            )
+        } else {
+            None
+        };
+        if let Some(dir) = profile {
+            std::fs::create_dir_all(&dir)?;
+            let lock = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.join("profile.lock"))?;
+            lock.try_lock()
+                .map_err(|_| "Wisp 的網站資料夾已被其他執行個體使用")?;
+            profile_lock = Some(lock);
+            opts.storage_directory = Some(dir);
+        }
+        let builder = ServoBuilder::default().opts(opts).preferences(prefs);
         let servo = builder.event_loop_waker(Box::new(waker)).build();
         servo.set_delegate(delegate.clone());
         let site_content = Rc::new(libservo::UserContentManager::new(&servo));
+        site_content.add_script(Rc::new(include_str!("cache_read.js").into()));
+        #[cfg(test)]
+        if std::env::var_os("WISP_TEST_DAILY").is_some() {
+            site_content.add_script(Rc::new(include_str!("../../tests/daily_start.js").into()));
+        }
         #[cfg(test)]
         if std::env::var_os("WISP_TEST_SITE").is_some() {
             site_content.add_script(Rc::new(include_str!("../../tests/site_probe.js").into()));
@@ -263,11 +341,20 @@ impl ServoHost {
                 include_str!("../../tests/observer_fallback.js").into(),
             ));
         }
-        if enabled("svg") {
-            site_content.add_script(Rc::new(include_str!("svg_color.js").into()));
-        }
-        if enabled("containers") {
-            site_content.add_script(Rc::new(include_str!("media_containers.js").into()));
+        if enabled("svg") || enabled("containers") || enabled("responsive") {
+            let mut script = String::from("(() => {\n");
+            script.push_str(include_str!("document_changes.js"));
+            if enabled("responsive") {
+                script.push_str(include_str!("responsive.js"));
+            }
+            if enabled("svg") {
+                script.push_str(include_str!("svg_color.js"));
+            }
+            if enabled("containers") {
+                script.push_str(include_str!("media_containers.js"));
+            }
+            script.push_str("\n})();");
+            site_content.add_script(Rc::new(script.into()));
         }
         if enabled("animations") {
             // Keep the polyfill's timeline dormant until a page accesses
@@ -306,6 +393,10 @@ impl ServoHost {
         Ok(Self {
             native: None,
             mount_token: 0,
+            #[cfg(test)]
+            gpu_probe: None,
+            #[cfg(test)]
+            direct_copy: std::env::var("WISP_TEST_9E").as_deref() == Ok("direct"),
             secondary: None,
             capture_side: false,
             skip_release: false,
@@ -320,6 +411,7 @@ impl ServoHost {
             repaint: None,
             animation_due: None,
             occluded: false,
+            suspended: false,
             capture: None,
             shortcuts: HashSet::new(),
             view,
@@ -327,10 +419,17 @@ impl ServoHost {
             #[cfg(test)]
             page_paints: 0,
             #[cfg(test)]
+            wake_pumps: 0,
+            #[cfg(test)]
+            animation_fallbacks: 0,
+            #[cfg(test)]
+            ui_redraws: 0,
+            #[cfg(test)]
             pump_stats: Default::default(),
             #[cfg(test)]
             draw_stats: Default::default(),
             servo,
+            _profile_lock: profile_lock,
             context,
             window,
             cursor: DevicePoint::new(-1., -1.),
@@ -384,6 +483,10 @@ impl ServoHost {
     }
     pub fn focus(&mut self, focused: bool) {
         if !focused {
+            if self.chrome.managing_passwords() {
+                self.chrome.blur();
+                self.window.request_redraw();
+            }
             self.modifiers = ModifiersState::empty();
         }
         self.sync_focus(focused);
@@ -394,14 +497,61 @@ impl ServoHost {
         self.repaint = Some(self.repaint.map_or(when, |old| old.min(when)));
     }
 
+    fn sync_servo_visibility(&self) {
+        // The Servo return document under a native DRM controller stays hidden.
+        if !self.tabs.current().native() {
+            if self.suspended {
+                self.view.hide();
+            } else {
+                self.view.show();
+            }
+        }
+        if let Some(side) = &self.secondary {
+            if self.suspended {
+                side.view.hide();
+            } else {
+                side.view.show();
+            }
+        }
+    }
+
+    fn update_visibility(&mut self) {
+        // Windows may retain a nonzero client size when minimized. Loss of
+        // focus alone is not sufficient: both windows may still be on screen.
+        let suspended = !self.drawable || self.occluded || self.window.is_minimized() == Some(true);
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        self.animation_due = None;
+        self.sync_servo_visibility();
+        if self.native.is_some() {
+            self.sync_native();
+        }
+        if !suspended {
+            self.delegate.main_dirty.set(true);
+            self.delegate.side_dirty.set(true);
+            self.window.request_redraw();
+        }
+    }
+
     pub fn wait(&mut self) -> ControlFlow {
-        if !self.drawable || self.occluded {
+        #[cfg(windows)]
+        let copy_due = crate::browser::credentials::CopyLease::poll(&mut self.chrome.password_copy);
+        #[cfg(not(windows))]
+        let copy_due: Option<Instant> = None;
+        self.update_visibility();
+        if self.suspended {
             self.animation_due = None;
-            return ControlFlow::Wait;
+            return copy_due.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         }
         let now = Instant::now();
         let mut redraw = self.repaint.is_some_and(|t| t <= now);
         if redraw {
+            #[cfg(test)]
+            {
+                self.ui_redraws += 1;
+            }
             self.repaint = None;
         }
         // Servo's refresh driver normally wakes us on its own. Only step in
@@ -410,9 +560,13 @@ impl ServoHost {
         let active =
             (!self.tabs.current().native() && !self.tabs.current().home && self.view.animating())
                 || self.secondary.as_ref().is_some_and(|s| s.view.animating());
-        if active && self.window.is_minimized() != Some(true) {
+        if active {
             const GAP: std::time::Duration = std::time::Duration::from_millis(50);
             if *self.animation_due.get_or_insert(now + GAP) <= now {
+                #[cfg(test)]
+                {
+                    self.animation_fallbacks += 1;
+                }
                 self.animation_due = Some(now + GAP);
                 if self.view.animating() {
                     self.delegate.main_dirty.set(true);
@@ -432,23 +586,21 @@ impl ServoHost {
         self.repaint
             .into_iter()
             .chain(self.animation_due)
+            .chain(copy_due)
             .min()
             .map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
     }
 
     fn sync_viewport(&mut self) {
-        let next = self.chrome.layout.viewport(
-            self.context.size(),
-            self.window.scale_factor() as f32,
-            self.chrome.immersive,
-        );
+        let scale = self.window.scale_factor() as f32;
+        #[cfg(test)]
+        let scale = self.chrome.test_dpi.unwrap_or(scale);
+        let next = self
+            .chrome
+            .layout
+            .viewport(self.context.size(), scale, self.chrome.immersive);
         let next = if let Some(side) = &mut self.secondary {
-            let layout = PaneLayout::new(
-                next,
-                self.window.scale_factor() as f32,
-                side.ratio,
-                side.layout.peek,
-            );
+            let layout = PaneLayout::new(next, scale, side.ratio, side.layout.peek);
             if layout.right.size != side.layout.right.size {
                 self.delegate.side_dirty.set(true);
                 side.view.resize(layout.right.size);
@@ -500,7 +652,11 @@ impl ServoHost {
             .delegate(self.delegate.clone())
             .hidpi_scale_factor(Scale::new(scale))
             .build();
-        view.show();
+        if self.suspended {
+            view.hide();
+        } else {
+            view.show();
+        }
         self.delegate.secondary.set(Some(view.id()));
         self.delegate.side_dirty.set(true);
         self.secondary = Some(Secondary {
@@ -531,6 +687,9 @@ impl ServoHost {
             self.sync_native();
         } else {
             self.tabs.navigate(url);
+            if self.suspended {
+                self.view.hide();
+            }
             self.delegate.main_dirty.set(true);
             self.sync_focus(self.window.has_focus());
         }
@@ -568,8 +727,7 @@ impl ServoHost {
         if let Some(host) = &mut self.native {
             host.sync(
                 self.viewport,
-                self.drawable
-                    && !self.occluded
+                !self.suspended
                     && !self.chrome.modal()
                     && !self.chrome.editing
                     && !self.chrome.expanded,
@@ -594,6 +752,8 @@ impl ServoHost {
             }
             Event::Context(id, link, image)
                 if id == self.view.id()
+                    && !self.tabs.current().native()
+                    && !self.chrome.modal()
                     && self.secondary.as_ref().is_none_or(|s| !s.layout.peek) =>
             {
                 let scale = self.window.scale_factor() as f32;
@@ -601,7 +761,7 @@ impl ServoHost {
                 self.action(Action::WebMenu(at, link, image));
             }
             Event::Peek(id, url) => {
-                if self.view.id() == id && !self.chrome.modal() {
+                if self.view.id() == id && !self.tabs.current().native() && !self.chrome.modal() {
                     self.action(Action::Pane(url, true));
                 }
             }
@@ -647,7 +807,9 @@ impl ServoHost {
                 }
             }
             Event::Closed(v) => {
-                if let Some(i) = self.tabs.find(v) {
+                if let Some(i) = self.tabs.find(v)
+                    && !self.tabs.items[i].native()
+                {
                     return self.action(Action::CloseTab(self.tabs.items[i].id));
                 }
             }
@@ -689,6 +851,9 @@ impl ServoHost {
                 .build()
         });
         self.delegate.active.set(Some(self.view.id()));
+        if self.suspended {
+            self.view.hide();
+        }
         self.delegate.main_dirty.set(true);
         self.view
             .set_hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32));
@@ -724,6 +889,28 @@ impl ServoHost {
         id
     }
     fn action(&mut self, action: Action) -> bool {
+        // A web-initiated close can invalidate a queued menu command.
+        if let Action::Select(id)
+        | Action::CloseTab(id)
+        | Action::Pin(id)
+        | Action::CopyUrl(id)
+        | Action::Duplicate(id)
+        | Action::MoveSpace(id, _)
+        | Action::TabMenu(id, _)
+        | Action::NameFolder(id, ..) = &action
+            && !self.tabs.items.iter().any(|t| t.id == *id)
+        {
+            return false;
+        }
+        let closing = matches!(action, Action::Close)
+            || (matches!(action, Action::CloseTab(_)) && self.tabs.items.len() == 1);
+        if closing && self.tabs.downloads.active_count() > 0 {
+            self.chrome.act(Action::ConfirmExit, &self.view);
+            self.sync_native();
+            self.sync_focus(self.window.has_focus());
+            self.window.request_redraw();
+            return false;
+        }
         if self.chrome.modal() && !matches!(action, Action::Match(_)) {
             self.chrome.blur();
         }
@@ -854,6 +1041,24 @@ impl ServoHost {
                 self.tabs.db.set_option("engine", n as u64);
                 self.chrome.act(Action::Center, &self.view);
             }
+            Action::SiteData | Action::RemoveData(_) => {
+                let manager = self.servo.site_data_manager();
+                let types = libservo::StorageType::all();
+                if let Action::RemoveData(target) = action {
+                    let names = match target {
+                        Some(name) => vec![name],
+                        None => manager
+                            .site_data(types)
+                            .iter()
+                            .map(|site| site.name())
+                            .collect(),
+                    };
+                    let sites: Vec<_> = names.iter().map(String::as_str).collect();
+                    manager.clear_site_data(&sites, types);
+                }
+                self.chrome.act(Action::SiteData, &self.view);
+                self.chrome.site_data.sites = manager.site_data(types);
+            }
             Action::Clear(true) => {
                 if let Err(e) = self.tabs.db.clear_history() {
                     eprintln!("Clear history: {e}");
@@ -866,7 +1071,10 @@ impl ServoHost {
                 self.tabs.set_delay(n);
                 self.chrome.act(Action::Center, &self.view);
             }
-            Action::Close => return true,
+            Action::Close | Action::ExitNow => {
+                self.native = None;
+                return true;
+            }
             Action::New => {
                 self.open_tab(Url::parse("about:blank").unwrap(), true);
             }
@@ -920,15 +1128,15 @@ impl ServoHost {
                 if self.tabs.items.len() == 1 {
                     return true;
                 }
-                if self.tabs.active == id {
-                    let next = self.tabs.relative(1);
+                let successor = (self.tabs.active == id).then(|| self.tabs.relative(1));
+                self.tabs.remove(id);
+                if let Some(next) = successor {
                     if id == next {
                         self.open_tab(Url::parse("about:blank").unwrap(), true);
                     } else {
                         self.activate(next);
                     }
                 }
-                self.tabs.remove(id);
             }
             Action::Bookmark => {
                 let current = self.tabs.current();
@@ -1008,6 +1216,10 @@ impl ServoHost {
             self.sync_focus(self.window.has_focus());
             self.pump();
         }
+        #[cfg(test)]
+        if let Some(probe) = &mut self.gpu_probe {
+            probe.mark();
+        }
         // Each pane keeps its offscreen FBO until resize. Reuse its pixels on
         // chrome-only redraws, but always blit to the current window backbuffer.
         // Clear before paint so a reentrant frame notification isn't lost.
@@ -1027,8 +1239,20 @@ impl ServoHost {
             side.view.paint();
         }
         self.sync_native();
+        #[cfg(test)]
+        if let Some(probe) = &mut self.gpu_probe {
+            probe.mark();
+        }
         self.context.prepare_for_rendering();
-        if !self.tabs.current().native()
+        #[cfg(test)]
+        let copied = self.direct_copy
+            && !self.tabs.current().native()
+            && !self.tabs.current().home
+            && gpu_probe::direct(&self.content, prev);
+        #[cfg(not(test))]
+        let copied = false;
+        if !copied
+            && !self.tabs.current().native()
             && !self.tabs.current().home
             && let Some(blit) = self.content.render_to_parent_callback()
         {
@@ -1063,7 +1287,15 @@ impl ServoHost {
                 ),
             );
         }
+        #[cfg(test)]
+        if let Some(probe) = &mut self.gpu_probe {
+            probe.mark();
+        }
         self.chrome.gui.paint(&self.window);
+        #[cfg(test)]
+        if let Some(probe) = &mut self.gpu_probe {
+            probe.mark();
+        }
         // egui owns the native input method while the address editor is active.
         if self.chrome.editing || self.chrome.gui.egui_ctx.egui_wants_keyboard_input() {
             self.page_ime = false;
@@ -1107,7 +1339,7 @@ impl ServoHost {
     }
 
     fn draw(&mut self) -> bool {
-        if !self.drawable || self.occluded {
+        if self.suspended {
             return false;
         }
         #[cfg(test)]
@@ -1123,6 +1355,7 @@ impl ServoHost {
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
         self.drawable = size.width != 0 && size.height != 0;
+        self.update_visibility();
         if self.drawable {
             self.context.resize(size);
             self.sync_viewport();
@@ -1427,20 +1660,20 @@ impl ServoHost {
 
     pub fn handle(&mut self, event: &WindowEvent) -> bool {
         match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+            WindowEvent::CloseRequested => return self.action(Action::Close),
+            WindowEvent::Destroyed => {
                 self.native = None;
                 return true;
             }
-            WindowEvent::RedrawRequested => return self.draw(),
+            WindowEvent::RedrawRequested => {
+                // Clear before paint so notifications during composition
+                // can schedule the next frame, including after a resize.
+                self.delegate.redraw_pending.set(false);
+                return self.draw();
+            }
             WindowEvent::Occluded(hidden) => {
                 self.occluded = *hidden;
-                self.animation_due = None;
-                if !hidden {
-                    self.delegate.main_dirty.set(true);
-                    self.delegate.side_dirty.set(true);
-                    self.pump();
-                    self.window.request_redraw();
-                }
+                self.update_visibility();
             }
             WindowEvent::Focused(focused) => {
                 if !focused {

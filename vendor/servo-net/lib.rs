@@ -8,6 +8,8 @@ pub mod async_runtime;
 pub mod connector;
 pub mod cookie;
 pub mod cookie_storage;
+#[cfg(windows)]
+mod wisp_cookies;
 mod decoder;
 mod devtools;
 mod disk_cache;
@@ -17,7 +19,10 @@ mod hosts;
 pub mod hsts;
 pub mod http_cache;
 pub mod http_loader;
+#[cfg(feature = "wisp-network-metrics")]
+pub mod wisp_metrics;
 pub mod image_cache;
+mod conic_svg;
 pub mod local_directory_listing;
 pub mod protocols;
 pub mod request_interceptor;

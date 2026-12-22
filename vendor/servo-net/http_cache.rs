@@ -918,17 +918,17 @@ pub(crate) fn construct_response(
         return None;
     }
 
-    let mut candidates: Vec<_> = cache_result
+    let candidates = cache_result
         .iter()
-        .filter(|resource| resource.can_be_used_to_answer(request))
-        .collect();
+        .filter(|resource| resource.can_be_used_to_answer(request));
 
     // Support for range requests
     if let Some(range_spec) = request.headers.typed_get::<Range>() {
-        return handle_range_request(request, candidates.as_slice(), &range_spec, done_chan);
+        let candidates: Vec<_> = candidates.collect();
+        return handle_range_request(request, &candidates, &range_spec, done_chan);
     }
 
-    while let Some(cached_resource) = candidates.pop() {
+    for cached_resource in candidates.rev() {
         // Returning a response that can be constructed
         // TODO: select the most appropriate one, using a known mechanism from a selecting header field,
         // or using the Date header to return the most recent one.

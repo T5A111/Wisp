@@ -10,11 +10,17 @@ use url::Url;
 use winit::{event::WindowEvent, event_loop::ActiveEventLoop, window::Window};
 
 pub enum Action {
+    #[cfg(windows)]
+    Passwords,
+    SiteData,
+    RemoveData(Option<String>),
     WebMenu(Pos2, Option<Url>, Option<Url>),
     OpenUrl(Url),
     CopyLink(Url),
     Download(Url),
     Downloads,
+    ConfirmExit,
+    ExitNow,
     Spaces,
     Space(usize),
     MoveSpace(u64, usize),
@@ -64,6 +70,9 @@ pub enum Action {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Dialog {
+    ConfirmExit,
+    Passwords,
+    SiteData,
     Downloads,
     Web(Pos2),
     Spaces,
@@ -79,6 +88,13 @@ pub(super) enum Dialog {
 }
 
 pub struct Chrome {
+    #[cfg(test)]
+    pub test_dpi: Option<f32>,
+    #[cfg(windows)]
+    passwords: super::passwords::Passwords,
+    #[cfg(windows)]
+    pub password_copy: Option<crate::browser::credentials::CopyLease>,
+    pub site_data: super::tools::SitePanel,
     context_links: [Option<Url>; 2],
     pub find: super::tools::Find,
     pub engine: usize,
@@ -162,7 +178,14 @@ impl Chrome {
         }
         Self {
             gui,
+            #[cfg(test)]
+            test_dpi: None,
             context_links: [None, None],
+            #[cfg(windows)]
+            passwords: Default::default(),
+            #[cfg(windows)]
+            password_copy: None,
+            site_data: Default::default(),
             find: Default::default(),
             engine: 0,
             choice: 0,
@@ -189,6 +212,9 @@ impl Chrome {
             window.request_redraw();
         }
     }
+    pub fn managing_passwords(&self) -> bool {
+        self.dialog == Some(Dialog::Passwords)
+    }
     pub fn modal(&self) -> bool {
         self.dialog.is_some()
     }
@@ -214,8 +240,13 @@ impl Chrome {
         old != (self.expanded, self.reveal_top)
     }
     pub fn blur(&mut self) {
+        #[cfg(windows)]
+        if self.dialog == Some(Dialog::Passwords) {
+            self.passwords.close(&self.gui.egui_ctx);
+        }
         self.home.focus = false;
         self.context_links = [None, None];
+        self.site_data = Default::default();
         self.choice = 0;
         self.dialog = None;
         self.editing = false;
@@ -250,6 +281,10 @@ impl Chrome {
                 self.dialog = Some(Dialog::Find);
             }
             Action::Center => self.dialog = Some(Dialog::Center(false)),
+            #[cfg(windows)]
+            Action::Passwords => self.dialog = Some(Dialog::Passwords),
+            Action::SiteData => self.dialog = Some(Dialog::SiteData),
+            Action::RemoveData(_) => unreachable!("host site data"),
             Action::Clear(false) => self.dialog = Some(Dialog::Center(true)),
             Action::Match(_)
             | Action::Clear(true)
@@ -289,6 +324,8 @@ impl Chrome {
             }
             Action::History => self.dialog = Some(Dialog::History),
             Action::Downloads => self.dialog = Some(Dialog::Downloads),
+            Action::ConfirmExit => self.dialog = Some(Dialog::ConfirmExit),
+            Action::ExitNow => unreachable!("host exit"),
             Action::Download(_) => unreachable!("host download"),
             Action::TabMenu(id, at) => self.dialog = Some(Dialog::Tab(id, at)),
             Action::NameFolder(id, rename, name) => {
@@ -331,6 +368,8 @@ impl Chrome {
         pane: Option<(super::panes::PaneLayout, String)>,
     ) -> Option<Action> {
         let scale = window.scale_factor() as f32;
+        #[cfg(test)]
+        let scale = self.test_dpi.unwrap_or(scale);
         let page = viewport.logical(scale);
         let peek = pane.as_ref().is_some_and(|(v, _)| v.peek);
         let mut action = None;
@@ -921,8 +960,27 @@ impl Chrome {
                     },
                     rows,
                 );
-            } else if modal == Some(Dialog::Downloads) {
-                action = super::tools::downloads(root, &pal, tabs);
+            } else if modal == Some(Dialog::Passwords) {
+                #[cfg(windows)]
+                {
+                    let site = url
+                        .as_ref()
+                        .filter(|_| {
+                            !tabs.current().native()
+                                && !is_home
+                                && pane.is_none()
+                                && view.load_status() == libservo::LoadStatus::Complete
+                        })
+                        .and_then(crate::browser::credentials::Site::from_url);
+                    action = self
+                        .passwords
+                        .show(root, &pal, window, site, &mut self.password_copy);
+                }
+            } else if modal == Some(Dialog::SiteData) {
+                action = self.site_data.show(root, &pal);
+            } else if matches!(modal, Some(Dialog::Downloads | Dialog::ConfirmExit)) {
+                action =
+                    super::tools::downloads(root, &pal, tabs, modal == Some(Dialog::ConfirmExit));
             } else if let Some(Dialog::Center(confirm)) = modal {
                 action = super::tools::settings(root, &pal, tabs, self.engine, confirm);
             } else if modal == Some(Dialog::Find) {

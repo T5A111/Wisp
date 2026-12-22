@@ -154,6 +154,8 @@ pub(crate) struct ImageFragment {
     pub selected_style: SharedStyle,
     pub clip: PhysicalRect<Au>,
     pub image_key: Option<ImageKey>,
+    #[ignore_malloc_size_of = "Non-owning reference to the image cache"]
+    pub tracked_raster: Option<std::sync::Weak<pixels::RasterImage>>,
     pub showing_broken_image_icon: bool,
     pub url: Option<ServoUrl>,
     pub load_time: Option<CrossProcessInstant>,

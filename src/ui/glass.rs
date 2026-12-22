@@ -166,29 +166,39 @@ impl Palette {
             mesh.add_triangle(i, i + 1, i + 2);
             mesh.add_triangle(i + 2, i + 1, i + 3);
         }
-        p.add(mesh);
-        // Cover only the four corners of the page; the toolbar stays on the window framebuffer.
+        // Interpolate premultiplied alpha over one physical pixel around the
+        // arc. The opaque edge extends half a pixel onto the matching chrome.
+        let radius = 12_f32.min(page.width() * 0.5).min(page.height() * 0.5);
+        let half = (0.5 / ui.ctx().pixels_per_point()).min(radius);
+        let arc = std::array::from_fn::<_, 17, _>(|i| {
+            let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_2 / 16.).sin_cos();
+            vec2(cos, sin)
+        });
         for (corner, sx, sy) in [
             (page.left_top(), 1., 1.),
             (page.right_top(), -1., 1.),
             (page.left_bottom(), 1., -1.),
             (page.right_bottom(), -1., -1.),
         ] {
-            let color = self.start.lerp_to_gamma(self.end, corner.y / full.height());
-            let mut mask = egui::Mesh::default();
-            mask.colored_vertex(corner, color);
-            for i in 0..=12 {
-                let angle = i as f32 * std::f32::consts::FRAC_PI_2 / 12.;
-                mask.colored_vertex(
-                    corner + vec2(sx * (1. - angle.cos()), sy * (1. - angle.sin())) * 12.,
-                    color,
-                );
-                if i > 0 {
-                    mask.add_triangle(0, i, i + 1);
+            let tint = |v: Pos2| self.start.lerp_to_gamma(self.end, v.y / full.height());
+            let center = corner + vec2(sx, sy) * radius;
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(corner, tint(corner));
+            for direction in arc {
+                let normal = vec2(sx * direction.x, sy * direction.y);
+                let outer = center - normal * (radius + half);
+                let inner = center - normal * (radius - half);
+                let i = mesh.vertices.len() as u32;
+                mesh.colored_vertex(outer, tint(outer));
+                mesh.colored_vertex(inner, Color::TRANSPARENT);
+                if i > base + 1 {
+                    mesh.add_triangle(base, i - 2, i);
+                    mesh.add_triangle(i - 2, i - 1, i);
+                    mesh.add_triangle(i, i - 1, i + 1);
                 }
             }
-            p.add(mask);
         }
+        p.add(mesh);
         p.rect_stroke(page, 12, Stroke::new(1., self.hover), StrokeKind::Outside);
     }
 }

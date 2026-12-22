@@ -28,3 +28,7 @@ display_list/mod.rs. Round SVG texture dimensions after applying device scale
 without changing layout coordinates. Raster images still use their existing
 image keys. Verify upstream with tests/phase45d.html (WISP_TEST_DPI45) before
 removing this change.
+
+Phase 8E-3 in display_list/stacking_context.rs insets scrollport radii by
+the adjacent border widths to match the padding box. Check hidden and auto
+containers in tests/phase8e1.html with WISP_TEST_CORNERS before removing it.

@@ -122,7 +122,43 @@ pub(crate) enum LayoutImageCacheResult {
     LoadError,
 }
 
+#[derive(Default)]
+pub(crate) struct RasterWindows {
+    uses: HashMap<ImageKey, (std::sync::Weak<RasterImage>, Vec<(f32, f32)>)>,
+    last_y: Option<f32>,
+}
+
+impl RasterWindows {
+    pub fn record(&mut self, key: ImageKey, image: &std::sync::Weak<RasterImage>, top: f32, bottom: f32) {
+        self.uses.entry(key).or_insert_with(|| (image.clone(), Vec::new())).1.push((top, bottom));
+    }
+
+    pub fn update(&mut self, info: &paint_api::display_list::PaintDisplayListInfo) {
+        if self.uses.is_empty() { return; }
+        let root = webrender_api::ExternalScrollId(0, info.pipeline_id);
+        let y = info.scroll_tree.scroll_offset(root).unwrap_or_default().y;
+        let height = info.viewport_details.layout_size().height;
+        if height <= 0. || self.last_y.is_some_and(|old| (old-y).abs() < height / 8.) { return; }
+        self.last_y = Some(y);
+        for (weak, spans) in self.uses.values() {
+            let Some(image) = weak.upgrade() else { continue; };
+            // Keep the largest demand across all occurrences of the key.
+            // Preload one viewport ahead, evict beyond two to avoid thrashing.
+            let near = |margin: f32| spans.iter().any(|&(top,bottom)| {
+                bottom >= y - margin && top <= y + height + margin
+            });
+            if near(height) {
+                image.set_residency(true, false);
+            } else if !near(height * 2.) {
+                image.set_residency(false, false);
+            }
+        }
+    }
+}
+
 pub(crate) struct ImageResolver {
+    pub track_rasters: bool,
+    pub raster_windows: Mutex<RasterWindows>,
     /// The origin of the `Document` that this [`ImageResolver`] resolves images for.
     pub origin: ImmutableOrigin,
 
@@ -301,7 +337,10 @@ impl ImageResolver {
         node: Option<OpaqueNode>,
     ) -> Option<ImageKey> {
         match image {
-            CachedImage::Raster(raster_image) => raster_image.id,
+            CachedImage::Raster(raster_image) => {
+                raster_image.request_size(size);
+                raster_image.id
+            },
             CachedImage::Vector(vector_image) => node.and_then(|node| {
                 self.rasterize_vector_image(vector_image.id, size, node, vector_image.svg_id)
                     .and_then(|rasterized_image| rasterized_image.id)

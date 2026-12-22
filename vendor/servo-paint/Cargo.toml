@@ -1,0 +1,59 @@
+[package]
+name = "servo-paint"
+version = "0.9.0"
+authors = ["The Servo Project Developers"]
+license = "MPL-2.0"
+edition = "2024"
+publish = false
+rust-version = "1.88.0"
+repository = "https://github.com/servo/servo"
+description = "A component of the servo web-engine."
+
+[lib]
+name = "paint"
+path = "lib.rs"
+
+[features]
+default = []
+tracing = ["dep:tracing"]
+webgl = ["dep:webgl"]
+webgpu = ["dep:webgpu"]
+webxr = ["webgl", "dep:webxr", "dep:webxr-api"]
+
+[dependencies]
+bitflags = "2.11"
+crossbeam-channel = "0.5"
+dpi = "0.1"
+embedder_traits = { package = "servo-embedder-traits", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+euclid = "0.22"
+gleam = "0.15"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "rayon", "webp"] }
+log = "0.4.32"
+malloc_size_of = { package = "servo-malloc-size-of", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+media = { package = "servo-media-thread", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+paint_api = { package = "servo-paint-api", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+profile_traits = { package = "servo-profile-traits", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+rayon = "1"
+rustc-hash = "2.1.2"
+servo-allocator = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-base = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-canvas-traits = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-config = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-constellation-traits = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-geometry = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-tracing = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+smallvec = { version = "1.15", features = ["serde", "union"] }
+stylo_traits = { git = "https://github.com/servo/stylo", rev = "f8f9c17694db43ca9fa87c167ff2b0e482ddc846" }
+surfman = "0.14.0"
+timers = { package = "servo-timers", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+tracing = { version = "0.1.44", optional = true }
+webgl = { package = "servo-webgl", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", default-features = false , optional = true }
+webgpu = { package = "servo-webgpu", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" , optional = true }
+webrender = { version = "0.70.1", features = ["serde"] }
+webrender_api = "0.70"
+webxr = { package = "servo-webxr", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" , optional = true }
+webxr-api = { package = "servo-webxr-api", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" , optional = true }
+wr_malloc_size_of = "0.2.2"
+
+[dev-dependencies]
+surfman = "0.14.0"

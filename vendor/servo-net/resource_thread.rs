@@ -209,12 +209,13 @@ fn create_http_states(
     ignore_certificate_errors: bool,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
 ) -> (Arc<HttpState>, Arc<HttpState>) {
-    let auth_cache =
-        servo_base::read_json_from_file(&storage_directory, "auth_cache.json").unwrap_or_default();
+    let auth_cache = AuthCache::default();
     let hsts_list =
         servo_base::read_json_from_file(&storage_directory, "hsts_list.json").unwrap_or_default();
-    let cookie_jar = servo_base::read_json_from_file(&storage_directory, "cookie_jar.json")
-        .unwrap_or_else(|_| CookieStorage::new(150));
+    #[cfg(windows)]
+    let cookie_jar = crate::wisp_cookies::load(&storage_directory);
+    #[cfg(not(windows))]
+    let cookie_jar = CookieStorage::new(150);
 
     let override_manager = CertificateErrorOverrideManager::new();
     let http_state = HttpState {
@@ -334,7 +335,7 @@ impl ResourceChannelManager {
                                 assert_eq!(id, public_id);
                                 &public_http_state
                             };
-                            if !self.process_msg(msg, group, Arc::clone(&protocols)) {
+                            if !self.process_msg(msg, group, Arc::clone(&protocols), id == public_id) {
                                 return;
                             }
                         }
@@ -417,6 +418,7 @@ impl ResourceChannelManager {
         msg: CoreResourceMsg,
         http_state: &Arc<HttpState>,
         protocols: Arc<ProtocolRegistry>,
+        _public: bool,
     ) -> bool {
         match msg {
             CoreResourceMsg::Fetch(request_builder, channels) => match channels {
@@ -488,6 +490,10 @@ impl ResourceChannelManager {
                     .cookie_jar
                     .write()
                     .delete_cookies_for_sites(&sites);
+                #[cfg(windows)]
+                if _public {
+                    crate::wisp_cookies::save(&self.storage_directory, &http_state.cookie_jar.read());
+                }
                 let _ = sender.send(());
             },
             CoreResourceMsg::DeleteSessionCookies(sender) => {
@@ -629,6 +635,10 @@ impl ResourceChannelManager {
             },
             CoreResourceMsg::EmbedderClearCookies(operation_id) => {
                 http_state.cookie_jar.write().clear_storage(None);
+                #[cfg(windows)]
+                if _public {
+                    crate::wisp_cookies::save(&self.storage_directory, &http_state.cookie_jar.read());
+                }
                 http_state
                     .embedder_proxy
                     .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
@@ -705,14 +715,10 @@ impl ResourceChannelManager {
                 sender.send_or_ignore(total);
             },
             CoreResourceMsg::Exit(sender) => {
-                let auth_cache = http_state.auth_cache.read();
-                servo_base::write_json_to_file(
-                    &*auth_cache,
-                    &self.storage_directory,
-                    "auth_cache.json",
-                );
-                let jar = http_state.cookie_jar.read();
-                servo_base::write_json_to_file(&*jar, &self.storage_directory, "cookie_jar.json");
+                #[cfg(windows)]
+                if _public {
+                    crate::wisp_cookies::save(&self.storage_directory, &http_state.cookie_jar.read());
+                }
                 let hsts = http_state.hsts_list.read();
                 servo_base::write_json_to_file(&*hsts, &self.storage_directory, "hsts_list.json");
 

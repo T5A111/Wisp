@@ -137,22 +137,21 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         StyleAdjuster { style }
     }
 
-    // Reuse Servo's background tiler for a single solid-color PNG alpha mask.
+    // Reuse Servo's background tiler for a single solid-color image alpha mask.
     // No network URLs or author markup enter the generated SVG image.
     #[cfg(feature = "servo")]
-    fn adjust_wisp_png(&mut self, data: &str) {
+    fn adjust_wisp_image_mask(&mut self, data: &str) {
         use crate::url::ComputedUrl;
         use crate::values::computed::{BackgroundClip, Color, Image, MaskMode};
         use base64::{Engine, engine::general_purpose::STANDARD};
-        let Some(encoded) = data.strip_prefix("data:image/png;base64,") else {
+        if data.len() > 32768 || !data.starts_with("data:image/") {
             return;
-        };
+        }
         let svg = self.style.get_svg();
         let bg = self.style.get_background();
         if !matches!(&bg.background_image.0[..], [Image::None])
             || matches!(svg.mask_mode.0.first(), Some(MaskMode::Luminance))
             || !matches!(svg.mask_clip.0.first(), Some(BackgroundClip::BorderBox))
-            || encoded.len() > 32768
         {
             return;
         }
@@ -162,22 +161,50 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         if color.alpha <= 0. {
             return;
         }
-        let Ok(bytes) = STANDARD.decode(encoded) else {
+        let Ok(source) = data_url::DataUrl::process(data) else {
             return;
         };
-        if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        let Ok((bytes, None)) = source.decode_to_vec() else {
             return;
-        }
-        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        };
+        let (mime, w, h) = if source.mime_type().matches("image", "png") {
+            if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+                return;
+            }
+            ("png", u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
+                u32::from_be_bytes(bytes[20..24].try_into().unwrap()))
+        } else if source.mime_type().matches("image", "svg+xml") {
+            let Ok(xml) = std::str::from_utf8(&bytes) else { return };
+            let options = roxmltree::ParsingOptions { nodes_limit: 1024, ..Default::default() };
+            let Ok(doc) = roxmltree::Document::parse_with_options(xml, options) else { return };
+            let root = doc.root_element();
+            if !root.has_tag_name("svg") { return }
+            let length = |s: &str| s.strip_suffix("px").unwrap_or(s).parse::<u32>().ok();
+            let (w, h) = match (root.attribute("width"), root.attribute("height")) {
+                (Some(w), Some(h)) => (length(w), length(h)),
+                (None, None) => {
+                    let mut fields = root.attribute("viewBox").unwrap_or_default()
+                        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                        .filter(|s| !s.is_empty());
+                    (fields.nth(2).and_then(length), fields.next().and_then(length))
+                },
+                _ => return,
+            };
+            let (Some(w), Some(h)) = (w, h) else { return };
+            ("svg+xml", w, h)
+        } else {
+            return;
+        };
         if !(1..=512).contains(&w) || !(1..=512).contains(&h) {
             return;
         }
         let c = color.into_srgb_legacy().components;
         let channel = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
         let (r, g, b, a) = (channel(c.0), channel(c.1), channel(c.2), color.alpha);
+        // Embed only re-encoded bytes. Never splice CSS strings into XML.
+        let encoded = STANDARD.encode(bytes);
         let tile = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none"><defs><mask id="m" mask-type="alpha"><image width="{w}" height="{h}" xlink:href="data:image/png;base64,{encoded}"/></mask></defs><rect width="{w}" height="{h}" fill="rgb({r},{g},{b})" fill-opacity="{a}" mask="url(#m)"/></svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none"><defs><mask id="m" mask-type="alpha"><image width="{w}" height="{h}" xlink:href="data:image/{mime};base64,{encoded}"/></mask></defs><rect width="{w}" height="{h}" fill="rgb({r},{g},{b})" fill-opacity="{a}" mask="url(#m)"/></svg>"##
         );
         let Ok(url) = ::url::Url::parse(&format!(
             "data:image/svg+xml;base64,{}",
@@ -219,7 +246,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         let svg = self.style.get_svg();
         if let [Image::Url(crate::url::ComputedUrl::Valid(url))] = &svg.mask_image.0[..] {
             let url = url.clone();
-            self.adjust_wisp_png(url.as_str());
+            self.adjust_wisp_image_mask(url.as_str());
             return;
         }
         let [Image::Gradient(g)] = &svg.mask_image.0[..] else {

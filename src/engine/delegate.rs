@@ -62,6 +62,11 @@ impl EventLoopWaker for Waker {
 }
 
 pub struct Delegate {
+    pub redraw_pending: Cell<bool>,
+    #[cfg(test)]
+    pub redraw_counts: Cell<(u64, u64)>,
+    #[cfg(test)]
+    pub unbatched: bool,
     pub main_dirty: Cell<bool>,
     pub side_dirty: Cell<bool>,
     pub secondary: Cell<Option<WebViewId>>,
@@ -238,7 +243,17 @@ impl WebViewDelegate for Delegate {
         } else {
             return;
         }
-        if let Some(window) = self.window.upgrade() {
+        // Both panes share one window. Keep both dirty flags, but ask winit
+        // only once until it delivers RedrawRequested. Never suppress Wake.
+        let pending = self.redraw_pending.replace(true);
+        #[cfg(test)]
+        let pending = {
+            let (calls, duplicates) = self.redraw_counts.get();
+            self.redraw_counts
+                .set((calls + 1, duplicates + u64::from(pending)));
+            pending && !self.unbatched
+        };
+        if !pending && let Some(window) = self.window.upgrade() {
             window.request_redraw();
         }
     }

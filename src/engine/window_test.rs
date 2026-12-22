@@ -1,11 +1,55 @@
 use super::*;
+#[path = "corner_probe.rs"]
+mod corners;
 use crate::App;
 use crate::engine::delegate::Event;
+use corners::corner_probe;
 use libservo::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
 use std::time::{Duration, Instant};
 use winit::event_loop::EventLoop;
 use winit::platform::pump_events::EventLoopExtPumpEvents;
 use winit::platform::windows::EventLoopBuilderExtWindows;
+
+#[path = "../../vendor/servo-media-gstreamer/input_blocks.rs"]
+mod input_blocks;
+
+#[test]
+fn media_input_blocks() {
+    gstreamer::init().unwrap();
+    for (length, capacity) in [
+        (0usize, 0),
+        (1, 1),
+        (4096, 4096),
+        (8193, 8193),
+        (65536, 65536),
+        (65537, 65537),
+        (4096, 32768),
+    ] {
+        let mut data = Vec::with_capacity(capacity);
+        data.extend((0..length).map(|i| (i % 251) as u8));
+        let base = data.as_ptr() as usize;
+        let buffers: Vec<_> = input_blocks::split(data)
+            .map(|(offset, block)| (offset, gstreamer::Buffer::from_slice(block)))
+            .collect();
+        assert_eq!(buffers.len(), length.div_ceil(4096));
+        // Consume backwards after the input and iterator are gone, just as
+        // downstream buffers can outlive a seek and be released out of order.
+        for (index, (offset, buffer)) in buffers.into_iter().enumerate().rev() {
+            let map = buffer.map_readable().unwrap();
+            assert_eq!(offset, index * 4096);
+            assert_eq!(map.len(), (length - offset).min(4096));
+            assert!(
+                map.iter()
+                    .enumerate()
+                    .all(|(i, &b)| b == ((offset + i) % 251) as u8)
+            );
+            assert_eq!(
+                map.as_ptr() as usize == base + offset,
+                capacity <= 65536 && capacity <= 2 * length.max(4096)
+            );
+        }
+    }
+}
 
 #[cfg(all(
     target_os = "windows",
@@ -14,6 +58,83 @@ use winit::platform::windows::EventLoopBuilderExtWindows;
 ))]
 #[path = "video_interop.rs"]
 mod video_interop;
+
+#[test]
+#[ignore = "Phase 11A public site desktop probe"]
+fn daily_site_11a() {
+    let id = std::env::var("WISP_TEST_DAILY").unwrap();
+    assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    assert!(std::env::var_os("WISP_TEST_PROFILE_7B").is_none());
+    let url = include_str!("../../tests/daily11a.tsv")
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find(|(key, _)| *key == id)
+        .unwrap()
+        .1
+        .split('\t')
+        .next()
+        .unwrap();
+    let mut events = EventLoop::<Event>::with_user_event()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let mut app = App {
+        url: Url::parse(url).unwrap(),
+        waker: Waker::new(events.create_proxy()),
+        host: None,
+        error: None,
+    };
+    let late = std::env::var_os("WISP_TEST_DAILY_LATE").is_some();
+    let seconds = if late { 18 } else { 8 };
+    let suffix = if late { "-late" } else { "" };
+    let start = Instant::now();
+    pump_until(&mut events, &mut app, "public page", |_| {
+        start.elapsed() >= Duration::from_secs(seconds)
+    });
+    capture_overlay(app.host.as_mut().unwrap(), &format!("daily-{id}{suffix}"));
+    let view = &app.host.as_ref().unwrap().view;
+    println!("At capture: {:?}", view.load_status());
+    let result = Rc::new(std::cell::RefCell::new(None));
+    let signal = result.clone();
+    view.evaluate_javascript(include_str!("../../tests/daily11a.js"), move |v| {
+        signal.replace(Some(match v {
+            Ok(libservo::JSValue::String(raw)) => {
+                serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| e.to_string())
+            }
+            other => Err(format!("DOM sample failed: {other:?}")),
+        }));
+    });
+    pump_until(&mut events, &mut app, "DOM sample", |_| {
+        result.borrow().is_some()
+    });
+    let page = result.take().unwrap().unwrap();
+    let wait = Instant::now();
+    pump_until(&mut events, &mut app, "scroll", |_| {
+        wait.elapsed() >= Duration::from_millis(600)
+    });
+    let y = Rc::new(std::cell::Cell::new(None));
+    let signal = y.clone();
+    app.host
+        .as_ref()
+        .unwrap()
+        .view
+        .evaluate_javascript("String(scrollY)", move |v| {
+            signal.set(Some(match v {
+                Ok(libservo::JSValue::String(raw)) => raw.parse::<f64>().ok(),
+                _ => None,
+            }));
+        });
+    pump_until(&mut events, &mut app, "scroll sample", |_| {
+        y.get().is_some()
+    });
+    println!(
+        "Daily {}",
+        serde_json::json!({
+            "id":id, "seconds":seconds, "page":page, "after":y.get().flatten().expect("scroll sample failed"),
+            "rssMiB":process_counters()[0]/1048576
+        })
+    );
+}
 
 fn capture_overlay(host: &mut ServoHost, name: &str) {
     host.draw();
@@ -132,8 +253,49 @@ fn video_d3d11_wgl() {
 }
 
 #[test]
+#[ignore = "requires Windows desktop, exercises three separate Servo lifetimes"]
+fn profile_roundtrip_7b() {
+    let profile = tempfile::tempdir().unwrap();
+    for stage in ["seed", "clear", "verify"] {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["render_scroll_resize", "--ignored", "--nocapture"])
+            .env("WISP_TEST_PROFILE_7B", profile.path())
+            .env("WISP_TEST_STAGE_7B", stage)
+            .status()
+            .unwrap();
+        assert!(result.success(), "{stage}");
+        let bytes = std::fs::read(profile.path().join("cookies.v1.dpapi")).unwrap();
+        assert!(
+            !bytes
+                .windows(b"synthetic-secret".len())
+                .any(|w| w == b"synthetic-secret")
+        );
+        assert!(!profile.path().join("cookie_jar.json").exists());
+    }
+}
+
+#[test]
 #[ignore = "requires a Windows desktop and an OpenGL driver"]
 fn render_scroll_resize() {
+    if let Ok(expected) = std::env::var("WISP_TEST_10D") {
+        let allocator = if cfg!(feature = "allocator-mimalloc") {
+            "mimalloc"
+        } else {
+            "system"
+        };
+        assert_eq!(expected, allocator, "wrong allocator test binary");
+        println!("10D allocator={allocator}");
+        #[cfg(feature = "allocator-mimalloc")]
+        {
+            #[repr(align(256))]
+            struct Aligned([u8; 256]);
+            let value = Box::new(Aligned([0; 256]));
+            // SAFETY: the boxed object is live and its first byte is the
+            // allocation base returned by the selected Rust global allocator.
+            let size = unsafe { servo_allocator::usable_size(value.0.as_ptr().cast()) };
+            assert!(size >= 256);
+        }
+    }
     let mut events = EventLoop::<Event>::with_user_event()
         .with_any_thread(true)
         .build()
@@ -151,8 +313,328 @@ fn render_scroll_resize() {
         host: None,
         error: None,
     };
+    let long_page = std::env::var_os("WISP_TEST_10B").is_some();
+    if long_page || std::env::var_os("WISP_TEST_10A").is_some() {
+        let single = long_page || std::env::var("WISP_TEST_10A").as_deref() == Ok("single");
+        let fixture: &[u8] = if single {
+            include_bytes!("../../tests/phase10a2.html")
+        } else {
+            include_bytes!("../../tests/phase10a.html")
+        };
+        let data = url::form_urlencoded::byte_serialize(fixture)
+            .collect::<String>()
+            .replace('+', "%20");
+        let control = std::env::var("WISP_TEST_SKIP_SCRIPT").as_deref() == Ok("responsive");
+        let mode = if long_page {
+            "scroll"
+        } else if control {
+            "control"
+        } else {
+            "auto"
+        };
+        app.url = Url::parse(&format!("data:text/html;charset=utf-8,{data}#{mode}")).unwrap();
+        pump_until(&mut events, &mut app, "thumbnail", |h| {
+            h.view
+                .page_title()
+                .is_some_and(|s| s == "thumbnail" || s.starts_with("10A "))
+        });
+        if long_page {
+            for (label, offset) in [("start", 0), ("far", 4096), ("back", 0)] {
+                app.host.as_ref().unwrap().view.evaluate_javascript(
+                    format!("scrollTo(0,{offset});setTimeout(()=>document.title='at'+scrollY,350)"),
+                    |_| {},
+                );
+                let title = format!("at{offset}");
+                pump_until(&mut events, &mut app, label, |h| {
+                    h.view.page_title().as_deref() == Some(&title)
+                });
+                let h = app.host.as_mut().unwrap();
+                capture_overlay(h, "raster10b");
+                let img = image::open("target/raster10b.png").unwrap().to_rgb8();
+                let p = h.viewport;
+                let scale = h.window.scale_factor();
+                let y = p.y + (100. * scale) as u32;
+                let line = (0..(80. * scale) as u32)
+                    .map(|x| img.get_pixel(p.x + (100. * scale) as u32 + x, y).0[0])
+                    .collect::<Vec<_>>();
+                let contrast = line.iter().max().unwrap() - line.iter().min().unwrap();
+                println!("10B {label} contrast={contrast}");
+                assert!(contrast > 100);
+                memory_sample(&mut events, &mut app, label);
+            }
+            return;
+        }
+        memory_sample(&mut events, &mut app, "thumbnail");
+        app.host
+            .as_ref()
+            .unwrap()
+            .view
+            .evaluate_javascript("window.enlarge()", |_| {});
+        pump_until(&mut events, &mut app, "responsive", |h| {
+            h.view.page_title().is_some_and(|s| s.starts_with("10A "))
+        });
+        let title = app.host.as_ref().unwrap().view.page_title().unwrap();
+        println!("{title}");
+        assert!(title.starts_with("10A ok"), "{title}");
+        if single {
+            let h = app.host.as_mut().unwrap();
+            capture_overlay(h, "raster10a2");
+            let img = image::open("target/raster10a2.png").unwrap().to_rgb8();
+            let p = h.viewport;
+            let scale = h.window.scale_factor();
+            let y = p.y + (100. * scale) as u32;
+            let line = (0..(80. * scale) as u32)
+                .map(|x| img.get_pixel(p.x + (100. * scale) as u32 + x, y).0[0])
+                .collect::<Vec<_>>();
+            let contrast = line.iter().max().unwrap() - line.iter().min().unwrap();
+            println!("10A contrast={contrast} scale={scale}");
+            assert!(contrast > 100, "full resolution stripes missing");
+            memory_sample(&mut events, &mut app, "enlarged");
+        }
+        return;
+    }
+    if std::env::var_os("WISP_TEST_10E").is_some() {
+        let profile = std::env::var("WISP_GC_GROWTH").unwrap_or_default();
+        assert!(matches!(profile.as_str(), "default" | "balanced"));
+        app.url = Url::parse("about:blank").unwrap();
+        pump_until(&mut events, &mut app, "blank", |h| {
+            h.view.load_status() == libservo::LoadStatus::Complete
+        });
+        let data =
+            url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase10e.html"))
+                .collect::<String>()
+                .replace('+', "%20");
+        let url = Url::parse(&format!("data:text/html;charset=utf-8,{data}")).unwrap();
+        let id = app.host.as_mut().unwrap().open_tab(url, false);
+        pump_until(&mut events, &mut app, "JS churn", |h| {
+            h.view.page_title().is_some_and(|s| s.starts_with("10E "))
+        });
+        let title = app.host.as_ref().unwrap().view.page_title().unwrap();
+        assert!(title.starts_with("10E 300 "), "{title}");
+        println!("{title} profile={profile}");
+        memory_sample(&mut events, &mut app, "retained");
+        app.host
+            .as_ref()
+            .unwrap()
+            .view
+            .evaluate_javascript("dropObjects()", |_| {});
+        pump_until(&mut events, &mut app, "JS idle", |h| {
+            h.view.page_title().as_deref() == Some("idle")
+        });
+        memory_sample(&mut events, &mut app, "idle");
+        let host = app.host.as_mut().unwrap();
+        assert!(!host.action(Action::CloseTab(id)));
+        let start = Instant::now();
+        pump_until(&mut events, &mut app, "closed", |h| {
+            live(h) == 1 && start.elapsed() >= Duration::from_secs(2)
+        });
+        memory_sample(&mut events, &mut app, "closed");
+        return;
+    }
+    if let Ok(mode) = std::env::var("WISP_TEST_9G") {
+        assert!(matches!(mode.as_str(), "control" | "index" | "chunks"));
+        net::wisp_metrics::BYPASS_REUSE
+            .store(mode == "control", std::sync::atomic::Ordering::Relaxed);
+        reclamation_9g(&mut events, &mut app);
+        return;
+    }
+    if std::env::var_os("WISP_TEST_9D").is_some() {
+        visibility_9d(&mut events, &mut app);
+        return;
+    }
+    if let Ok(mode) = std::env::var("WISP_TEST_9A") {
+        assert!(matches!(
+            mode.as_str(),
+            "blank" | "static" | "images" | "motion" | "mixed" | "scroll"
+        ));
+        let data = url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase9a.html"))
+            .collect::<String>()
+            .replace('+', "%20");
+        app.url = Url::parse(&format!("data:text/html;charset=utf-8,{data}#{mode}")).unwrap();
+        let title = format!("P9-{mode}-");
+        pump_until(&mut events, &mut app, "ready", |h| {
+            h.view.page_title().is_some_and(|s| s.starts_with(&title))
+        });
+        let warm = Instant::now();
+        pump_until(&mut events, &mut app, "warm", |_| {
+            warm.elapsed() >= Duration::from_secs(3)
+        });
+        let h = app.host.as_mut().unwrap();
+        assert!(h.drawable && !h.occluded && h.window.is_minimized() != Some(true));
+        h.draw_stats.take();
+        h.pump_stats.take();
+        h.page_paints = 0;
+        h.wake_pumps = 0;
+        h.animation_fallbacks = 0;
+        h.ui_redraws = 0;
+        h.delegate.redraw_counts.take();
+        if std::env::var_os("WISP_TEST_9E").is_some() {
+            h.gpu_probe = gpu_probe::Probe::new(h.context.glow_gl_api());
+        }
+        let start = Instant::now();
+        pump_until(&mut events, &mut app, "sampling", |_| {
+            start.elapsed() >= Duration::from_secs(8)
+        });
+        let secs = start.elapsed().as_secs_f64();
+        if let Some(probe) = app.host.as_mut().unwrap().gpu_probe.take() {
+            probe.report();
+        }
+        let h = app.host.as_ref().unwrap();
+        assert!(h.drawable && !h.occluded && h.window.is_minimized() != Some(true));
+        let draws = h.draw_stats.get();
+        let pumps = h.pump_stats.get();
+        let done = Rc::new(std::cell::Cell::new(false));
+        let signal = done.clone();
+        let paints = h.page_paints;
+        if std::env::var_os("WISP_TEST_9F").is_some() {
+            use std::sync::atomic::Ordering::Relaxed;
+            println!(
+                "9F reused={} merged={}",
+                net::wisp_metrics::REUSED.load(Relaxed),
+                net::wisp_metrics::MERGED.load(Relaxed)
+            );
+        }
+        let (notifications, duplicates) = h.delegate.redraw_counts.get();
+        let scheduling = serde_json::json!({
+            "wakePumps": h.wake_pumps, "animationFallbacks": h.animation_fallbacks,
+            "uiRedraws": h.ui_redraws, "frameNotifications": notifications,
+            "duplicateRequests": duplicates, "batched": !h.delegate.unbatched
+        });
+        h.view.evaluate_javascript("sample9()", move |v| {
+            let Ok(libservo::JSValue::String(raw)) = v else {
+                panic!("missing page metrics")
+            };
+            let page: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let report = serde_json::json!({
+                "scene": mode, "seconds": secs, "draws": draws.calls, "paints": paints,
+                "pumps": pumps.calls, "drawUs": draws.total_us, "pumpUs": pumps.total_us,
+                "slowDraws": draws.over_50ms, "page": page, "scheduling": scheduling
+            });
+            println!("Phase9 {report}");
+            signal.set(true);
+        });
+        pump_until(&mut events, &mut app, "report", |_| done.get());
+        if std::env::var_os("WISP_TEST_10C").is_some() {
+            memory_sample(&mut events, &mut app, "atlas");
+        }
+        return;
+    }
+    if let Ok(stage) = std::env::var("WISP_TEST_STAGE_7B") {
+        pump_until(&mut events, &mut app, "profile", |h| {
+            h.view.load_status() == libservo::LoadStatus::Complete
+        });
+        let host = app.host.as_mut().unwrap();
+        let url = Url::parse("https://example.org/").unwrap();
+        let manager = host.servo.site_data_manager();
+        let cookies = manager.cookies_for_url(url.clone(), libservo::CookieSource::HTTP);
+        match stage.as_str() {
+            "seed" => {
+                assert!(cookies.is_empty());
+                for raw in [
+                    "saved=synthetic-secret; Secure; HttpOnly; Path=/; Max-Age=3600",
+                    "session=temporary; Path=/",
+                    "expired=old; Max-Age=0; Path=/",
+                ] {
+                    manager.set_cookie_for_url(
+                        url.clone(),
+                        cookie::Cookie::parse(raw).unwrap(),
+                        None,
+                    );
+                }
+                assert_eq!(
+                    manager
+                        .cookies_for_url(url, libservo::CookieSource::HTTP)
+                        .len(),
+                    2
+                );
+            }
+            "clear" => {
+                assert_eq!(cookies.len(), 1);
+                assert_eq!(cookies[0].name(), "saved");
+                assert!(
+                    manager
+                        .cookies_for_url(url, libservo::CookieSource::NonHTTP)
+                        .is_empty()
+                );
+                host.action(Action::RemoveData(Some("example.org".into())));
+                assert!(host.chrome.site_data.sites.is_empty());
+            }
+            "verify" => assert!(cookies.is_empty()),
+            _ => panic!("unknown profile test stage"),
+        }
+        return;
+    }
     if std::env::var_os("WISP_TEST_MEMORY46").is_some() {
         memory_lifecycle(&mut events, &mut app);
+        return;
+    }
+    if std::env::var_os("WISP_TEST_CORNERS").is_some() {
+        let data =
+            url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase8e1.html"))
+                .collect::<String>()
+                .replace('+', "%20");
+        app.url = Url::parse(&format!("data:text/html,{data}")).unwrap();
+        pump_until(&mut events, &mut app, "corners", |h| {
+            h.view
+                .page_title()
+                .is_some_and(|s| s.starts_with("Corners "))
+        });
+        let extended = std::env::var_os("WISP_TEST_DPI8E").is_some();
+        let h = app.host.as_mut().unwrap();
+        let native = h.window.scale_factor() as f32;
+        let mut cases = vec![
+            (native, 1., 1.),
+            (native, 1.25, 1.),
+            (native, 1.5, 1.),
+            (native, 2., 1.),
+        ];
+        if extended {
+            let _ = h
+                .window
+                .request_inner_size(winit::dpi::PhysicalSize::new(1440, 900));
+            cases = vec![
+                (1., 1., 1.),
+                (1.25, 1.25, 1.),
+                (1.5, 1.5, 1.),
+                (2., 2., 1.),
+                (1., 1., 1.25),
+                (1., 1., 1.5),
+                (1., 1., 2.),
+                (1., 1., 1.),
+            ];
+        }
+        for (dpi, hidpi, zoom) in cases {
+            let h = app.host.as_mut().unwrap();
+            if extended {
+                h.chrome.test_dpi = Some(dpi);
+                h.chrome.gui.egui_ctx.set_zoom_factor(dpi / native);
+                h.sync_viewport();
+                h.view.set_page_zoom(zoom);
+            }
+            h.view.set_hidpi_scale_factor(Scale::new(hidpi));
+            let scale = hidpi * zoom;
+            h.window.request_redraw();
+            let title = format!("Corners {scale}");
+            let start = Instant::now();
+            pump_until(&mut events, &mut app, &title, |h| {
+                (extended || h.view.page_title().as_deref() == Some(title.as_str()))
+                    && start.elapsed() > Duration::from_millis(400)
+            });
+            let h = app.host.as_mut().unwrap();
+            if extended {
+                println!(
+                    "DPI shell={dpi} servo={hidpi} zoom={} title={:?}",
+                    h.view.page_zoom(),
+                    h.view.page_title()
+                );
+                assert!((h.chrome.gui.egui_ctx.pixels_per_point() - dpi).abs() < 0.01);
+                assert!((h.view.page_zoom() - zoom).abs() < 0.01);
+            }
+            corner_probe(h, scale);
+            if extended {
+                corners::benchmark(h);
+            }
+        }
         return;
     }
     if std::env::var_os("WISP_TEST_DPI45").is_some() {
@@ -287,6 +769,7 @@ fn render_scroll_resize() {
             "1111122200",
             "1110000111",
             "1111100000",
+            "0101010101",
         ]
         .iter()
         .enumerate()
@@ -719,6 +1202,7 @@ fn render_scroll_resize() {
         let start = Instant::now();
         let mut last_status = None;
         let mut next_sample = 2;
+        net::wisp_metrics::start();
         pump_until(&mut events, &mut app, "site startup", |_| true);
         let window = &app.host.as_ref().unwrap().window;
         if window.is_minimized() == Some(true) {
@@ -731,6 +1215,7 @@ fn render_scroll_resize() {
         };
         let _ = window.request_inner_size(size);
         let top_sample = std::env::var_os("WISP_TEST_TOP").is_some();
+        let logos = std::env::var_os("WISP_TEST_LOGOS").is_some();
         let mut positioned = None;
         pump_until(&mut events, &mut app, "site", |h| {
             if site == "github" && start.elapsed().as_secs() >= next_sample {
@@ -749,20 +1234,28 @@ fn render_scroll_resize() {
             }
             // A separate, opt-in top-of-page capture for the heading check.
             // Keep the ordinary 15s performance run free of scripted scrolls.
-            if top_sample && start.elapsed() >= Duration::from_secs(5) {
+            if (top_sample || logos) && start.elapsed() >= Duration::from_secs(5) {
                 if positioned.is_none() {
                     if h.viewport.size.height <= 250 || h.window.is_minimized() == Some(true) {
                         h.window.set_minimized(false);
                         let _ = h.window.request_inner_size(size);
                     }
-                    h.view.evaluate_javascript("scrollTo(0,0)", |_| {});
+                    let position = if logos && site == "github" {
+                        "document.querySelector('span[aria-label=Figma]')?.scrollIntoView({block:'center'})"
+                    } else {
+                        "scrollTo(0,0)"
+                    };
+                    h.view.evaluate_javascript(position, |_| {});
                     positioned = Some(Instant::now());
                 }
-                return positioned.is_some_and(|t| t.elapsed() >= Duration::from_millis(800))
+                let settle = if logos { 4000 } else { 800 };
+                return positioned.is_some_and(|t| t.elapsed() >= Duration::from_millis(settle))
                     && h.viewport.size.height > 250;
             }
             start.elapsed() > Duration::from_secs(15)
         });
+        let network = net::wisp_metrics::finish();
+        println!("Network8B {network}");
         rss("site sample");
         let h = app.host.as_mut().unwrap();
         println!(
@@ -775,9 +1268,14 @@ fn render_scroll_resize() {
         println!("Site origin {} {}", h.viewport.x, h.viewport.y);
         assert!(h.viewport.size.height > 250, "site viewport minimized");
         h.view
-            .evaluate_javascript("window.__wispSiteReport?.()", |v| {
+            .evaluate_javascript("window.__wispSiteReport?.()", move |v| {
                 if let Ok(libservo::JSValue::String(json)) = v {
-                    println!("Metrics {json}");
+                    if let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(&json) {
+                        fields.insert("httpCache".into(), network);
+                        println!("Metrics {}", serde_json::Value::Object(fields));
+                    } else {
+                        println!("Invalid site metrics");
+                    }
                 } else {
                     println!("Missing site metrics {v:?}");
                 }
@@ -803,7 +1301,9 @@ fn render_scroll_resize() {
                 typeof Element.prototype.animate, CSS.supports('mask-image','linear-gradient(black,transparent)')];
         })()"#,move|v|{println!("Observer, native lazy, images, decoded, heading, hidden, SVG, thumbnails, currentSrc, data-src, onscreen SVG, with paths, samples, animate, mask: {v:?}");sink.set(true)});
         pump_until(&mut events, &mut app, "diagnostics", |_| done.get());
-        let mode = if std::env::var_os("WISP_TEST_SITE_OBSERVER").is_some() {
+        let mode = if logos {
+            "logos"
+        } else if std::env::var_os("WISP_TEST_SITE_OBSERVER").is_some() {
             "after"
         } else {
             "before"
@@ -1148,6 +1648,116 @@ fn render_scroll_resize() {
     drop(app);
 }
 
+fn visibility_9d(events: &mut EventLoop<Event>, app: &mut App) {
+    fn wait(events: &mut EventLoop<Event>, app: &mut App, ms: u64) {
+        let start = Instant::now();
+        pump_until(events, app, "visibility", |_| {
+            start.elapsed() >= Duration::from_millis(ms)
+        });
+    }
+    fn frames(events: &mut EventLoop<Event>, app: &mut App, view: &WebView) -> u64 {
+        let result = Rc::new(std::cell::Cell::new(None));
+        let value = result.clone();
+        view.evaluate_javascript("sample9()", move |v| {
+            let Ok(libservo::JSValue::String(raw)) = v else {
+                panic!("missing frame count")
+            };
+            let page: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            value.set(page["frames"].as_u64());
+        });
+        pump_until(events, app, "frame count", |_| result.get().is_some());
+        result.get().unwrap()
+    }
+    let data = url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase9a.html"))
+        .collect::<String>()
+        .replace('+', "%20");
+    app.url = Url::parse(&format!("data:text/html;charset=utf-8,{data}#motion")).unwrap();
+    let ready = |v: &WebView| v.page_title().is_some_and(|s| s.starts_with("P9-motion"));
+    pump_until(events, app, "main", |h| ready(&h.view));
+    let h = app.host.as_mut().unwrap();
+    let id = h.tabs.active;
+    let main = h.view.clone();
+    h.pane(app.url.clone(), false);
+    let side = h.secondary.as_ref().unwrap().view.clone();
+    pump_until(events, app, "split", |_| ready(&side));
+    let measure =
+        |events: &mut EventLoop<Event>, app: &mut App, label: &str, views: &[&WebView]| {
+            wait(events, app, 350);
+            let start: Vec<_> = views.iter().map(|v| frames(events, app, v)).collect();
+            let h = app.host.as_mut().unwrap();
+            h.pump_stats.take();
+            h.draw_stats.take();
+            wait(events, app, 1000);
+            let h = app.host.as_ref().unwrap();
+            let pumps = h.pump_stats.get().calls;
+            let draws = h.draw_stats.get().calls;
+            let suspended = h.suspended;
+            let counts: Vec<_> = views
+                .iter()
+                .zip(start)
+                .map(|(v, n)| frames(events, app, v) - n)
+                .collect();
+            println!("9D {label} frames={counts:?} pumps={pumps} draws={draws}");
+            if suspended {
+                assert_eq!(draws, 0, "unexpected draw while {label}");
+            }
+            counts
+        };
+    let pair = [&main, &side];
+    assert!(measure(events, app, "split", &pair).iter().all(|n| *n > 0));
+    app.host
+        .as_mut()
+        .unwrap()
+        .handle(&WindowEvent::Occluded(true));
+    let covered = measure(events, app, "covered", &pair);
+    // Restoring one visibility signal must not override the other.
+    let h = app.host.as_mut().unwrap();
+    let size = h.context.size();
+    h.resize(PhysicalSize::new(0, 0));
+    h.handle(&WindowEvent::Occluded(false));
+    assert!(h.suspended);
+    assert_eq!(measure(events, app, "zero-size", &pair), [0, 0]);
+    let h = app.host.as_mut().unwrap();
+    h.handle(&WindowEvent::Occluded(true));
+    h.resize(size);
+    assert!(h.suspended);
+    app.host
+        .as_mut()
+        .unwrap()
+        .handle(&WindowEvent::Occluded(false));
+    assert!(
+        measure(events, app, "uncovered", &pair)
+            .iter()
+            .all(|n| *n > 0)
+    );
+    app.host.as_ref().unwrap().window.set_minimized(true);
+    pump_until(events, app, "minimize", |h| {
+        h.window.is_minimized() == Some(true)
+    });
+    let minimized = measure(events, app, "minimized", &pair);
+    assert!(app.host.as_ref().unwrap().suspended);
+    app.host.as_ref().unwrap().window.set_minimized(false);
+    pump_until(events, app, "restore", |h| {
+        h.drawable && h.window.is_minimized() != Some(true)
+    });
+    assert!(
+        measure(events, app, "restored", &pair)
+            .iter()
+            .all(|n| *n > 0)
+    );
+    drop(side);
+    app.host
+        .as_mut()
+        .unwrap()
+        .open_tab(Url::parse("about:blank").unwrap(), true);
+    let background = measure(events, app, "background", &[&main]);
+    app.host.as_mut().unwrap().activate(id);
+    assert!(measure(events, app, "selected", &[&main])[0] > 0);
+    assert_eq!(covered, [0, 0]);
+    assert_eq!(minimized, [0, 0]);
+    assert_eq!(background, [0]);
+}
+
 fn pump_until(
     events: &mut EventLoop<Event>,
     app: &mut App,
@@ -1182,6 +1792,84 @@ fn rss(label: &str) {
         );
     }
 }
+fn reclamation_9g(events: &mut EventLoop<Event>, app: &mut App) {
+    let wait = |events: &mut EventLoop<Event>, app: &mut App, ms| {
+        let start = Instant::now();
+        pump_until(events, app, "settle", |_| {
+            start.elapsed() >= Duration::from_millis(ms)
+        });
+    };
+    app.url = Url::parse("about:blank").unwrap();
+    pump_until(events, app, "blank", |h| {
+        h.view.load_status() == libservo::LoadStatus::Complete
+    });
+    let original = app.host.as_ref().unwrap().tabs.active;
+    memory_sample(events, app, "blank");
+    let data = url::form_urlencoded::byte_serialize(include_bytes!("../../tests/phase9a.html"))
+        .collect::<String>()
+        .replace('+', "%20");
+    let url = Url::parse(&format!("data:text/html;charset=utf-8,{data}#images")).unwrap();
+    for pass in 1..=2 {
+        let id = app.host.as_mut().unwrap().open_tab(url.clone(), false);
+        pump_until(events, app, "96 images", |h| {
+            h.view
+                .page_title()
+                .is_some_and(|t| t.starts_with("P9-images-"))
+        });
+        wait(events, app, 3000);
+        memory_sample(events, app, &format!("images{pass}"));
+        if pass == 1 {
+            let h = app.host.as_mut().unwrap();
+            h.view.evaluate_javascript(
+                "window.testHeap=Array.from({length:300000},(_,n)=>({n,next:n+1}));document.title='allocated'",
+                |_| {});
+            pump_until(events, app, "allocated", |h| {
+                h.view.page_title().as_deref() == Some("allocated")
+            });
+            memory_sample(events, app, "allocated");
+            app.host
+                .as_mut()
+                .unwrap()
+                .view
+                .evaluate_javascript("delete window.testHeap;document.title='released'", |_| {});
+            pump_until(events, app, "released", |h| {
+                h.view.page_title().as_deref() == Some("released")
+            });
+            wait(events, app, 1500);
+            memory_sample(events, app, "released");
+            app.host.as_mut().unwrap().activate(original);
+            wait(events, app, 500);
+            memory_sample(events, app, "background");
+        }
+        let h = app.host.as_mut().unwrap();
+        assert!(!h.action(Action::CloseTab(id)));
+        assert_eq!(h.tabs.active, original);
+        assert_eq!(live(h), 1);
+        wait(events, app, 2000);
+        memory_sample(events, app, &format!("closed{pass}"));
+    }
+    wait(events, app, 4000);
+    memory_sample(events, app, "idle");
+    if std::env::var_os("WISP_TEST_10D").is_none() {
+        probe_idle_heap();
+        memory_sample(events, app, "lfh");
+    }
+    // The sole tab in a space needs a replacement even when other spaces
+    // still own live views. Closing a background tab must not switch spaces.
+    let h = app.host.as_mut().unwrap();
+    h.space(1);
+    let only = h.tabs.active;
+    assert_ne!(only, original);
+    assert!(!h.action(Action::CloseTab(only)));
+    assert_eq!(h.tabs.space, 1);
+    assert!(h.tabs.current().home);
+    let replacement = h.tabs.active;
+    assert_ne!(replacement, only);
+    assert!(!h.action(Action::CloseTab(original)));
+    assert_eq!(h.tabs.active, replacement);
+    assert_eq!(live(h), 1);
+}
+
 fn memory_lifecycle(events: &mut EventLoop<Event>, app: &mut App) {
     let wait = |events: &mut EventLoop<Event>, app: &mut App, seconds| {
         let start = Instant::now();
@@ -1388,16 +2076,31 @@ fn native_memory(label: &str) {
 }
 
 fn process_counters() -> [u64; 4] {
+    let private_ws = if std::env::var_os("WISP_TEST_9G").is_some() {
+        r#"; $s=(Get-Counter '\Process(*)\ID Process','\Process(*)\Working Set - Private' -ErrorAction SilentlyContinue).CounterSamples
+        $instance=$s | Where-Object {$_.Path -like '*\ID Process' -and $_.CookedValue -eq $p.Id} | Select-Object -First 1 -ExpandProperty InstanceName
+        $ws=$s | Where-Object {$_.InstanceName -eq $instance -and $_.Path -like '*\Working Set - Private' -and $_.Status -in 0,1} | Select-Object -First 1
+        if (!$ws) {exit 1}
+        [long]$ws.CookedValue"#
+    } else {
+        ""
+    };
     let result = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &format!(
-            "$p=Get-Process -Id {}; '{{0}} {{1}} {{2}} {{3}}' -f $p.WorkingSet64,$p.PrivateMemorySize64,$p.HandleCount,$p.Threads.Count",
+            "$p=Get-Process -Id {}; '{{0}} {{1}} {{2}} {{3}}' -f $p.WorkingSet64,$p.PrivateMemorySize64,$p.HandleCount,$p.Threads.Count{private_ws}",
             std::process::id())]).output().unwrap();
     assert!(result.status.success());
-    let counters: Vec<u64> = std::str::from_utf8(&result.stdout)
+    let mut counters: Vec<u64> = std::str::from_utf8(&result.stdout)
         .unwrap()
         .split_whitespace()
         .map(|n| n.parse().unwrap())
         .collect();
+    if !private_ws.is_empty() {
+        println!(
+            "9G private_ws_mib={:.2}",
+            counters.pop().unwrap() as f64 / 1048576.
+        );
+    }
     counters.try_into().expect("expected four process counters")
 }
 
@@ -1440,6 +2143,23 @@ fn memory_sample(events: &mut EventLoop<Event>, app: &mut App, label: &str) {
     });
     let mut sizes = std::collections::BTreeMap::new();
     for r in report.unwrap().results.into_iter().flat_map(|p| p.reports) {
+        if r.path.iter().any(|s| s == "wr-gpu") {
+            for key in [
+                "wr-gpu",
+                "atlas",
+                "standalone",
+                "tiles",
+                "targets",
+                "depth",
+                "vertices",
+                "upload",
+            ] {
+                if r.path.iter().any(|s| s == key) {
+                    *sizes.entry(key).or_insert(0usize) += r.size;
+                }
+            }
+            continue;
+        }
         // Only publish fixed component names, never URL-bearing report paths.
         for key in [
             "memory-cache",
@@ -1708,6 +2428,48 @@ fn phase_three(events: &mut EventLoop<Event>, app: &mut App) {
     capture_overlay(h, "peek");
     click(h, egui::pos2(20., 200.));
     assert!(h.secondary.is_none());
+    // Stale menu events must never close the remaining tab or select a dead one.
+    let stale = h.open_tab(Url::parse("about:blank").unwrap(), true);
+    assert!(!h.action(Action::CloseTab(stale)));
+    assert!(!h.action(Action::Select(stale)));
+    assert!(!h.action(Action::CloseTab(stale)));
+    assert_eq!(h.tabs.active, first);
+    // Exercise the return context without creating a native controller or
+    // contacting a DRM provider. Only a blank document may reach Servo.
+    let target = Url::parse("https://www.netflix.com/browse").unwrap();
+    let drm = h.open_tab(Url::parse("about:blank").unwrap(), false);
+    let index = h.tabs.index(drm);
+    h.tabs.items[index].enter_native(target.clone());
+    h.activate(first);
+    assert!(h.tabs.items[index].live().is_none());
+    assert!(h.tabs.items[index].native());
+    h.view = h.tabs.select(drm, |url| {
+        assert_eq!(url.as_str(), "about:blank");
+        WebViewBuilder::new(&h.servo, h.content.clone())
+            .url(url)
+            .delegate(h.delegate.clone())
+            .build()
+    });
+    assert_eq!(h.tabs.current().url, target);
+    assert!(h.tabs.current().native());
+    h.activate(first);
+    assert!(!h.action(Action::CloseTab(drm)));
+    // A listening socket with no response keeps the download pending without
+    // writing a file. Exercise both close paths, then cancel the job.
+    let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let link = Url::parse(&format!("http://{}/pending", stalled.local_addr().unwrap())).unwrap();
+    h.tabs.download(link);
+    assert!(!h.handle(&WindowEvent::CloseRequested));
+    assert!(h.chrome.modal());
+    h.action(Action::Dismiss);
+    assert!(!h.action(Action::CloseTab(first)));
+    assert!(h.chrome.modal());
+    assert_eq!(h.tabs.downloads.active_count(), 1);
+    h.tabs.downloads.jobs.last().unwrap().cancel();
+    pump_until(events, app, "cancel pending download", |h| {
+        h.tabs.downloads.active_count() == 0
+    });
+    let h = app.host.as_mut().unwrap();
     assert!(h.action(Action::CloseTab(first)));
 }
 

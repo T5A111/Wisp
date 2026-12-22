@@ -48,6 +48,21 @@ pub enum RemoveCookieError {
 }
 
 impl CookieStorage {
+    #[cfg(windows)]
+    pub(crate) fn persistent_snapshot(&self) -> Self {
+        let mut snapshot = Self::new(self.max_per_host);
+        let now = std::time::SystemTime::now();
+        for (site, entries) in &self.cookies_map {
+            let kept: Vec<_> = entries.iter()
+                .filter(|c| c.persistent && c.expiry_time.is_some_and(|expiry| expiry > now))
+                .cloned().collect();
+            if !kept.is_empty() {
+                snapshot.cookies_map.insert(site.clone(), kept);
+            }
+        }
+        snapshot
+    }
+
     pub fn new(max_cookies: usize) -> CookieStorage {
         CookieStorage {
             version: 1,

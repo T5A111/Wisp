@@ -543,13 +543,19 @@ impl ReplacedContents {
                             style.get_image_rendering(),
                         ),
                     );
+                    if let Image::Raster(raster) = image &&
+                        raster.needs_original(size) && layout_context.image_resolver.track_rasters &&
+                        matches!(style.get_image_rendering(), IconRendering::Auto)
+                    {
+                        return raster.id.map(|key| (key, Some(std::sync::Arc::downgrade(raster))));
+                    }
                     layout_context.image_resolver.image_key_from_cached_image(
                         image,
                         size,
                         self.base_fragment_info.tag.map(|tag| tag.node),
-                    )
+                    ).map(|key| (key, None))
                 })
-                .map(|image_key| {
+                .map(|(image_key, tracked_raster)| {
                     FragmentAndLogicalRect::new(
                         Fragment::Image(Arc::new(ImageFragment {
                             base,
@@ -557,6 +563,7 @@ impl ReplacedContents {
                             selected_style: self.selected_style.clone(),
                             clip,
                             image_key: Some(image_key),
+                            tracked_raster,
                             showing_broken_image_icon: image_info.showing_broken_image_icon,
                             url: image_info.url.clone(),
                             load_time: image_info.load_time,
@@ -577,6 +584,7 @@ impl ReplacedContents {
                         selected_style: self.selected_style.clone(),
                         clip,
                         image_key: video_info.image_key,
+                        tracked_raster: None,
                         showing_broken_image_icon: false,
                         url: video_info.poster_or_src_url.clone(),
                         load_time: video_info.frame_load_time,
@@ -630,6 +638,7 @@ impl ReplacedContents {
                         selected_style: self.selected_style.clone(),
                         clip,
                         image_key: Some(image_key),
+                        tracked_raster: None,
                         showing_broken_image_icon: false,
                         url: None,
                         load_time: None,
@@ -694,6 +703,7 @@ impl ReplacedContents {
                                 selected_style: self.selected_style.clone(),
                                 clip,
                                 image_key: Some(image_key),
+                                tracked_raster: None,
                                 showing_broken_image_icon: false,
                                 url: None,
                                 load_time: None,

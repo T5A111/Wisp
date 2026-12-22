@@ -1122,6 +1122,14 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         let common = self.common_properties(state, clip, &style);
 
         if let Some(image_key) = fragment.image_key {
+            if let Some(image) = &fragment.tracked_raster {
+                if state.spatial_id == self.paint_info.root_scroll_node_id {
+                    self.image_resolver.raster_windows.lock().record(image_key, image, rect.min.y, rect.max.y);
+                } else if let Some(image) = image.upgrade() {
+                    // Nested scroll frames, sticky and transformed content need their own coordinates.
+                    image.set_residency(true, true);
+                }
+            }
             self.wr().push_image(
                 &common,
                 rect,
@@ -1781,6 +1789,63 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
     }
 
+    // Single same-origin HTTPS mask on a small square solid-color background.
+    fn icon_mask(
+        &self,
+        builder: &DisplayListBuilder,
+        painter: &BackgroundPainter,
+        bounds: LayoutRect,
+    ) -> Option<(wr::ImageKey, LayoutRect)> {
+        use app_units::Au;
+        use style::values::computed::{Image, MaskMode, background::BackgroundSize};
+        use style::values::specified::background::BackgroundRepeatKeyword::NoRepeat;
+        let svg = painter.style.get_svg();
+        let [mask @ Image::Url(source)] = &svg.mask_image.0[..] else { return None };
+        // Subtracting translated f32 endpoints can leave a fractional error.
+        // Compare at layout precision, including the repeat/size check below.
+        let basis = Au::from_f32_px(bounds.width());
+        let side = basis.to_f32_px();
+        if basis != Au::from_f32_px(bounds.height()) || side <= 0. || side > 128. || bounds != self.border_rect
+            || !matches!(&painter.style.get_background().background_image.0[..], [Image::None])
+            || matches!(svg.mask_mode.0.first(), Some(MaskMode::Luminance))
+        {
+            return None;
+        }
+        let url = source.url()?;
+        if url.scheme() != "https" || url.fragment().is_some()
+            || ServoUrl::from(url.clone()).origin() != builder.image_resolver.origin
+        {
+            return None;
+        }
+        let node = self.fragment.base.tag.map(|tag| tag.node);
+        let ResolvedImage::Image { image, size, .. } =
+            builder.image_resolver.resolve_image(node, mask).ok()? else { return None };
+        if size.width != size.height || size.width <= 0. { return None }
+        let tile = match svg.mask_size.0.first()? {
+            BackgroundSize::Contain | BackgroundSize::Cover => side,
+            BackgroundSize::ExplicitSize { width, height } => {
+                let w = width.non_auto().map(|v| v.0.to_used_value(basis));
+                let h = height.non_auto().map(|v| v.0.to_used_value(basis));
+                if w.is_some() && h.is_some() && w != h { return None }
+                w.or(h).map_or(size.width, |v| v.to_f32_px())
+            },
+        };
+        if tile <= 0. || tile > 512. { return None }
+        let repeat = svg.mask_repeat.0.first()?;
+        let free = Au::from_f32_px(side - tile);
+        let x = svg.mask_position_x.0.first()?.to_used_value(free).to_f32_px();
+        let y = svg.mask_position_y.0.first()?.to_used_value(free).to_f32_px();
+        if (tile != side || x != 0. || y != 0.) && (repeat.0 != NoRepeat || repeat.1 != NoRepeat) {
+            return None;
+        }
+        let rect = LayoutRect::from_origin_and_size(
+            bounds.min + euclid::vec2(x, y), euclid::size2(tile, tile),
+        );
+        let raster = image_raster_size(tile, tile, builder.device_pixel_ratio.get());
+        let key = builder.image_resolver.image_key_from_cached_image(&image, raster, node)?;
+        Some((key, rect))
+    }
+
     fn build_background_for_painter(
         &mut self,
         builder: &mut DisplayListBuilder,
@@ -1796,6 +1861,30 @@ impl<'a> BuilderForBoxFragment<'a> {
             let layer_index = b.background_image.0.len() - 1;
             let bounds = painter.painting_area(self, builder, layer_index);
             let common = painter.common_properties(self, builder, state, layer_index, bounds);
+            if let Some((key, tile)) = self.icon_mask(builder, painter, bounds) {
+                // WR 0.70 rejects image clips on quads. Tint the mask directly,
+                // preserving the sampled alpha and existing background clips.
+                let color = rgba(background_color);
+                let tint = wr::FilterOp::ColorMatrix([
+                    0., 0., 0., 0.,
+                    0., 0., 0., 0.,
+                    0., 0., 0., 0.,
+                    0., 0., 0., color.a,
+                    color.r, color.g, color.b, 0.,
+                ]);
+                builder.wr().push_stacking_context(
+                    common.spatial_id, PrimitiveFlags::default(), None,
+                    TransformStyle::Flat, MixBlendMode::Normal, &[tint], &[],
+                    RasterSpace::Screen, StackingContextFlags::empty(), None,
+                );
+                builder.wr().push_image(
+                    &common, tile, wr::ImageRendering::Auto,
+                    wr::AlphaType::PremultipliedAlpha, key, wr::ColorF::WHITE,
+                );
+                builder.wr().pop_stacking_context();
+                builder.mark_is_paintable();
+                return;
+            }
             builder
                 .wr()
                 .push_rect(&common, bounds, rgba(background_color));

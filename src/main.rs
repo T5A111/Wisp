@@ -1,4 +1,7 @@
-#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
 
 mod browser;
 mod engine;
@@ -48,7 +51,11 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Wake => {
                 self.waker.acknowledge();
-                if let Some(host) = &self.host {
+                if let Some(host) = &mut self.host {
+                    #[cfg(test)]
+                    {
+                        host.wake_pumps += 1;
+                    }
                     host.pump();
                 }
             }

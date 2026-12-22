@@ -17,17 +17,22 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "io-util", "net"] }
 egui = "0.38"
 egui_glow = { version = "0.38", features = ["winit", "clipboard"] }
-libservo = { package = "servo", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", default-features = false, features = ["aws-lc-rs", "bundled", "js_jit", "media-gstreamer", "webgl"] }
+libservo = { package = "servo", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", default-features = false, features = ["aws-lc-rs", "bundled", "js_jit", "media-gstreamer", "subtlecrypto", "webgl"] }
 euclid = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 url = "2.5"
 winit = "0.30.13"
 
 [target.'cfg(windows)'.dependencies]
+servo-allocator = { path = "vendor/servo-allocator", optional = true }
+clipboard-win = "5.5"
+zeroize = "1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 wry = { version = '0.58', default-features = false }
 surfman = { version = "0.14", default-features = false }
 
 [features]
+allocator-mimalloc = ["dep:servo-allocator", "servo-allocator/wisp-mimalloc"]
 video-interop-test = ["dep:cc"]
 
 [build-dependencies]
@@ -35,6 +40,10 @@ cc = { version = "1", optional = true }
 resvg = { version = "0.50", default-features = false }
 
 [dev-dependencies]
+bytes = "1"
+serde_json = "1"
+net = { package = "servo-net", path = "vendor/servo-net", features = ["wisp-network-metrics"] }
+cookie = "0.18"
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 paint_api = { package = "servo-paint-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
@@ -55,7 +64,10 @@ xml5ever = { path = "vendor/xml5ever" }
 stylo = { path = "vendor/stylo/style" }
 
 [patch."https://github.com/servo/servo.git"]
+servo-media-gstreamer = { path = "vendor/servo-media-gstreamer" }
+servo-allocator = { path = "vendor/servo-allocator" }
 servo-net = { path = "vendor/servo-net" }
 servo-layout = { path = "vendor/servo-layout" }
+servo-paint = { path = "vendor/servo-paint" }
 servo-pixels = { path = "vendor/servo-pixels" }
 servo-media-player = { path = "vendor/servo-media-player" }

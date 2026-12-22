@@ -3,7 +3,106 @@ use crate::browser::tab_manager::Tabs;
 use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 use url::Url;
 
-pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs) -> Option<Action> {
+#[derive(Default)]
+pub(crate) struct SitePanel {
+    pub sites: Vec<libservo::SiteData>,
+    confirm: Option<Option<String>>,
+    search: String,
+}
+
+impl SitePanel {
+    pub(super) fn show(&mut self, ui: &mut Ui, pal: &Palette) -> Option<Action> {
+        use libservo::StorageType;
+        let panel = Rect::from_center_size(
+            ui.max_rect().center(),
+            vec2(560., 450.).min(ui.max_rect().size()),
+        );
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
+        pal.pane(ui.painter(), panel, 16, pal.start);
+        if pal.button(
+            ui,
+            panel.right_top() + vec2(-26., 26.),
+            Icon::Close,
+            "關閉網站資料",
+            true,
+            false,
+        ) || ui.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
+        }) {
+            return Some(Action::Dismiss);
+        }
+        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
+        list.visuals_mut().override_text_color = Some(pal.ink);
+        list.heading(format!("網站資料　{}", self.sites.len()));
+        list.add_space(12.);
+        list.label("管理一般分頁的 Cookie、本機儲存與工作階段儲存。");
+        list.label("不含 DRM 分頁、IndexedDB、書籤與瀏覽紀錄。");
+        list.add_space(12.);
+        let mut action = None;
+        if let Some(target) = self.confirm.clone() {
+            let label = target.as_deref().unwrap_or("所有網站");
+            list.label(format!("確定清除「{label}」的資料？"));
+            list.label("這可能會讓你登出。已開啟的頁面可能再次寫入資料。");
+            list.horizontal(|ui| {
+                if ui.button("取消").clicked() {
+                    self.confirm = None;
+                }
+                if ui.button("確定清除").clicked() {
+                    action = Some(Action::RemoveData(target));
+                }
+            });
+            return action;
+        }
+        list.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("搜尋網站")
+                    .desired_width(215.),
+            );
+            if ui.button("重新整理").clicked() {
+                action = Some(Action::SiteData);
+            }
+            if ui
+                .add_enabled(!self.sites.is_empty(), egui::Button::new("清除所有網站…"))
+                .clicked()
+            {
+                self.confirm = Some(None);
+            }
+        });
+        let query = self.search.trim().to_lowercase();
+        egui::ScrollArea::vertical().show(&mut list, |ui| {
+            for site in &self.sites {
+                let name = site.name();
+                if !name.to_lowercase().contains(&query) {
+                    continue;
+                }
+                let types = site.storage_types();
+                let labels = [
+                    (StorageType::Cookies, "Cookie"),
+                    (StorageType::Local, "本機"),
+                    (StorageType::Session, "工作階段"),
+                ]
+                .into_iter()
+                .filter_map(|(flag, label)| types.contains(flag).then_some(label))
+                .collect::<Vec<_>>()
+                .join(" · ");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("清除…").clicked() {
+                        self.confirm = Some(Some(name.clone()));
+                    }
+                    ui.label(labels);
+                    ui.add(egui::Label::new(&name).truncate())
+                        .on_hover_text(&name);
+                });
+            }
+        });
+        action
+    }
+}
+
+pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs, exiting: bool) -> Option<Action> {
     use crate::browser::downloads::State;
     let panel = Rect::from_center_size(
         ui.max_rect().center(),
@@ -28,6 +127,34 @@ pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs) -> Option<Actio
     list.visuals_mut().override_text_color = Some(pal.ink);
     list.heading("下載管理");
     list.add_space(10.);
+    if exiting {
+        let count = tabs.downloads.active_count();
+        list.label(if count == 0 {
+            "下載工作已結束，可以關閉 Wisp。".to_owned()
+        } else {
+            format!("還有 {count} 筆下載工作。關閉 Wisp 會中斷未完成的下載。")
+        });
+        let mut choice = None;
+        list.horizontal(|ui| {
+            if ui.button("留在 Wisp").clicked() {
+                choice = Some(Action::Dismiss);
+            }
+            if ui
+                .button(if count > 0 {
+                    "中斷下載並關閉"
+                } else {
+                    "關閉 Wisp"
+                })
+                .clicked()
+            {
+                choice = Some(Action::ExitNow);
+            }
+        });
+        if choice.is_some() {
+            return choice;
+        }
+        list.separator();
+    }
     list.label("本次工作階段　·　儲存到系統下載資料夾");
     if let Some(message) = &tabs.downloads.notice {
         list.label(message);
@@ -268,6 +395,13 @@ pub(super) fn settings(
     list.add_space(10.);
     list.horizontal(|ui| {
         ui.label("隱私權　　　　");
+        #[cfg(windows)]
+        if ui.button("密碼管理…").clicked() {
+            a = Some(Action::Passwords);
+        }
+        if ui.button("網站資料…").clicked() {
+            a = Some(Action::SiteData);
+        }
         if ui
             .button(if confirm {
                 "確定清除全部瀏覽紀錄"

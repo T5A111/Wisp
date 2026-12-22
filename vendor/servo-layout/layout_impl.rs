@@ -158,6 +158,8 @@ pub struct LayoutThread {
 
     /// Reference to the script thread image cache.
     image_cache: Arc<dyn ImageCache>,
+    raster_windows: RefCell<crate::context::RasterWindows>,
+    track_rasters: bool,
 
     /// A FontContext to be used during layout.
     font_context: Arc<FontContext>,
@@ -780,6 +782,7 @@ impl Layout for LayoutThread {
             .paint_info
             .scroll_tree
             .set_all_scroll_offsets(scroll_states);
+        self.raster_windows.borrow_mut().update(&stacking_context_tree.paint_info);
 
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
         // makes every one of them stale without any reflow occurring. Requesting an accessibility
@@ -919,6 +922,8 @@ impl LayoutThread {
             embedder_chan: config.embedder_chan.clone(),
             registered_painters: RegisteredPaintersImpl(Default::default()),
             image_cache: config.image_cache,
+            raster_windows: Default::default(),
+            track_rasters: std::env::var("WISP_OFFSCREEN_RASTERS").as_deref() == Ok("1"),
             font_context: config.font_context,
             have_added_user_agent_stylesheets: false,
             have_ever_generated_display_list: Cell::new(false),
@@ -1142,6 +1147,8 @@ impl LayoutThread {
         };
 
         let image_resolver = Arc::new(ImageResolver {
+            track_rasters: self.track_rasters,
+            raster_windows: Default::default(),
             origin: reflow_request.origin.clone(),
             image_cache: self.image_cache.clone(),
             resolved_images_cache: self.resolved_images_cache.clone(),
@@ -1686,6 +1693,11 @@ impl LayoutThread {
             reflow_request.frame_focused,
         );
 
+        if self.track_rasters {
+            let mut windows = std::mem::take(&mut *image_resolver.raster_windows.lock());
+            windows.update(&stacking_context_tree.paint_info);
+            self.raster_windows.replace(windows);
+        }
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
         let (paint_timing_report, lcp_candidate) = paint_timing_handler.mark_paint_timing(
             reflow_request.paint_timing_eligible,
@@ -1746,6 +1758,7 @@ impl LayoutThread {
                 ScrollType::Script,
             )
         {
+            self.raster_windows.borrow_mut().update(&stacking_context_tree.paint_info);
             self.paint_api.scroll_node_by_delta(
                 self.webview_id,
                 self.id.into(),

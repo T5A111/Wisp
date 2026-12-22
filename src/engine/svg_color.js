@@ -7,16 +7,57 @@
     const shapes = 'svg,g,path,rect,circle,ellipse,line,polyline,polygon,stop,use';
     const effects = 'clipPath,mask,linearGradient,radialGradient';
     const selector = shapes + ',' + inlineMask + ',' + effects;
-    // The CSS parser drops unsupported URL masks. Limit the fallback to
-    // empty, single-color icons with a single intrinsic-size inline SVG.
-    // Never fetch an external URL, insert SVG markup, or copy page pixels.
+    // The older inline SVG fallback only handles intrinsic-size data URLs.
     const supported = CSS.supports('mask-image','url("data:image/svg+xml,")');
     const loading = new WeakSet();
+    const external = new WeakMap();
     let generation = 0;
+    // Reuse Stylo's alpha-mask tiling and positioning. Read pixels only from
+    // an anonymous CORS image. Never retry a failed request with credentials.
+    function externalMask(node) {
+        const value = node.style.getPropertyValue('mask-image');
+        const match = /^url\(["']?(https?:\/\/[^"'\s]+?)["']?\)$/i.exec(value);
+        if (!match) return;
+        const apply = data => node.style.setProperty('mask-image', 'url("'+data+'")',
+            node.style.getPropertyPriority('mask-image'));
+        const previous = external.get(node);
+        if (previous?.value === value && previous.epoch === generation) {
+            if (previous.data) apply(previous.data);
+            return;
+        }
+        const image = new Image();
+        const epoch = generation;
+        const job = {value,epoch};
+        external.set(node,job);
+        image.crossOrigin = 'anonymous';
+        image.onerror = () => { if (external.get(node) === job) external.delete(node); };
+        image.onload = () => {
+            if (epoch !== generation || external.get(node) !== job) return;
+            const w = image.naturalWidth, h = image.naturalHeight;
+            if (!w || !h || w > 512 || h > 512) return;
+            try {
+                const canvas = document.createElement('canvas');
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(image,0,0);
+                const data = canvas.toDataURL('image/png');
+                if (!data.startsWith('data:image/png;base64,') || data.length > 32768) return;
+                job.data = data;
+                // Hydration may temporarily clear the declaration. Cache the
+                // result for reattachment, but never overwrite a newer mask.
+                if (node.isConnected && !node.childNodes.length &&
+                    node.style.getPropertyValue('mask-image') === value) apply(data);
+            } catch { /* Canvas readback may be unavailable. */ }
+        };
+        image.src = match[1];
+    }
     function mask(node) {
-        if (supported || loading.has(node) || node.childNodes.length || !(node instanceof HTMLElement)) return;
+        if (loading.has(node) || node.childNodes.length || !(node instanceof HTMLElement)) return;
         const raw = node.getAttribute('style');
         if (!raw || raw.length > 32768) return;
+        if (/https?:/i.test(raw)) externalMask(node);
+        if (supported) return;
         const match = /^\s*(?:-webkit-)?mask-image\s*:\s*url\(\s*(['"]?)(data:image\/svg\+xml(?:;base64)?,[^"'()\\]+)\1\s*\)\s*;?\s*$/i.exec(raw);
         if (!match) return;
         const image = new Image();
@@ -95,8 +136,8 @@
         return CSS.supports('color',value) ? value : null;
     }
     const properties = [...attributes,'mask','clip-path'];
-    function mirror(node, writes) {
-        const style = getComputedStyle(node);
+    function mirror(node, writes, styleFor) {
+        const style = styleFor(node);
         let parentStyle;
         const previous = mirrors.get(node);
         const stop = node.localName === 'stop';
@@ -123,7 +164,7 @@
                     // Let SVG inherit from its own parent. Copying a computed
                     // child fill can flatten an author's color/currentColor pair.
                     if (!stop && key !== 'opacity' && node.parentElement?.namespaceURI === 'http://www.w3.org/2000/svg') {
-                        parentStyle ??= getComputedStyle(node.parentElement);
+                        parentStyle ??= styleFor(node.parentElement);
                         if (value === parentStyle.getPropertyValue(key)) continue;
                     }
                     next = value;
@@ -133,14 +174,39 @@
         }
     }
     const changedRoots = new Set();
+    const scans = new Map();
+    let refreshAll = false;
     let frame = 0;
     function flush() {
         frame = 0;
-        if (document.hidden) return;
+        if (document.hidden) {
+            discardWork();
+            return;
+        }
+        const deadline = performance.now() + 2;
+        if (refreshAll) {
+            refreshAll = false;
+            scans.clear();
+            scan(document,true);
+        } else {
+            let visited = 0;
+            for (const [root,reset] of scans) {
+                if (visited && (visited >= 32 || performance.now() >= deadline)) break;
+                visited++;
+                scans.delete(root);
+                if (root.isConnected) scan(root,reset);
+            }
+        }
+        // Share computed values only during this frame's read phase. Writes
+        // below and subsequent author changes must see a fresh cascade.
+        const styles = new Map();
+        function styleFor(node) {
+            if (!styles.has(node)) styles.set(node,getComputedStyle(node));
+            return styles.get(node);
+        }
         const writes = [];
         const dirty = new Set(changedRoots);
         changedRoots.clear();
-        const deadline = performance.now() + 2;
         let count = 0;
         for (const node of pending) {
             if (count && (count >= 32 || performance.now() >= deadline)) break;
@@ -148,13 +214,13 @@
             count++;
             if (!node.isConnected) continue;
             if (repaints.delete(node)) markRoot(node,dirty);
-            mirror(node,writes);
+            mirror(node,writes,styleFor);
             if (node.localName !== 'svg') continue;
             const svg = node;
             if (!svg.matches(paint) && !svg.querySelector(paint)) continue;
             const before = svg.getAttribute('color');
             if (before !== null && owned.get(svg) !== before) continue;
-            const color = getComputedStyle(svg).color;
+            const color = styleFor(svg).color;
             if (before === null && color === 'rgb(0, 0, 0)') continue;
             if (color && color !== before) writes.push([svg,'color',color,null]);
         }
@@ -184,7 +250,7 @@
         if (root && root !== node) dirty.add(root);
     }
     function schedule() {
-        if ((pending.size || changedRoots.size) && !frame && !document.hidden) frame = requestAnimationFrame(flush);
+        if ((refreshAll || scans.size || pending.size || changedRoots.size) && !frame && !document.hidden) frame = requestAnimationFrame(flush);
     }
     function collect(node, reset = false) {
         if (node.nodeType !== 1) return;
@@ -212,7 +278,31 @@
     }
     function scan(root, reset = false) {
         collect(root,reset);
-        if (root.firstElementChild) for (const node of root.querySelectorAll(selector)) collect(node,reset);
+        if (root.firstElementChild) for (const node of root.querySelectorAll(selector)) {
+            // A subtree may have been queued before its ancestor. A simple
+            // insertion scan cannot replace a pending cascade reset.
+            if (reset || scans.get(node) === false) scans.delete(node);
+            collect(node,reset);
+        }
+    }
+    function queueScan(root,reset) {
+        if (refreshAll || !root.isConnected) return;
+        // Ordinary text rows and images often arrive by the hundreds. They
+        // cannot contain SVG, and a later child insertion gets its own record.
+        if (!root.firstElementChild && root.namespaceURI !== 'http://www.w3.org/2000/svg' &&
+            (supported || !root.matches(inlineMask))) return;
+        // A new subtree scan must not downgrade a queued cascade reset.
+        if (scans.has(root)) {
+            if (reset) scans.set(root,true);
+            return;
+        }
+        // Cap ancestor lookup on deeply nested documents. Missing a distant
+        // ancestor only costs a redundant scan.
+        let parent = root.parentElement;
+        for (let depth=0; parent && depth<12; depth++, parent=parent.parentElement) {
+            if (scans.has(parent) && (!reset || scans.get(parent))) return;
+        }
+        scans.set(root,reset);
     }
     // Avoid observing every layout resize and animated path on the page.
     // Only these definition subtrees need geometry-driven cache invalidation.
@@ -228,18 +318,15 @@
         }
         schedule();
     });
-    const changes = new MutationObserver(records => {
-        if (document.hidden) {
-            pending.clear();
-            return;
-        }
-        const roots = new Set();
+    const changes = documentChanges(records => {
+        if (document.hidden) return;
         for (const record of records) {
             if (record.type === 'attributes') {
                 const node = record.target;
+                if (record.attributeName === 'style' && node.matches(inlineMask)) mask(node);
                 if (node.namespaceURI !== 'http://www.w3.org/2000/svg') continue;
                 if (record.attributeName === 'class' || record.attributeName === 'style') {
-                    scan(node,true);
+                    queueScan(node,true);
                     continue;
                 }
                 const last = mirrors.get(node)?.get(record.attributeName);
@@ -248,22 +335,32 @@
                 collect(node);
             }
             else for (const node of record.addedNodes) {
-                if (node.nodeType === 1 && node.isConnected && !roots.has(node.parentElement)) roots.add(node);
+                if (node.nodeType === 1) queueScan(node,false);
             }
         }
-        for (const root of roots) scan(root);
         schedule();
     });
+    function discardWork() {
+        scans.clear();
+        pending.clear();
+        changedRoots.clear();
+        refreshAll = false;
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+    }
     function refresh() {
-        if (document.hidden) return;
-        scan(document,true);
+        if (document.hidden) {
+            discardWork();
+            return;
+        }
+        refreshAll = true;
         schedule();
     }
     const theme = matchMedia('(prefers-color-scheme: dark)');
     // Limit class tracking to the usual theme roots, not every animated element.
     const themeChanges = new MutationObserver(refresh);
     function start() {
-        changes.observe(document,{subtree:true,childList:true,attributeFilter:[...properties,'class','style']});
+        changes.observe([...properties,'class','style']);
         for (const root of [document.documentElement,document.body]) {
             if (root) themeChanges.observe(root,{attributeFilter:['class','data-theme','data-color-mode']});
         }
@@ -280,11 +377,8 @@
         theme.removeEventListener('change',refresh);
         changes.disconnect();
         effectChanges.disconnect();
-        changedRoots.clear();
         themeChanges.disconnect();
-        pending.clear();
-        if (frame) cancelAnimationFrame(frame);
-        frame = 0;
+        discardWork();
     });
     addEventListener('pageshow', e => { if (e.persisted) start(); });
 })();

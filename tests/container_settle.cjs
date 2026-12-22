@@ -1,7 +1,6 @@
 // Run with node tests/container_settle.cjs. No browser or site fixtures.
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const fs = require('node:fs');
 let now=100, resize, frame, timer;
 const listeners={}, props=new Map();
 const body={firstElementChild:{},isConnected:true,style:{
@@ -20,7 +19,7 @@ const env={
         createTreeWalker:()=>({currentNode:body,nextNode:()=>null}),
         addEventListener(){},removeEventListener(){}}
 };
-vm.runInNewContext(fs.readFileSync(require.resolve('../src/engine/media_containers.js'),'utf8'),env);
+vm.runInNewContext(require('./compat_script.cjs')(require.resolve('../src/engine/media_containers.js')),env);
 function flush(){const fn=frame;frame=null;fn?.()}
 function measure(width){
     now+=10;

@@ -1,0 +1,55 @@
+<!doctype html><meta charset=utf-8>
+<title>pending</title>
+<script type=module>
+const canvas = document.createElement('canvas');
+const ctx = canvas.getContext('2d');
+function png(w, color) {
+    canvas.width=w; canvas.height=w/2;
+    ctx.fillStyle=color; ctx.fillRect(0,0,w,w/2);
+    return canvas.toDataURL();
+}
+const small=png(256,'red'), large=png(1024,'blue');
+const auto=location.hash==='#auto';
+const img=document.createElement('img');
+img.setAttribute('loading','lazy');
+img.sizes='auto, 1024px';
+img.width=80; img.height=40;
+img.srcset=small+' 256w, '+large+' 1024w';
+let step=0;
+const seen=[];
+function checkOverride() {
+    step=3;
+    img.sizes='1024px';
+    img.width=80; img.height=40;
+    setTimeout(()=>{
+        document.title='10A '+(img.sizes==='1024px' && img.currentSrc===large?'ok':'failed override')+' '+seen;
+    },250);
+}
+img.onerror=()=>document.title='10A failed load';
+img.onload=()=>{
+    if (step===3) return;
+    const w=img.currentSrc===small?256:img.currentSrc===large?1024:0;
+    seen.push(w);
+    ctx.drawImage(img,0,0,1,1);
+    if (!w || ctx.getImageData(0,0,1,1).data[w===256?0:2]!==255) {
+        document.title='10A failed canvas '+seen; return;
+    }
+    if (step===0 && w!==(auto && devicePixelRatio<=3.2?256:1024)) {
+        document.title='10A failed initial '+seen;
+        return;
+    }
+    if (step===0) {
+        step=1;
+        window.enlarge=()=>{
+            step=2;
+            img.width=600; img.height=300;
+            if(w===1024) checkOverride();
+        };
+        document.title='thumbnail';
+        return;
+    }
+    if (step===2 && w===1024) checkOverride();
+};
+document.body.append(img);
+setTimeout(()=>{if(step!==3)document.title='10A timeout '+seen+' '+img.sizes},15000);
+</script><body>

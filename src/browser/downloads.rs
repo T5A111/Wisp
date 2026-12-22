@@ -86,13 +86,20 @@ fn filename(url: &Url) -> String {
 }
 
 impl Downloads {
+    pub fn active_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|job| !job.task.is_finished())
+            .count()
+    }
+
     pub fn start(&mut self, runtime: &Runtime, url: Url) {
         self.notice = None;
         if !public_link(&url) {
             self.notice = Some("僅支援不含帳密的 HTTP 或 HTTPS 連結".into());
             return;
         }
-        if self.jobs.iter().filter(|j| !j.task.is_finished()).count() >= 4 {
+        if self.active_count() >= 4 {
             self.notice = Some("已有四個下載進行中，請稍後再試".into());
             return;
         }

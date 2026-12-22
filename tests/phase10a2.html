@@ -1,0 +1,44 @@
+<!doctype html><meta charset=utf-8><title>preparing</title>
+<style>body{margin:0}img{vertical-align:top}</style>
+<body><script>
+const c=document.createElement('canvas'), g=c.getContext('2d');
+c.width=1024; c.height=512;
+const images=[];
+const longPage=location.hash==='#scroll';
+let loaded=0;
+for(let i=0;i<12;i++) {
+    g.fillStyle='rgb('+i+',80,160)';
+    g.fillRect(0,0,1024,512);
+    for(let x=64;x<320;x++){
+        g.fillStyle=x%2?'white':'black';
+        g.fillRect(x,60,1,160);
+    }
+    const img=new Image(128,64);
+    if(longPage) {
+        img.width=1024;
+        img.height=512;
+        img.style.display='block';
+    }
+    img.onload=()=>{if(++loaded===12) requestAnimationFrame(()=>document.title='thumbnail')};
+    img.onerror=()=>document.title='10A load error';
+    img.src=c.toDataURL();
+    document.body.append(img);
+    images.push(img);
+}
+c.width=0;
+if(longPage) document.body.append(images[0].cloneNode());
+window.enlarge=()=>{
+    const img=images[0];
+    if(img.naturalWidth!==1024 || img.naturalHeight!==512) {
+        document.title='10A wrong dimensions'; return;
+    }
+    img.width=1024; img.height=512;
+    setTimeout(()=>{
+        // A second image stays small on screen. Canvas still needs its original.
+        c.width=2; c.height=1;
+        g.drawImage(images[1],100,100,2,1,0,0,2,1);
+        const p=g.getImageData(0,0,2,1).data;
+        document.title=p[0]===0 && p[4]===255 ? '10A ok single' : '10A bad pixels '+p;
+    },500);
+};
+</script>

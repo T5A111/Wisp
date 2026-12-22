@@ -6,5 +6,7 @@ mod home;
 mod icons;
 pub mod layout;
 pub mod panes;
+#[cfg(windows)]
+mod passwords;
 mod tabs;
 mod tools;

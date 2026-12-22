@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>8C ready</title>
+<style>
+body { display:grid; grid-template-columns:repeat(4, 1fr); margin:0 }
+svg { display:block }
+</style>
+<script>
+addEventListener('load', () => {
+    const icons = Array.from({length:12}, () => {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+        svg.setAttribute('viewBox','0 0 100 100');
+        svg.innerHTML = '<circle cx="50" cy="50" r="44" fill="teal"/>';
+        document.body.append(svg);
+        return svg;
+    });
+    let n = 0;
+    const tick = () => {
+        for (const svg of icons) {
+            const size = [96,160,208][n%3];
+            svg.setAttribute('width',size);
+            svg.setAttribute('height',size);
+            if (n%3 === 0) svg.firstChild.setAttribute('fill', n%2 ? 'green' : 'purple');
+        }
+        n++;
+        if (n%30 === 0) document.title = '8C frame ' + n;
+        if (n < 180) setTimeout(tick, 50);
+        else {
+            for (const svg of icons) svg.remove();
+            document.title = '8C released';
+        }
+    };
+    setTimeout(tick, 1500);
+});
+</script>
