@@ -72,6 +72,12 @@ fn main() {
         ("Profile", "assets/line/profile.svg"),
         ("Private", "assets/line/private.svg"),
         ("Print", "assets/line/print.svg"),
+        ("Shield", "assets/line/shield.svg"),
+        ("Key", "assets/line/key.svg"),
+        ("Keyboard", "assets/line/keyboard.svg"),
+        ("Info", "assets/line/info.svg"),
+        ("Palette", "assets/line/palette.svg"),
+        ("Play", "assets/line/play.svg"),
         ("Logo", "assets/wisp.svg"),
     ];
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -89,7 +95,7 @@ fn main() {
         let svg = usvg::Tree::from_data(&data, &usvg::Options::default()).unwrap();
         let mut image = Pixmap::new(SIZE, SIZE).unwrap();
         let width = svg.size().width();
-        let logical = if name == "Logo" { 23. } else { width };
+        let logical = if name == "Logo" { 19. } else { width };
         assert!(
             logical < CELL as f32 && width == svg.size().height(),
             "{path}"

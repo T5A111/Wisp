@@ -11,10 +11,9 @@ use winit::{event::WindowEvent, event_loop::ActiveEventLoop, window::Window};
 
 pub enum Action {
     #[cfg(windows)]
-    Passwords,
+    Passwords(crate::browser::credentials::Site),
     SiteData,
     RemoveData(Option<String>),
-    Permissions,
     Forget(String, crate::browser::permissions::Feature),
     Private,
     #[cfg(windows)]
@@ -39,12 +38,13 @@ pub enum Action {
     Promote,
     Center,
     Drm,
-    Filter(bool),
+    Filter,
+    /// Block ads on this site, or stop doing so.
+    AllowAds(String),
     Engine(usize),
-    Fonts,
     SetFonts(fonts::UserFonts),
     Delay(u64),
-    Clear(bool),
+    Clear,
     Find,
     Print,
     Match(i32),
@@ -75,7 +75,6 @@ pub enum Action {
     Focus,
     Immersive,
     Menu(Pos2),
-    Settings,
     Dismiss,
     Search,
 }
@@ -86,13 +85,9 @@ pub(super) enum Dialog {
     ConfirmExit,
     RecoverSession,
     Passwords,
-    SiteData,
-    Permissions,
-    Fonts,
     Downloads,
     Web(Pos2),
     Spaces,
-    Center(bool),
     Find,
     Tab(u64, Pos2),
     Name(u64, bool),
@@ -100,7 +95,6 @@ pub(super) enum Dialog {
     History,
     Menu(Pos2),
     Search,
-    Settings,
 }
 
 pub struct Chrome {
@@ -113,8 +107,11 @@ pub struct Chrome {
     /// The saved name that the current page can be filled with.
     #[cfg(windows)]
     pub fill: Option<String>,
-    pub site_data: super::tools::SitePanel,
-    font_panel: super::tools::FontPanel,
+    #[cfg(windows)]
+    vault_site: Option<crate::browser::credentials::Site>,
+    pub settings: super::settings::Settings,
+    /// The theme egui's own controls were last styled for.
+    styled: Option<(bool, bool)>,
     context_links: [Option<Url>; 2],
     pub find: super::tools::Find,
     pub engine: usize,
@@ -193,23 +190,35 @@ fn destination(value: &str) -> Option<Url> {
     Some(url)
 }
 
+fn window_drag(ui: &egui::Ui, window: &Window, area: Rect, id: &str) {
+    let bar = ui.interact(area, Id::unique(id), Sense::click_and_drag());
+    if bar.double_clicked() {
+        window.set_maximized(!window.is_maximized());
+    }
+    if bar.drag_started() {
+        let _ = window.drag_window();
+    }
+}
+
 /// Map a system font instead of copying it. Only the glyphs in use become
 /// resident, and Windows shares those pages with other programs.
-fn system_font(path: &'static str) -> Option<&'static [u8]> {
+fn system_font(name: &'static str) -> Option<&'static [u8]> {
     type Mapped = Vec<(&'static str, Option<&'static [u8]>)>;
     static MAPPED: std::sync::Mutex<Mapped> = std::sync::Mutex::new(Vec::new());
     let mut mapped = MAPPED.lock().ok()?;
-    if let Some((_, bytes)) = mapped.iter().find(|(known, _)| *known == path) {
+    if let Some((_, bytes)) = mapped.iter().find(|(known, _)| *known == name) {
         return *bytes;
     }
-    let bytes = std::fs::File::open(path).ok().and_then(|file| {
-        // SAFETY: Windows refuses to write to or truncate a file while a view
-        // of it is mapped, so the bytes cannot change underneath the slice.
-        let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-        // Fonts stay in use until the program ends.
-        Some(&**Box::leak(Box::new(map)))
-    });
-    mapped.push((path, bytes));
+    let bytes = std::fs::File::open(std::path::Path::new(r"C:\Windows\Fonts").join(name))
+        .ok()
+        .and_then(|file| {
+            // SAFETY: Windows refuses to write to or truncate a file while a view
+            // of it is mapped, so the bytes cannot change underneath the slice.
+            let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+            // Fonts stay in use until the program ends.
+            Some(&**Box::leak(Box::new(map)))
+        });
+    mapped.push((name, bytes));
     bytes
 }
 
@@ -231,22 +240,27 @@ impl Chrome {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         // Later fonts only draw what the earlier ones lack, such as recent emoji in tab titles.
         let mut fonts = egui::FontDefinitions::default();
-        for (name, path) in [
-            ("JhengHei", r"C:\Windows\Fonts\msjh.ttc"),
-            ("Segoe UI Emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
-            ("Segoe UI Symbol", r"C:\Windows\Fonts\seguisym.ttf"),
-        ] {
-            let Some(bytes) = system_font(path) else {
-                continue;
-            };
-            fonts
-                .font_data
-                .insert(name.into(), egui::FontData::from_static(bytes).into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push(name.into());
+        use egui::FontFamily::{Name, Proportional};
+        let fallback = fonts.families[&Proportional].clone();
+        let sets = [
+            (Proportional, "segoeui.ttf", "msjh.ttc"),
+            (Name("Strong".into()), "seguisb.ttf", "msjhbd.ttc"),
+            (Name("Clock".into()), "segoeuil.ttf", "msjhl.ttc"),
+        ];
+        for (family, latin, chinese) in sets {
+            let mut names = vec![];
+            for file in [latin, chinese, "seguiemj.ttf", "seguisym.ttf"] {
+                let Some(bytes) = system_font(file) else {
+                    continue;
+                };
+                fonts
+                    .font_data
+                    .entry(file.into())
+                    .or_insert_with(|| egui::FontData::from_static(bytes).into());
+                names.push(file.to_owned());
+            }
+            names.extend(fallback.iter().cloned());
+            fonts.families.insert(family, names);
         }
         ctx.set_fonts(fonts);
         Self {
@@ -260,8 +274,10 @@ impl Chrome {
             password_copy: None,
             #[cfg(windows)]
             fill: None,
-            site_data: Default::default(),
-            font_panel: Default::default(),
+            #[cfg(windows)]
+            vault_site: None,
+            settings: Default::default(),
+            styled: None,
             find: Default::default(),
             engine: 0,
             choice: 0,
@@ -347,13 +363,13 @@ impl Chrome {
         #[cfg(windows)]
         if self.dialog == Some(Dialog::Passwords) {
             self.passwords.close(&self.gui.egui_ctx);
+            self.settings.refresh();
         }
         if self.dialog == Some(Dialog::Page) {
             super::prompts::forget(&self.gui.egui_ctx);
         }
         self.home.focus = false;
         self.context_links = [None, None];
-        self.site_data = Default::default();
         self.choice = 0;
         self.dialog = None;
         self.editing = false;
@@ -387,29 +403,28 @@ impl Chrome {
                 self.find.focus = true;
                 self.dialog = Some(Dialog::Find);
             }
-            Action::Center => self.dialog = Some(Dialog::Center(false)),
             #[cfg(windows)]
-            Action::Passwords => self.dialog = Some(Dialog::Passwords),
-            Action::SiteData => self.dialog = Some(Dialog::SiteData),
-            Action::Permissions => self.dialog = Some(Dialog::Permissions),
-            Action::Fonts => self.dialog = Some(Dialog::Fonts),
-            Action::RemoveData(_) | Action::Forget(..) | Action::Private => {
+            Action::Passwords(site) => {
+                self.vault_site = Some(site);
+                self.dialog = Some(Dialog::Passwords);
+            }
+            Action::SiteData | Action::RemoveData(_) | Action::Forget(..) | Action::Private => {
                 unreachable!("host site data")
             }
             #[cfg(windows)]
             Action::Fill => unreachable!("host page"),
-            Action::Clear(false) => self.dialog = Some(Dialog::Center(true)),
             Action::Match(_)
-            | Action::Clear(true)
+            | Action::Clear
+            | Action::Center
             | Action::Drm
-            | Action::Filter(_)
+            | Action::Filter
+            | Action::AllowAds(_)
             | Action::Engine(_)
             | Action::SetFonts(_)
             | Action::Delay(_)
             | Action::Zoom(_)
             | Action::Print
             | Action::Fullscreen => unreachable!("host command"),
-            Action::Settings => self.dialog = Some(Dialog::Settings),
             Action::Dismiss => {}
             Action::Focus | Action::Search => {
                 self.clear_query = matches!(action, Action::Search);
@@ -502,11 +517,19 @@ impl Chrome {
         } else {
             view.url()
         };
-        let is_home = tabs.current().home;
-        if !is_home && !tabs.items.iter().any(|t| t.home && t.live().is_some()) {
+        // Wisp draws the page itself. The new tab page has a search field of its own.
+        let internal = tabs.current().home;
+        let settings = tabs.current().settings;
+        let is_home = internal && !settings;
+        if !is_home
+            && !tabs
+                .items
+                .iter()
+                .any(|t| t.home && !t.settings && t.live().is_some())
+        {
             self.home.release_wallpaper();
         }
-        let current = if is_home {
+        let current = if internal {
             ""
         } else {
             url.as_ref()
@@ -543,18 +566,10 @@ impl Chrome {
             Theme::System => window.theme() == Some(winit::window::Theme::Dark),
         };
         let pal = Palette::new(dark, layout.theme == Theme::Obsidian);
-        let selection = Color::from_gray(if dark { 104 } else { 192 });
-        let style = self.gui.egui_ctx.global_style();
-        if style.visuals.dark_mode != dark || style.visuals.selection.bg_fill != selection {
-            let mut visuals = if dark {
-                egui::Visuals::dark()
-            } else {
-                egui::Visuals::light()
-            };
-            visuals.selection.bg_fill = selection;
-            visuals.selection.stroke = Stroke::new(1.5, pal.ink);
-            visuals.hyperlink_color = pal.ink;
-            self.gui.egui_ctx.set_visuals(visuals);
+        let look = (dark, layout.theme == Theme::Obsidian);
+        if self.styled != Some(look) {
+            self.styled = Some(look);
+            pal.style(&self.gui.egui_ctx);
         }
         let expanded = &mut self.expanded;
         let bookmarks = &self.bookmarks;
@@ -586,13 +601,18 @@ impl Chrome {
             let ui = &mut controls;
             let base = if immersive && !toolbar { 0. } else { bar };
             let mut center = None;
+            // Behind a dialog the page is drawn half transparent. Cover the last frame first.
+            if internal && modal.is_some() {
+                p.rect_filled(page, 0, pal.start);
+            }
             if is_home {
-                if modal.is_some() {
-                    p.rect_filled(page, 0, Color::BLACK);
-                }
                 let (r, next) = home.page(ui, page, &pal, &tabs.db);
                 center = Some(r);
                 action = next;
+            } else if settings {
+                action = self
+                    .settings
+                    .show(ui, page, &pal, tabs, layout, self.engine);
             }
             if !immersive {
                 pal.background(root, page);
@@ -602,10 +622,39 @@ impl Chrome {
             };
             let strip =
                 |home: &super::home::Home, r, h| super::tabs::strip(ui, &pal, tabs, home, r, h);
-            let y = bar - 21.;
-            let nav_end = if horizontal { w - 6. } else { w - 159. };
-            let extras = if horizontal || !show_side { 105. } else { 37. };
-            let field = Rect::from_min_max(pos2(150., y - 15.), pos2(nav_end - extras, y + 15.));
+            // The toolbar lies above the page. A sidebar beside the page is as tall as the window.
+            let row = bar - super::layout::TOOLBAR_HEIGHT;
+            let y = row + super::layout::TOOLBAR_HEIGHT / 2.;
+            let title_y = if horizontal { 21. } else { y };
+            let floating = layout.sidebar == Sidebar::Auto || immersive;
+            let x0 = if horizontal || floating {
+                4.
+            } else {
+                page.left()
+            };
+            let nav = if !horizontal && floating {
+                x0 + 70.
+            } else {
+                x0
+            };
+            let private = crate::browser::private::on();
+            let right = if horizontal {
+                w - 6.
+            } else {
+                w - 112. - if private { 46. } else { 0. }
+            };
+            // A narrow window leaves the space to the address.
+            let expand = horizontal || w - nav > 420.;
+            let tools = if horizontal {
+                4.
+            } else {
+                f32::from(u8::from(expand))
+            };
+            let room = (nav + 104., right - tools * 34. - 8.);
+            let middle = (room.0 + room.1) / 2.;
+            let half = ((room.1 - room.0) / 2.).clamp(30., 300.);
+            let field =
+                Rect::from_min_max(pos2(middle - half, y - 17.), pos2(middle + half, y + 17.));
             if toolbar {
                 if immersive {
                     pal.pane(
@@ -615,53 +664,40 @@ impl Chrome {
                         pal.start,
                     );
                 }
-                let title_y = if horizontal { 18. } else { 21. };
-                let drag_left = if horizontal {
-                    if btn(23., 18., Icon::Logo, "Wisp 選單", true, false) {
-                        action = Some(Action::Menu(pos2(9., 37.)));
+                // Everything that is not a control moves the window.
+                let left = if horizontal || floating { 0. } else { x0 };
+                let drag = Rect::from_min_max(pos2(left, 0.), pos2(w, bar));
+                window_drag(ui, window, drag, "drag");
+                if horizontal {
+                    if btn(23., 21., Icon::Logo, "Wisp 選單", true, false) {
+                        action = Some(Action::Menu(pos2(9., 41.)));
                     }
-                    p.vline(46., 8. ..=28., Stroke::new(1., pal.hover));
-                    let end = (w - 180.).min(92. + tabs.visible().len() as f32 * 242.);
+                    let end = (w - if private { 226. } else { 180. })
+                        .min(88. + tabs.visible().len() as f32 * 242.);
                     if let Some(a) = strip(
                         home,
-                        Rect::from_min_max(pos2(56., 3.), pos2(end, 33.)),
+                        Rect::from_min_max(pos2(46., 5.), pos2(end, 37.)),
                         true,
                     ) {
                         action = Some(a);
                     }
-                    end
-                } else {
-                    nav_end
-                };
-                let drag = Rect::from_min_max(pos2(drag_left, 4.), pos2(w - 103., 34.));
-                let titlebar = ui.interact(drag, Id::unique("drag"), Sense::click_and_drag());
-                if titlebar.double_clicked() {
-                    window.set_maximized(!window.is_maximized());
                 }
-                if titlebar.drag_started() {
-                    let _ = window.drag_window();
-                }
-                if crate::browser::private::on() {
-                    let badge = Rect::from_center_size(pos2(w - 133., title_y), vec2(38., 22.));
-                    p.rect_filled(badge, 7, pal.ink);
+                if private {
+                    let badge = Rect::from_center_size(pos2(w - 133., title_y), vec2(40., 22.));
+                    p.rect_filled(badge, 7, pal.accent);
                     p.text(
                         badge.center(),
                         egui::Align2::CENTER_CENTER,
                         "無痕",
                         FontId::proportional(12.),
-                        pal.start,
+                        pal.on_accent,
                     );
                 }
-                p.vline(
-                    w - 106.,
-                    title_y - 10. ..=title_y + 10.,
-                    Stroke::new(1., pal.hover),
-                );
-                if btn(w - 87., title_y, Icon::Min, "最小化", true, false) {
+                if btn(w - 89., title_y, Icon::Min, "最小化", true, false) {
                     window.set_minimized(true);
                 }
                 if btn(
-                    w - 53.,
+                    w - 55.,
                     title_y,
                     if window.is_maximized() {
                         Icon::Restore
@@ -674,22 +710,24 @@ impl Chrome {
                 ) {
                     window.set_maximized(!window.is_maximized());
                 }
-                if btn(w - 19., title_y, Icon::Close, "關閉 Wisp", true, false) {
+                if btn(w - 21., title_y, Icon::Close, "關閉 Wisp", true, false) {
                     action = Some(Action::Close);
                 }
-                if btn(
-                    23.,
-                    y,
-                    Icon::Layout,
-                    "切換頁籤排列  Ctrl+Shift+L",
-                    true,
-                    horizontal,
-                ) {
-                    action = Some(Action::Switch);
+                if nav > x0 {
+                    if btn(x0 + 20., y, Icon::Logo, "工具列選單", true, false) {
+                        action = Some(Action::Menu(pos2(10., bar + 2.)));
+                    }
+                    if btn(x0 + 53., y, Icon::Layout, "切換側欄", true, *expanded) {
+                        if immersive {
+                            *expanded = !*expanded;
+                            window.request_redraw();
+                        } else {
+                            action = Some(Action::Collapse);
+                        }
+                    }
                 }
-                p.vline(44., y - 9. ..=y + 9., Stroke::new(1., pal.hover));
                 if btn(
-                    65.,
+                    nav + 18.,
                     y,
                     Icon::Back,
                     "上一頁  Alt+←",
@@ -699,7 +737,7 @@ impl Chrome {
                     action = Some(Action::Back);
                 }
                 if btn(
-                    97.,
+                    nav + 51.,
                     y,
                     Icon::Forward,
                     "下一頁  Alt+→",
@@ -708,7 +746,7 @@ impl Chrome {
                 ) {
                     action = Some(Action::Forward);
                 }
-                if btn(129., y, Icon::Reload, "重新整理  Ctrl+R", true, false) {
+                if btn(nav + 84., y, Icon::Reload, "重新整理  Ctrl+R", true, false) {
                     action = Some(Action::Reload);
                 }
                 let lifted = ui.ctx().animate_bool_with_time(
@@ -716,17 +754,17 @@ impl Chrome {
                     *editing && !search && !is_home,
                     0.14,
                 );
-                let fill = pal.start.lerp_to_gamma(pal.card, 0.68 + lifted * 0.32);
-                pal.pane(&p, field.expand(lifted), 14, fill);
-                if lifted > 0. {
-                    p.rect_stroke(
-                        field.expand(lifted),
-                        15,
-                        Stroke::new(1., pal.ink.gamma_multiply(lifted * 0.7)),
-                        StrokeKind::Inside,
-                    );
-                }
-                if !is_home && (view.page_zoom() - 1.).abs() > 0.01 && field.width() > 200. {
+                p.rect_filled(field, 9, pal.field.lerp_to_gamma(pal.panel, lifted));
+                p.rect_stroke(
+                    field,
+                    9,
+                    Stroke::new(
+                        1. + 0.5 * lifted,
+                        pal.line.lerp_to_gamma(pal.accent, lifted),
+                    ),
+                    StrokeKind::Inside,
+                );
+                if !internal && (view.page_zoom() - 1.).abs() > 0.01 && field.width() > 200. {
                     let zone = Rect::from_center_size(pos2(field.right() - 60., y), vec2(47., 26.));
                     pal.label(
                         ui,
@@ -755,48 +793,56 @@ impl Chrome {
                 ) {
                     action = Some(Action::Bookmark);
                 }
-                if btn(
-                    field.right() + 21.,
-                    y,
-                    Icon::Expand,
-                    "沉浸模式  Ctrl+Shift+F",
-                    true,
-                    immersive,
-                ) {
+                if expand
+                    && btn(
+                        right - 16.,
+                        y,
+                        Icon::Expand,
+                        "沉浸模式  Ctrl+Shift+F",
+                        true,
+                        immersive,
+                    )
+                {
                     action = Some(Action::Immersive);
                 }
-                if horizontal || !show_side {
+                if horizontal {
+                    if btn(right - 50., y, Icon::Settings, "設定  Ctrl+,", true, false) {
+                        action = Some(Action::Center);
+                    }
                     if btn(
-                        nav_end - 52.,
+                        right - 84.,
+                        y,
+                        Icon::Download,
+                        "下載管理  Ctrl+J",
+                        true,
+                        false,
+                    ) {
+                        action = Some(Action::Downloads);
+                    }
+                    if btn(
+                        right - 118.,
                         y,
                         Icon::Books,
-                        if horizontal && bookmarks.is_empty() {
+                        if bookmarks.is_empty() {
                             "尚無書籤  Ctrl+D"
                         } else {
-                            "切換側欄"
+                            "書籤與常用網站"
                         },
-                        !horizontal || *expanded || !bookmarks.is_empty(),
+                        *expanded || !bookmarks.is_empty(),
                         *expanded,
                     ) {
-                        if horizontal || immersive {
-                            *expanded = !*expanded;
-                            window.request_redraw();
-                        } else {
-                            action = Some(Action::Collapse);
-                        }
-                    }
-                    if horizontal {
-                        if btn(nav_end - 18., y, Icon::Settings, "設定中心", true, false) {
-                            action = Some(Action::Center);
-                        }
-                    } else if btn(nav_end - 18., y, Icon::Logo, "工具列選單", true, false) {
-                        action = Some(Action::Menu(pos2(nav_end - 262., bar + 2.)));
+                        *expanded = !*expanded;
+                        window.request_redraw();
                     }
                 }
                 if btn(
                     field.left() + 17.,
                     y,
-                    Icon::Sliders,
+                    if settings {
+                        Icon::Settings
+                    } else {
+                        Icon::Search
+                    },
                     "搜尋或輸入網址  Ctrl+L",
                     true,
                     false,
@@ -806,9 +852,16 @@ impl Chrome {
             }
             if visible > 1. {
                 let left = visible - side;
+                let base = if horizontal { base } else { 0. };
                 let r = Rect::from_min_max(pos2(left, base), pos2(visible, h));
                 if *expanded || visible > page.left() + 1. {
-                    pal.pane(&p, r, 7, pal.start);
+                    pal.pane(&p, r, 0, pal.start);
+                    // Nothing below the panel may be clicked through it.
+                    ui.interact(r, Id::unique("side-cover"), Sense::click_and_drag());
+                }
+                if !horizontal {
+                    let head = Rect::from_min_size(r.min, vec2(side, 46.));
+                    window_drag(ui, window, head, "side-drag");
                 }
                 let divider = |dy| {
                     p.hline(
@@ -817,14 +870,13 @@ impl Chrome {
                         Stroke::new(1., pal.hover),
                     );
                 };
-                if !horizontal && btn(left + 27., base + 27., Icon::Logo, "側欄選單", true, false)
-                {
-                    action = Some(Action::Menu(pos2(10., base + 48.)));
+                if !horizontal && btn(left + 25., 24., Icon::Logo, "側欄選單", true, false) {
+                    action = Some(Action::Menu(pos2(10., 45.)));
                 }
                 if !horizontal && !immersive {
                     if btn(
-                        visible - 55.,
-                        base + 27.,
+                        visible - 57.,
+                        base + 24.,
                         Icon::Pin,
                         "固定或自動隱藏側欄",
                         true,
@@ -838,8 +890,8 @@ impl Chrome {
                         *expanded = false;
                     }
                     if btn(
-                        visible - 23.,
-                        base + 27.,
+                        visible - 24.,
+                        base + 24.,
                         Icon::Fold,
                         "收合側欄  Ctrl+Shift+B",
                         true,
@@ -848,8 +900,8 @@ impl Chrome {
                         action = Some(Action::Collapse);
                     }
                 } else if btn(
-                    visible - 23.,
-                    base + 27.,
+                    visible - 24.,
+                    base + 24.,
                     Icon::Fold,
                     "隱藏面板",
                     true,
@@ -871,9 +923,8 @@ impl Chrome {
                 ) {
                     action = Some(a);
                 }
-                divider(60. + favorites_height);
                 let offset = if !horizontal {
-                    let top = base + 71. + favorites_height;
+                    let top = base + 64. + favorites_height;
                     let bottom = (h
                         - 54.
                         - if bookmarks.is_empty() {
@@ -886,7 +937,9 @@ impl Chrome {
                     if let Some(a) = strip(home, r, false) {
                         action = Some(a);
                     }
-                    (bottom - base).min(107. + favorites_height + tabs.visible().len() as f32 * 42.)
+                    (bottom - base).min(
+                        100. + favorites_height + tabs.visible().len() as f32 * super::tabs::STEP,
+                    )
                 } else {
                     60. + favorites_height
                 };
@@ -928,7 +981,7 @@ impl Chrome {
                 let btn = |x, y, icon, label, enabled, active| {
                     pal.button(ui, pos2(x, y), icon, label, enabled, active)
                 };
-                divider(h - base - 49.);
+                divider(h - base - 48.);
                 if ui
                     .interact(
                         Rect::from_min_max(pos2(left + 7., h - 45.), pos2(visible - 108., h - 6.)),
@@ -961,12 +1014,12 @@ impl Chrome {
                 if btn(
                     visible - 91.,
                     h - 24.,
-                    Icon::Search,
-                    "快速搜尋  Ctrl+K",
+                    Icon::Download,
+                    "下載管理  Ctrl+J",
                     true,
                     false,
                 ) {
-                    action = Some(Action::Search);
+                    action = Some(Action::Downloads);
                 }
                 if btn(
                     visible - 58.,
@@ -983,9 +1036,9 @@ impl Chrome {
                     ui,
                     pos2(visible - 25., h - 24.),
                     Icon::Settings,
-                    "側欄設定中心",
+                    "設定  Ctrl+,",
                     true,
-                    false,
+                    settings,
                 ) {
                     action = Some(Action::Center);
                 }
@@ -999,22 +1052,52 @@ impl Chrome {
                     layout.width = pt.x.clamp(184., 420.).round();
                 }
             } else if !horizontal && !immersive && page.left() > 10. {
-                if btn(23., 73., Icon::Unfold, "展開側欄  Ctrl+Shift+B", true, true) {
+                if btn(24., 24., Icon::Logo, "側欄選單", true, false) {
+                    action = Some(Action::Menu(pos2(10., 45.)));
+                }
+                for (dy, icon, label, on, next) in [
+                    (
+                        58.,
+                        Icon::Download,
+                        "下載管理  Ctrl+J",
+                        false,
+                        Action::Downloads,
+                    ),
+                    (
+                        24.,
+                        Icon::Settings,
+                        "設定  Ctrl+,",
+                        settings,
+                        Action::Center,
+                    ),
+                ] {
+                    if btn(24., h - dy, icon, label, true, on) {
+                        action = Some(next);
+                    }
+                }
+                if btn(
+                    24.,
+                    60.,
+                    Icon::Unfold,
+                    "展開側欄  Ctrl+Shift+B",
+                    true,
+                    false,
+                ) {
                     action = Some(Action::Collapse);
                 }
                 if let Some(a) = strip(
                     home,
-                    Rect::from_min_max(pos2(6., 96.), pos2(42., h - 6.)),
+                    Rect::from_min_max(pos2(6., 84.), pos2(42., h - 80.)),
                     false,
                 ) {
                     action = Some(a);
                 }
             }
 
-            let mut inline = field.shrink2(vec2(34., 5.));
+            let mut inline = field.shrink2(vec2(36., 6.));
             // The page cannot draw here, so this is where a warning is reliable.
             if toolbar
-                && !is_home
+                && !internal
                 && let Some((text, hint)) = url.as_ref().and_then(warning)
             {
                 let chip = Rect::from_min_size(
@@ -1027,12 +1110,12 @@ impl Chrome {
                     .on_hover_text(hint);
                 inline.min.x = chip.right() + 8.;
             }
-            if !is_home && (view.page_zoom() - 1.).abs() > 0.01 && field.width() > 200. {
+            if !internal && (view.page_zoom() - 1.).abs() > 0.01 && field.width() > 200. {
                 inline.max.x -= 52.;
             }
             #[cfg(windows)]
             if toolbar
-                && !is_home
+                && !internal
                 && modal.is_none()
                 && !*editing
                 && let Some(user) = &self.fill
@@ -1165,18 +1248,11 @@ impl Chrome {
             } else if modal == Some(Dialog::Passwords) {
                 #[cfg(windows)]
                 {
-                    let site = url
-                        .as_ref()
-                        .filter(|_| {
-                            !tabs.current().native()
-                                && !is_home
-                                && pane.is_none()
-                                && view.load_status() == libservo::LoadStatus::Complete
-                        })
-                        .and_then(crate::browser::credentials::Site::from_url);
-                    action = self
-                        .passwords
-                        .show(root, &pal, window, site, &mut self.password_copy);
+                    if let Some(site) = &self.vault_site {
+                        action =
+                            self.passwords
+                                .show(root, &pal, window, site, &mut self.password_copy);
+                    }
                 }
             } else if modal == Some(Dialog::Page) {
                 if let Some((prompt, area)) = &mut prompt {
@@ -1184,17 +1260,9 @@ impl Chrome {
                 }
             } else if modal == Some(Dialog::RecoverSession) {
                 action = super::tools::recover_session(root, &pal, tabs);
-            } else if modal == Some(Dialog::SiteData) {
-                action = self.site_data.show(root, &pal);
-            } else if modal == Some(Dialog::Permissions) {
-                action = super::tools::permissions(root, &pal, tabs);
-            } else if modal == Some(Dialog::Fonts) {
-                action = self.font_panel.show(root, &pal);
             } else if matches!(modal, Some(Dialog::Downloads | Dialog::ConfirmExit)) {
                 action =
                     super::tools::downloads(root, &pal, tabs, modal == Some(Dialog::ConfirmExit));
-            } else if let Some(Dialog::Center(confirm)) = modal {
-                action = super::tools::settings(root, &pal, tabs, self.engine, confirm);
             } else if modal == Some(Dialog::Find) {
                 action = self.find.panel(root, &pal, page);
             } else if let Some(Dialog::Tab(id, at)) = modal {
@@ -1231,6 +1299,7 @@ impl Chrome {
                         bookmarks
                     },
                     candidates.len(),
+                    tabs,
                 );
                 if next.is_some() {
                     action = next;
@@ -1270,7 +1339,7 @@ impl Chrome {
                         egui::Align2::LEFT_CENTER,
                         "搜尋或輸入網址",
                         FontId::proportional(16.),
-                        Color::from_gray(218),
+                        pal.muted,
                     );
                 }
                 let edit = ui.place(
@@ -1282,7 +1351,7 @@ impl Chrome {
                         } else {
                             14.
                         }))
-                        .text_color(if central { Color::WHITE } else { pal.ink })
+                        .text_color(pal.ink)
                         .frame(egui::Frame::NONE)
                         .desired_width(input.width())
                         .hint_text(

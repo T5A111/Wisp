@@ -6,14 +6,14 @@ use adblock::{
 use content_security_policy::Destination as D;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::BTreeSet,
 };
 use url::Url;
 
 pub struct Filter {
     engine: Engine,
     pub enabled: Cell<bool>,
-    exceptions: RefCell<HashSet<String>>,
+    exceptions: RefCell<BTreeSet<String>>,
     pub easylist: bool,
 }
 
@@ -37,7 +37,7 @@ fn kind(destination: &D) -> &'static str {
 }
 
 impl Filter {
-    pub fn load(enabled: bool) -> Self {
+    pub fn load(enabled: bool, allowed: &str) -> Self {
         let list = std::env::var_os("LOCALAPPDATA")
             .map(|dir| std::path::PathBuf::from(dir).join("Wisp"))
             .and_then(|dir| {
@@ -59,6 +59,7 @@ impl Filter {
         let mut filter = Self::parse(list.unwrap_or_default());
         filter.easylist = full;
         filter.enabled.set(full && enabled);
+        filter.exceptions = RefCell::new(allowed.split_whitespace().map(Into::into).collect());
         filter
     }
     fn parse(text: String) -> Self {
@@ -77,13 +78,15 @@ impl Filter {
         site.host_str()
             .is_some_and(|host| self.exceptions.borrow().contains(host))
     }
-    pub fn toggle_site(&self, site: &Url) {
-        if let Some(host) = site.host_str() {
-            let mut sites = self.exceptions.borrow_mut();
-            if !sites.remove(host) {
-                sites.insert(host.to_owned());
-            }
+    pub fn toggle_site(&self, host: &str) {
+        let mut sites = self.exceptions.borrow_mut();
+        if !sites.remove(host) {
+            sites.insert(host.to_owned());
         }
+    }
+    /// Sites whose ads are not blocked.
+    pub fn sites(&self) -> Vec<String> {
+        self.exceptions.borrow().iter().cloned().collect()
     }
     pub fn blocks(&self, site: &Url, source: &Url, target: &Url, dest: &D, method: &str) -> bool {
         if !self.enabled.get()
@@ -115,9 +118,9 @@ fn resource_policy() {
     ));
     assert!(!filter.blocks(&page, &ad, &ad, &D::Script, "GET"));
     assert!(!filter.blocks(&page, &page, &ad, &D::Image, "GET"));
-    filter.toggle_site(&page);
+    filter.toggle_site("news.example");
     assert!(!blocked());
-    filter.toggle_site(&page);
+    filter.toggle_site("news.example");
     filter.enabled.set(false);
     assert!(!blocked());
 }

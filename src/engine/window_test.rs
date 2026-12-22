@@ -21,6 +21,8 @@ mod pdf;
 mod print;
 #[path = "security_test.rs"]
 mod security;
+#[path = "settings_test.rs"]
+mod settings;
 #[path = "stream_test.rs"]
 mod stream;
 #[path = "stress_test.rs"]
@@ -584,7 +586,7 @@ fn render_scroll_resize() {
                         .is_empty()
                 );
                 host.action(Action::RemoveData(Some("example.org".into())));
-                assert!(host.chrome.site_data.sites.is_empty());
+                assert!(host.chrome.settings.site_data.sites.is_empty());
             }
             "verify" => assert!(cookies.is_empty()),
             _ => panic!("unknown profile test stage"),
@@ -1593,18 +1595,11 @@ fn render_scroll_resize() {
     }
     let before = host.view.page_title().unwrap();
     let id = host.view.id();
-    click(host, egui::pos2(27., 69.));
+    click(host, egui::pos2(25., 24.));
     assert!(host.chrome.modal() && !host.over_page());
     capture_overlay(host, "glass-menu");
-    click(host, egui::pos2(94., 268.));
-    assert!(host.chrome.modal());
-    capture_overlay(host, "settings-center");
-    host.action(Action::Settings);
-    capture_overlay(host, "glass-settings");
-    assert!(!host.over_page());
-    click(host, egui::pos2(669., 294.));
-    assert_eq!(host.chrome.layout.theme, crate::ui::layout::Theme::Obsidian);
     host.action(Action::Dismiss);
+    host.chrome.layout.theme = crate::ui::layout::Theme::Obsidian;
     capture_overlay(host, "glass-obsidian");
     host.action(Action::Search);
     capture_overlay(host, "glass-search");
@@ -1612,7 +1607,7 @@ fn render_scroll_resize() {
     host.action(Action::Dismiss);
     host.draw();
     host.chrome.layout.theme = crate::ui::layout::Theme::Light;
-    click(host, egui::pos2(23., 21.));
+    host.action(Action::Switch);
     assert!(host.chrome.layout.horizontal);
     until(&mut events, &mut app, |t| {
         t.contains("2 col") && t != before && t.rsplit("y=").next() == before.rsplit("y=").next()
@@ -1620,7 +1615,7 @@ fn render_scroll_resize() {
     let host = app.host.as_ref().unwrap();
     assert_eq!(id, host.view.id());
     let host = app.host.as_mut().unwrap();
-    click(host, egui::pos2(23., 18.));
+    click(host, egui::pos2(23., 21.));
     assert!(host.chrome.modal());
     host.draw();
     click(host, egui::pos2(550., 350.));
@@ -1818,8 +1813,14 @@ fn pump_until(
         }
         assert!(
             start.elapsed() < Duration::from_secs(24),
-            "Timeout {what}, live {}, title {:?}, status {:?}",
+            "Timeout {what}, live {}, kept {:?}, title {:?}, status {:?}",
             live(host),
+            host.tabs
+                .items
+                .iter()
+                .filter(|t| t.live().is_some())
+                .map(|t| (t.id, &t.title, &t.protected))
+                .collect::<Vec<_>>(),
             host.view.page_title(),
             host.view.load_status()
         );
@@ -2241,7 +2242,7 @@ fn phase_three(events: &mut EventLoop<Event>, app: &mut App) {
     h.action(Action::New);
     capture_overlay(h, "home-vertical");
     assert!(h.tabs.current().home && !h.over_page() && h.chrome.editing);
-    click(h, egui::pos2(203., 113.));
+    click(h, egui::pos2(203., 71.));
     capture_overlay(h, "home-editor");
     assert!(h.chrome.modal());
     click(h, egui::pos2(481., 403.));
@@ -2259,8 +2260,8 @@ fn phase_three(events: &mut EventLoop<Event>, app: &mut App) {
         "https://example.org/"
     );
     h.draw();
-    let source = egui::pos2(202., 113.);
-    let target = egui::pos2(37., 113.);
+    let source = egui::pos2(202., 71.);
+    let target = egui::pos2(37., 71.);
     for (pos, pressed) in [(source, Some(true)), (target, None), (target, Some(false))] {
         let input = h.chrome.gui.egui_winit.egui_input_mut();
         input.events.push(egui::Event::PointerMoved(pos));

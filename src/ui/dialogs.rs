@@ -2,12 +2,19 @@ use super::{
     chrome_overlay::{Action, Dialog},
     glass::Palette,
     icons::{self, Icon},
-    layout::{Layout, Theme},
+    layout::Layout,
 };
-use egui::{Align2, Color32 as Color, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use crate::browser::tab_manager::Tabs;
+use egui::{Align2, Color32 as Color, FontId, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use url::Url;
-fn menu(ui: &mut Ui, anchor: egui::Pos2, pal: &Palette, layout: &Layout) -> Option<Action> {
-    let rows = [
+fn menu(
+    ui: &mut Ui,
+    anchor: egui::Pos2,
+    pal: &Palette,
+    layout: &Layout,
+    tabs: &Tabs,
+) -> Option<Action> {
+    let mut rows = vec![
         (Icon::Search, "快速搜尋", "Ctrl+K", Action::Search),
         (
             Icon::Layout,
@@ -31,21 +38,42 @@ fn menu(ui: &mut Ui, anchor: egui::Pos2, pal: &Palette, layout: &Layout) -> Opti
             "Ctrl+Shift+N",
             Action::Private,
         ),
-        (Icon::Books, "歷史紀錄", "Ctrl+H", Action::History),
+        (Icon::History, "歷史紀錄", "Ctrl+H", Action::History),
         (Icon::Download, "下載管理", "Ctrl+J", Action::Downloads),
         (Icon::Print, "列印", "Ctrl+P", Action::Print),
-        (Icon::Settings, "設定中心", "", Action::Center),
         (
             Icon::Profile,
             "切換工作空間",
             "Ctrl+Shift+S",
             Action::Spaces,
         ),
+        (Icon::Settings, "設定", "Ctrl+,", Action::Center),
     ];
-    let size = vec2(258., 348.);
+    let site = tabs.current();
+    if tabs.filter.enabled.get()
+        && !site.home
+        && matches!(site.url.scheme(), "http" | "https")
+        && let Some(host) = site.url.host_str()
+    {
+        rows.insert(
+            7,
+            (
+                Icon::Shield,
+                if tabs.filter.excepted(&site.url) {
+                    "恢復攔截此網站的廣告"
+                } else {
+                    "不攔截此網站的廣告"
+                },
+                "",
+                Action::AllowAds(host.into()),
+            ),
+        );
+    }
+    let split = 7;
+    let size = vec2(270., rows.len() as f32 * 36. + 24.);
     let panel = Rect::from_min_size(anchor.min(ui.max_rect().max - size), size);
     let p = ui.painter();
-    pal.pane(p, panel, 14, pal.start);
+    pal.pane(p, panel, 12, pal.panel);
     if ui.input(|i| {
         i.key_pressed(egui::Key::Escape)
             || (i.pointer.any_pressed()
@@ -57,16 +85,16 @@ fn menu(ui: &mut Ui, anchor: egui::Pos2, pal: &Palette, layout: &Layout) -> Opti
     }
     let mut chosen = None;
     for (i, (icon, label, hint, command)) in rows.into_iter().enumerate() {
-        let gap = if i >= 7 { 8. } else { 0. };
+        let gap = if i >= split { 8. } else { 0. };
         let rect = Rect::from_min_size(
             panel.min + vec2(8., 8. + i as f32 * 36. + gap),
-            vec2(242., 36.),
+            vec2(254., 36.),
         );
-        if i == 7 {
+        if i == split {
             p.hline(
                 rect.left() + 6. ..=rect.right() - 6.,
                 rect.top() - 4.,
-                Stroke::new(1., pal.hover),
+                Stroke::new(1., pal.line),
             );
         }
         let response = ui
@@ -77,7 +105,7 @@ fn menu(ui: &mut Ui, anchor: egui::Pos2, pal: &Palette, layout: &Layout) -> Opti
                 rect,
                 8,
                 if response.is_pointer_button_down_on() {
-                    pal.card
+                    pal.well
                 } else {
                     pal.hover
                 },
@@ -109,12 +137,13 @@ pub(super) fn show(
     ui: &mut Ui,
     dialog: Dialog,
     pal: &Palette,
-    layout: &mut Layout,
+    layout: &Layout,
     bookmarks: &[(Url, String)],
     suggestions: usize,
+    tabs: &Tabs,
 ) -> (Option<Action>, Option<Rect>) {
     if let Dialog::Menu(anchor) = dialog {
-        return (menu(ui, anchor, pal, layout), None);
+        return (menu(ui, anchor, pal, layout, tabs), None);
     }
     let mut action = None;
     let mut input = None;
@@ -127,7 +156,7 @@ pub(super) fn show(
     let height = if search {
         112. + suggestions as f32 * 32.
     } else {
-        280.
+        (h - 120.).clamp(280., 460.)
     };
     let fade = ui
         .ctx()
@@ -137,7 +166,7 @@ pub(super) fn show(
         pos2(w / 2., h * 0.43 + 6. * (1. - fade)),
         vec2(width, height),
     );
-    pal.pane(&p, panel, 16, pal.start);
+    pal.pane(&p, panel, 16, pal.panel);
     let x = panel.left();
     let y = panel.top();
     let text = |dx, dy, txt: &str, px, color| {
@@ -159,7 +188,13 @@ pub(super) fn show(
         action = Some(Action::Dismiss);
     }
     if dialog == Dialog::History {
-        text(22., 28., "歷史紀錄", 18., pal.ink);
+        p.text(
+            pos2(x + 22., y + 28.),
+            Align2::LEFT_CENTER,
+            "歷史紀錄",
+            super::glass::strong(18.),
+            pal.ink,
+        );
         if pal.button(
             ui,
             pos2(panel.right() - 25., y + 28.),
@@ -194,131 +229,9 @@ pub(super) fn show(
                 }
             }
         });
-    } else if dialog == Dialog::Settings {
-        text(22., 28., "外觀設定", 18., pal.ink);
-        if pal.button(
-            ui,
-            pos2(panel.right() - 25., y + 28.),
-            Icon::Close,
-            "關閉設定",
-            true,
-            false,
-        ) {
-            action = Some(Action::Dismiss);
-        }
-        let cell = (width - 40.) / 4.;
-        for (i, (theme, name, tint)) in [
-            (Theme::Dark, "石墨灰", 35),
-            (Theme::Light, "珍珠白", 237),
-            (Theme::Obsidian, "曜石黑", 13),
-            (Theme::System, "跟隨系統", 126),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let r = Rect::from_min_size(
-                pos2(x + 20. + cell * i as f32, y + 58.),
-                vec2(cell - 5., 65.),
-            );
-            let response = ui
-                .interact(r, Id::unique(("theme", i)), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.clicked() {
-                layout.theme = theme;
-            }
-            let selected = theme == layout.theme;
-            p.rect_filled(
-                r,
-                10,
-                if selected || response.hovered() {
-                    pal.hover
-                } else {
-                    pal.end
-                },
-            );
-            p.rect_stroke(
-                r,
-                10,
-                Stroke::new(
-                    1.,
-                    if selected || response.has_focus() {
-                        pal.ink
-                    } else {
-                        pal.hover
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-            p.circle_filled(r.center() - vec2(0., 11.), 10., Color::from_gray(tint));
-            if selected {
-                icons::draw(
-                    &p,
-                    r.center() - vec2(0., 11.),
-                    Icon::Check,
-                    if tint > 155 {
-                        Color::BLACK
-                    } else {
-                        Color::WHITE
-                    },
-                    true,
-                );
-            }
-            p.circle_stroke(r.center() - vec2(0., 11.), 10., Stroke::new(1., pal.muted));
-            p.text(
-                r.center() + vec2(0., 14.),
-                Align2::CENTER_CENTER,
-                name,
-                FontId::proportional(13.),
-                pal.ink,
-            );
-        }
-        for (i, (label, value)) in [
-            ("網站圖示保留原色", &mut layout.color_icons),
-            ("Ctrl + L 開啟浮動搜尋框", &mut layout.spotlight),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let row = Rect::from_min_size(
-                pos2(x + 22., y + 139. + i as f32 * 41.),
-                vec2(width - 44., 38.),
-            );
-            let resp = ui
-                .interact(row, Id::unique(label), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if resp.clicked() {
-                *value = !*value;
-            }
-            if resp.hovered() || resp.has_focus() {
-                p.rect_filled(row, 7, pal.hover);
-            }
-            pal.label(ui, row, label, 14., pal.ink);
-            let c = row.right_center() - vec2(22., 0.);
-            p.rect_filled(
-                Rect::from_center_size(c, vec2(36., 20.)),
-                10,
-                if *value {
-                    pal.ink
-                } else {
-                    pal.muted.gamma_multiply(0.4)
-                },
-            );
-            p.circle_filled(
-                c + vec2(if *value { 8. } else { -8. }, 0.),
-                7.,
-                if *value { pal.start } else { pal.ink },
-            );
-        }
-        text(
-            22.,
-            248.,
-            "切換排列  Ctrl+Shift+L      沉浸模式  Ctrl+Shift+F",
-            13.,
-            pal.muted,
-        );
     } else {
         let r = Rect::from_min_size(panel.min + vec2(13., 13.), vec2(width - 26., 48.));
-        pal.pane(&p, r, 10, pal.card);
+        p.rect_filled(r, 10, pal.well);
         icons::draw(
             &p,
             r.left_center() + vec2(24., 0.),

@@ -2,10 +2,10 @@ use egui::{Rect, pos2};
 use std::{fs, path::PathBuf};
 use winit::dpi::PhysicalSize;
 
-pub const TOOLBAR_HEIGHT: f32 = 42.;
-pub const TAB_HEIGHT: f32 = 36.;
+pub const TOOLBAR_HEIGHT: f32 = 48.;
+pub const TAB_HEIGHT: f32 = 40.;
 pub const RAIL: f32 = 48.;
-pub const GAP: f32 = 7.;
+pub const GAP: f32 = 8.;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Sidebar {
@@ -97,7 +97,7 @@ impl Layout {
         }
     }
     pub fn panel_width(self, width: f32) -> f32 {
-        self.width.min((width - 320.).max(RAIL))
+        self.width.min((width - 376.).max(RAIL))
     }
     pub fn bar_height(self) -> f32 {
         TOOLBAR_HEIGHT + if self.horizontal { TAB_HEIGHT } else { 0. }
@@ -172,11 +172,11 @@ fn bounds_follow_dpi_and_layout() {
     let mut layout = Layout::default();
     let size = PhysicalSize::new(1800, 1200);
     let v = layout.viewport(size, 1.5, false);
-    assert!(v.contains(360., 63.));
-    assert!(!v.contains(359., 63.));
-    assert!(!v.contains(360., 62.));
+    assert!(v.contains(360., 72.));
+    assert!(!v.contains(359., 72.));
+    assert!(!v.contains(360., 71.));
     layout.collapse();
     assert_eq!(layout.viewport(size, 1.5, false).x, 72);
     layout.horizontal = true;
-    assert_eq!(layout.viewport(size, 1.5, false).y, 117);
+    assert_eq!(layout.viewport(size, 1.5, false).y, 132);
 }

@@ -27,6 +27,11 @@ pub struct Home {
     pub color: bool,
 }
 
+/// Text that lies directly on the wallpaper.
+fn front(pal: &Palette) -> C {
+    if pal.dark { C::WHITE } else { pal.ink }
+}
+
 impl Home {
     pub(super) fn cached_icon(&self, url: &Url) -> Option<&Favicon> {
         if !matches!(url.scheme(), "http" | "https") {
@@ -119,8 +124,8 @@ impl Home {
         let full = ui.max_rect();
         let panel = Rect::from_center_size(full.center(), vec2(410., 254.));
         let at = |x, y| panel.min + vec2(x, y);
-        p.rect_filled(full, 0, C::from_black_alpha(110));
-        pal.pane(&p, panel, 16, pal.start);
+        pal.scrim(ui);
+        pal.pane(&p, panel, 16, pal.panel);
         if ui.input(|i| {
             i.key_pressed(egui::Key::Escape)
                 || i.pointer.any_pressed()
@@ -156,7 +161,7 @@ impl Home {
             (110., "網址，如 example.com", &mut self.target),
         ] {
             let r = Rect::from_min_size(at(20., y), vec2(370., 40.));
-            pal.pane(&p, r, 8, pal.card);
+            p.rect_filled(r, 8, pal.well);
             if value.is_empty() {
                 p.text(
                     r.left_center() + vec2(14., 0.),
@@ -190,7 +195,7 @@ impl Home {
                 r,
                 9,
                 if primary {
-                    pal.ink
+                    pal.accent
                 } else if res.hovered() {
                     pal.card
                 } else {
@@ -202,7 +207,7 @@ impl Home {
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(14.),
-                if primary { pal.start } else { pal.ink },
+                if primary { pal.on_accent } else { pal.ink },
             );
             res.clicked()
         };
@@ -286,6 +291,7 @@ impl Home {
         let p = ui.painter().with_clip_rect(area);
         let mut action = None;
         let mut drop_at = None;
+        let front = front(pal);
         for i in 0..count {
             let col = i % cols;
             let row = i / cols;
@@ -313,28 +319,20 @@ impl Home {
                 Sense::click_and_drag(),
             );
             let over = res.hovered() || res.has_focus();
-            let fill = if side {
-                if over { pal.card } else { pal.hover }
-            } else if over {
-                C::from_white_alpha(75)
+            let base = if side { pal.field } else { pal.panel };
+            let fill = if over {
+                base.lerp_to_gamma(pal.ink, 0.1)
             } else {
-                C::from_black_alpha(90)
+                base
             };
             p.rect_filled(r, if side { 9 } else { 14 }, fill);
             p.rect_stroke(
                 r,
                 if side { 9 } else { 14 },
-                Stroke::new(
-                    1.,
-                    if side {
-                        pal.hover
-                    } else {
-                        C::from_white_alpha(43)
-                    },
-                ),
+                Stroke::new(1., pal.line),
                 StrokeKind::Inside,
             );
-            let ink = if side { pal.ink } else { C::WHITE };
+            let ink = pal.ink;
             let Some(site) = site else {
                 icons::draw(&p, c, Icon::Plus, ink, false);
                 if res.on_hover_text("新增常用網站").clicked() {
@@ -391,7 +389,7 @@ impl Home {
                     Align2::CENTER_CENTER,
                     label,
                     FontId::proportional(13.),
-                    C::WHITE,
+                    front,
                 );
             }
             if res.clicked() {
@@ -455,7 +453,17 @@ impl Home {
         let p = ui.painter().with_clip_rect(page);
         let ratio = page.aspect_ratio() / (tex.resolution_vec2().x / tex.resolution_vec2().y);
         let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(ratio.min(1.), (1. / ratio).min(1.)));
-        p.image(tex.id(), page, uv, C::from_gray(202));
+        p.image(
+            tex.id(),
+            page,
+            uv,
+            C::from_gray(if pal.dark { 184 } else { 255 }),
+        );
+        if !pal.dark {
+            // Haze over the same picture, so it stays quiet behind dark text.
+            p.rect_filled(page, 0, C::from_rgba_unmultiplied(236, 242, 244, 178));
+        }
+        let front = front(pal);
         let now = chrono::Local::now();
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs((60 - now.second()) as u64));
@@ -474,30 +482,24 @@ impl Home {
                 c - vec2(0., 124.),
                 Align2::CENTER_CENTER,
                 now.format("%H:%M").to_string(),
-                FontId::proportional(76.),
-                C::WHITE,
+                FontId::new(84., egui::FontFamily::Name("Clock".into())),
+                front,
             );
         }
         p.text(
             c - vec2(0., if compact { 55. } else { 64. }),
             Align2::CENTER_CENTER,
             date,
-            FontId::proportional(16.),
-            C::WHITE,
+            FontId::proportional(15.),
+            front,
         );
         let r = Rect::from_center_size(c, vec2((page.width() - 44.).min(520.), 50.));
-        p.rect_filled(r, 25, C::from_black_alpha(125));
-        p.rect_stroke(
-            r,
-            25,
-            Stroke::new(1., C::from_white_alpha(68)),
-            StrokeKind::Inside,
-        );
+        pal.pane(&p, r, 12, pal.panel);
         icons::draw(
             &p,
             r.left_center() + vec2(27., 0.),
             Icon::Search,
-            C::WHITE,
+            pal.muted,
             false,
         );
         let area = Rect::from_min_max(pos2(page.left() + 10., y + 52.), page.max - vec2(10., 0.));

@@ -51,12 +51,12 @@ pub(super) fn show(
                 .map(|line| line.chars().take(400).count().div_ceil(columns).max(1))
                 .sum();
             let field = matches!(dialog, SimpleDialog::Prompt(_));
-            112. + (lines as f32 * 18.).clamp(18., 110.) + if field { 32. } else { 0. }
+            134. + (lines as f32 * 19.).clamp(19., 110.) + if field { 44. } else { 0. }
         }
-        Kind::Permission { .. } => 128.,
+        Kind::Permission { .. } => 154.,
         #[cfg(windows)]
-        Kind::Save { .. } => 172.,
-        _ => 212.,
+        Kind::Save { .. } => 208.,
+        _ => 274.,
     };
     let panel = Rect::from_center_size(
         pos2(page.center().x, page.top() + height / 2. + 24.),
@@ -64,7 +64,7 @@ pub(super) fn show(
     );
     ui.painter()
         .rect_filled(page, 0, egui::Color32::from_black_alpha(90));
-    pal.pane(ui.painter(), panel, 14, pal.start);
+    pal.pane(ui.painter(), panel, 14, pal.panel);
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(20.)));
     body.visuals_mut().override_text_color = Some(pal.ink);
     let mut reply = None;
@@ -331,7 +331,7 @@ fn picker(
     }
     let mut picked = highlight.filter(|id| enter && enabled.contains(id));
 
-    pal.pane(ui.painter(), panel, 10, pal.start);
+    pal.pane(ui.painter(), panel, 10, pal.panel);
     let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(6.)));
     list.visuals_mut().override_text_color = Some(pal.ink);
     let mut reply = None;

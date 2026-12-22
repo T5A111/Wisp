@@ -146,7 +146,11 @@ fn phase11c_input() {
 
     // The event order winit reports for Windows Bopomofo input.
     b.run("log.length=0");
-    b.wait("window focus", |h| h.focused_ime().is_some());
+    // Windows may deny a new window the foreground, so claim it.
+    b.wait("window focus", |h| {
+        h.window.focus_window();
+        h.focused_ime().is_some()
+    });
     for event in [
         Ime::Enabled,
         Ime::Preedit("ㄓㄨㄥ".into(), Some((9, 9))),
@@ -253,6 +257,7 @@ fn phase11c_input() {
     b.expect("window.r", "false");
     b.run("setTimeout(()=>{window.r=prompt('驗證碼','12')},0)");
     b.prompt();
+    capture_overlay(b.host(), "phase11c-prompt");
     if let Some(p) = b.host().delegate.prompts.borrow_mut().first(|_| true)
         && let Kind::Dialog { value, .. } = &mut p.kind
     {

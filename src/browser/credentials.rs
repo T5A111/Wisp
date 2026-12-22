@@ -11,8 +11,66 @@ use winit::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Site(String);
+
+const PREFIX: &str = "Wisp:v1:";
+
+/// The sites Wisp has a password for, with the account names. Passwords are not read.
+pub fn saved() -> io::Result<Vec<(Site, String)>> {
+    // Tests must not depend on, or show, what the user of this computer saved.
+    if cfg!(test) {
+        return Ok(vec![]);
+    }
+    let filter: Vec<u16> = format!("{PREFIX}*").encode_utf16().chain([0]).collect();
+    let (mut count, mut list) = (0, ptr::null_mut());
+    // SAFETY: filter is a live NUL-terminated buffer and both results are writable.
+    if unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut list) } == 0 {
+        let e = io::Error::last_os_error();
+        return if e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+            Ok(vec![])
+        } else {
+            Err(e)
+        };
+    }
+    let text = |raw: *const u16| {
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: Windows terminates both names, which are at most 32767 long.
+        let units = unsafe {
+            let len = (0..32768).position(|n| *raw.add(n) == 0)?;
+            std::slice::from_raw_parts(raw, len)
+        };
+        String::from_utf16(units).ok()
+    };
+    // SAFETY: on success the list holds `count` live records in one allocation.
+    let records = unsafe { std::slice::from_raw_parts(list, count as usize) };
+    let mut sites: Vec<_> = records
+        .iter()
+        .filter_map(|record| {
+            // SAFETY: every entry points into the same allocation.
+            let record = unsafe { record.as_ref()? };
+            let site = text(record.TargetName)?.strip_prefix(PREFIX)?.to_owned();
+            // Passwords came along unasked. Do not leave copies in freed memory.
+            if !record.CredentialBlob.is_null() {
+                // SAFETY: the blob is a writable part of the allocation Wisp owns.
+                unsafe {
+                    std::slice::from_raw_parts_mut(
+                        record.CredentialBlob,
+                        record.CredentialBlobSize as usize,
+                    )
+                }
+                .zeroize();
+            }
+            Some((Site(site), text(record.UserName).unwrap_or_default()))
+        })
+        .collect();
+    // SAFETY: the list came from CredEnumerateW and is not used afterwards.
+    unsafe { CredFree(list.cast()) };
+    sites.sort();
+    Ok(sites)
+}
 
 impl Site {
     pub fn from_url(url: &url::Url) -> Option<Self> {
@@ -26,7 +84,7 @@ impl Site {
         &self.0
     }
     fn target(&self) -> Vec<u16> {
-        format!("Wisp:v1:{}", self.0)
+        format!("{PREFIX}{}", self.0)
             .encode_utf16()
             .chain([0])
             .collect()

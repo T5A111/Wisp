@@ -1349,6 +1349,21 @@ impl ServoHost {
         self.chrome.home.focus = home;
         id
     }
+    /// Show the settings, in the tab that already has them if there is one.
+    fn open_settings(&mut self) {
+        let open = self.tabs.local().find(|t| t.settings).map(|t| t.id);
+        if let Some(id) = open {
+            self.activate(id);
+        } else {
+            self.open_tab(Url::parse("about:blank").unwrap(), true);
+            let tab = self.tabs.items.last_mut().unwrap();
+            tab.settings = true;
+            tab.title = "設定".into();
+            self.chrome.home.focus = false;
+        }
+        self.chrome.settings.refresh();
+        self.window.set_title("設定 — Wisp");
+    }
     fn action(&mut self, action: Action) -> bool {
         #[cfg(windows)]
         if let Some(job) = &mut self.print {
@@ -1439,7 +1454,6 @@ impl ServoHost {
                     .permissions
                     .set(&self.tabs.db, &site, feature, None);
                 self.sync_grants();
-                self.chrome.act(Action::Permissions, &self.view);
             }
             Action::OpenUrl(url) => {
                 self.open_tab(url, false);
@@ -1584,44 +1598,45 @@ impl ServoHost {
                     _ => 0,
                 });
             }
-            Action::Filter(site) => {
-                if site {
-                    self.tabs.filter.toggle_site(&self.tabs.current().url);
-                } else {
-                    let enabled = !self.tabs.filter.enabled.get();
-                    self.tabs.filter.enabled.set(enabled);
-                    self.tabs.db.set_option("block", u64::from(enabled));
-                }
-                self.chrome.act(Action::Center, &self.view);
+            Action::Filter => {
+                let enabled = !self.tabs.filter.enabled.get();
+                self.tabs.filter.enabled.set(enabled);
+                self.tabs.db.set_option("block", u64::from(enabled));
             }
+            Action::AllowAds(host) => {
+                self.tabs.filter.toggle_site(&host);
+                self.tabs
+                    .db
+                    .set_text_option("allow-ads", &self.tabs.filter.sites().join(" "));
+                if !self.tabs.current().home {
+                    self.chrome.note = Some((Instant::now(), "重新整理網頁後生效".into()));
+                }
+            }
+            Action::Center => self.open_settings(),
             Action::Engine(n) => {
                 self.chrome.engine = n;
                 self.tabs.db.set_option("engine", n as u64);
-                self.chrome.act(Action::Center, &self.view);
             }
             Action::SetFonts(chosen) => {
                 self.tabs.db.set_fonts(&chosen);
                 fonts::set_user_fonts(chosen);
-                self.chrome.act(Action::Fonts, &self.view);
             }
             Action::SiteData | Action::RemoveData(_) => {
                 if let Action::RemoveData(target) = action {
                     self.remove_site_data(target.as_deref());
                 }
-                self.chrome.act(Action::SiteData, &self.view);
-                self.chrome.site_data.sites = self.site_data();
+                self.chrome.settings.site_data = Default::default();
+                self.chrome.settings.site_data.sites = self.site_data();
             }
-            Action::Clear(true) => {
+            Action::Clear => {
                 if let Err(e) = self.tabs.db.clear_history() {
                     eprintln!("Clear history: {e}");
                 }
                 self.chrome.history.clear();
                 self.chrome.home.icons.clear();
-                self.chrome.act(Action::Center, &self.view);
             }
             Action::Delay(n) => {
                 self.tabs.set_delay(n);
-                self.chrome.act(Action::Center, &self.view);
             }
             Action::RecoverSession => {
                 if let Some(view) = self.tabs.restore_session(|url| {
@@ -1669,7 +1684,11 @@ impl ServoHost {
             }
             Action::Duplicate(id) => {
                 let t = &self.tabs.items[self.tabs.index(id)];
-                self.open_tab(t.url.clone(), t.home);
+                if t.settings {
+                    self.open_settings();
+                } else {
+                    self.open_tab(t.url.clone(), t.home);
+                }
             }
             Action::Undo => {
                 if let Some(saved) = self.tabs.closed.pop() {
@@ -1678,6 +1697,11 @@ impl ServoHost {
                     let mut t = self.tabs.items.pop().unwrap();
                     t.folder = saved.folder;
                     t.pinned = saved.pinned;
+                    if saved.settings {
+                        t.settings = true;
+                        t.title = "設定".into();
+                        self.chrome.home.focus = false;
+                    }
                     self.tabs
                         .items
                         .insert(saved.index.min(self.tabs.items.len()), t);

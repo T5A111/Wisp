@@ -68,7 +68,7 @@ impl PaneLayout {
                 self.left.logical(scale).right_top(),
                 head.left_bottom() + vec2(0., r.height()),
             );
-            p.rect_filled(gap, 0, pal.end);
+            p.rect_filled(gap, 0, pal.start);
             p.rect_filled(
                 Rect::from_center_size(gap.center(), vec2(3., 44.)),
                 2,

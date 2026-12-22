@@ -6,6 +6,9 @@ use super::{
 use crate::browser::tab_manager::Tabs;
 use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 
+/// The distance from one tab to the next in the sidebar.
+pub(super) const STEP: f32 = 39.;
+
 pub(super) fn strip(
     ui: &Ui,
     pal: &Palette,
@@ -29,14 +32,14 @@ pub(super) fn strip(
     let capacity = if horizontal {
         ((available - 36.) / 124.) as usize
     } else {
-        ((available - 36.) / 42.) as usize
+        ((available - 36.) / STEP) as usize
     }
     .max(1);
     let visible = count.min(capacity);
     let step = if horizontal {
         ((available - 36.) / visible as f32).min(242.)
     } else {
-        42.
+        STEP
     };
     let active = rows
         .iter()
@@ -57,9 +60,9 @@ pub(super) fn strip(
         let r = Rect::from_min_size(
             origin(i),
             if horizontal {
-                vec2(step - 4., 30.)
+                vec2(step - 4., area.height())
             } else {
-                vec2(area.width(), 38.)
+                vec2(area.width(), STEP - 3.)
             },
         );
         let selected = t.id == tabs.active;
@@ -73,23 +76,16 @@ pub(super) fn strip(
             Sense::click_and_drag(),
         );
         if selected {
-            pal.pane(p, r, 8, pal.card);
+            pal.flat(p, r, 8, pal.card);
         } else if response.hovered() || response.has_focus() {
             p.rect_filled(r, 8, pal.hover);
-        }
-        if selected && !horizontal {
-            p.rect_filled(
-                Rect::from_center_size(r.left_center() + vec2(4., 0.), vec2(2., 18.)),
-                1,
-                pal.ink,
-            );
         }
         let c = if rail {
             r.center()
         } else {
             r.left_center() + vec2(21., 0.)
         };
-        let color = if t.live().is_none() {
+        let color = if t.live().is_none() || !selected {
             pal.muted
         } else {
             pal.ink
@@ -112,10 +108,16 @@ pub(super) fn strip(
             icons::draw_scaled(
                 p,
                 c,
-                if t.home { Icon::Logo } else { Icon::Globe },
+                if t.settings {
+                    Icon::Settings
+                } else if t.home {
+                    Icon::Logo
+                } else {
+                    Icon::Globe
+                },
                 color,
                 false,
-                if t.home { 0.75 } else { 1. },
+                if t.home && !t.settings { 0.9 } else { 1. },
             );
         }
         if t.live().is_none() || t.pinned {
@@ -199,7 +201,7 @@ pub(super) fn strip(
     }
     let end = origin(visible);
     let plus = if horizontal {
-        end + vec2(16., 15.)
+        end + vec2(16., area.height() / 2.)
     } else {
         pos2(area.center().x, end.y + 16.)
     };
@@ -336,7 +338,7 @@ pub(super) fn choices(
     }) {
         return Some(Action::Dismiss);
     }
-    pal.pane(ui.painter(), panel, 12, pal.start);
+    pal.pane(ui.painter(), panel, 12, pal.panel);
     let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(8.)));
     let mut out = None;
     egui::ScrollArea::vertical().show(&mut list, |ui| {
@@ -362,9 +364,8 @@ pub(super) fn name(
     value: &mut String,
 ) -> Option<Action> {
     let r = Rect::from_center_size(ui.max_rect().center(), vec2(364., 140.));
-    ui.painter()
-        .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(90));
-    pal.pane(ui.painter(), r, 14, pal.start);
+    pal.scrim(ui);
+    pal.pane(ui.painter(), r, 14, pal.panel);
     pal.label(
         ui,
         Rect::from_min_size(r.min + vec2(20., 12.), vec2(302., 28.)),

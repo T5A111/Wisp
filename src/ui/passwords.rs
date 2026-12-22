@@ -1,6 +1,6 @@
-use super::{chrome_overlay::Action, glass::Palette, icons::Icon};
+use super::{chrome_overlay::Action, glass::Palette};
 use crate::browser::credentials::{CopyLease, Site};
-use egui::{Id, Rect, Ui, vec2};
+use egui::{Id, Ui, vec2};
 use winit::window::Window;
 use zeroize::Zeroizing;
 
@@ -32,38 +32,11 @@ impl Passwords {
         ui: &mut Ui,
         pal: &Palette,
         window: &Window,
-        site: Option<Site>,
+        site: &Site,
         lease: &mut Option<CopyLease>,
     ) -> Option<Action> {
-        let panel = Rect::from_center_size(
-            ui.max_rect().center(),
-            vec2(490., 365.).min(ui.max_rect().size()),
-        );
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
-        pal.pane(ui.painter(), panel, 16, pal.start);
-        if pal.button(
-            ui,
-            panel.right_top() + vec2(-26., 26.),
-            Icon::Close,
-            "關閉密碼管理",
-            true,
-            false,
-        ) || ui.input(|i| {
-            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
-        }) {
+        let Some(mut body) = pal.sheet(ui, vec2(490., 390.), "密碼管理") else {
             return Some(Action::Dismiss);
-        }
-        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
-        body.visuals_mut().override_text_color = Some(pal.ink);
-        body.heading("密碼管理");
-        body.add_space(12.);
-        if self.site.is_some() && self.site != site {
-            return Some(Action::Dismiss);
-        }
-        let Some(site) = site else {
-            body.label("請先在一般分頁開啟要管理的 HTTPS 網站。");
-            return None;
         };
         if self.site.is_none() {
             match site.username() {
@@ -73,7 +46,7 @@ impl Passwords {
                 }
                 Err(_) => self.failed = true,
             }
-            self.site = Some(site);
+            self.site = Some(site.clone());
         }
         let site = self.site.as_ref().unwrap();
         body.label(egui::RichText::new(site.label()).strong());

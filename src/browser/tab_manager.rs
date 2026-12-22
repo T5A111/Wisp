@@ -26,7 +26,10 @@ pub struct Tab {
     pub title: String,
     pub pinned: bool,
     pub folder: String,
+    /// A page Wisp draws itself.
     pub home: bool,
+    /// Which one: the settings instead of the new tab page.
+    pub settings: bool,
     pub icon: Option<crate::ui::favicon::Favicon>,
     pub url: Url,
     pub scroll: [f64; 2],
@@ -70,6 +73,7 @@ impl Tab {
             self.scroll = [0., 0.];
             self.protected = None;
             self.home = false;
+            self.settings = false;
             self.icon = None;
         }
         self.title = url.host_str().unwrap_or_default().into();
@@ -90,6 +94,7 @@ impl Tab {
             .page_title()
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| match url.scheme() {
+                "about" if self.settings => "設定".into(),
                 "about" => "新增分頁".into(),
                 "data" => "本機頁面".into(),
                 _ => url.host_str().unwrap_or(url.as_str()).into(),
@@ -99,6 +104,7 @@ impl Tab {
         }
         if url.as_str() != "about:blank" {
             self.home = false;
+            self.settings = false;
         }
         let changed = url != self.url;
         if changed {
@@ -116,6 +122,7 @@ pub struct Closed {
     pub space: usize,
     pub url: Url,
     pub home: bool,
+    pub settings: bool,
     pub pinned: bool,
     pub folder: String,
     pub index: usize,
@@ -160,6 +167,7 @@ impl Tabs {
             drm: std::rc::Rc::new(std::cell::Cell::new(db.option("drm").unwrap_or(1) != 0)),
             filter: std::rc::Rc::new(crate::engine::net_interceptor::Filter::load(
                 db.option("block").unwrap_or(1) != 0,
+                &db.text_option("allow-ads").unwrap_or_default(),
             )),
             items: vec![],
             space: 0,
@@ -276,6 +284,7 @@ impl Tabs {
                     pinned: entry.pinned,
                     folder: entry.folder,
                     home: false,
+                    settings: false,
                     icon: None,
                     scroll: entry.scroll,
                     protected: None,
@@ -305,6 +314,7 @@ impl Tabs {
                     pinned: entry.pinned,
                     folder: entry.folder,
                     home: false,
+                    settings: false,
                     icon: None,
                     scroll: entry.scroll,
                     protected: None,
@@ -331,10 +341,7 @@ impl Tabs {
             return;
         }
         let Some(view) = t.live() else { return };
-        if !matches!(
-            view.load_status(),
-            LoadStatus::Complete | LoadStatus::Stopped
-        ) {
+        if view.load_status() == LoadStatus::Started {
             return;
         }
         let Some(url) = view.url() else { return };
@@ -342,7 +349,8 @@ impl Tabs {
             return;
         }
         let proxy = self.proxy.clone();
-        view.evaluate_javascript("[window.scrollX,window.scrollY]", move |value| {
+        let script = when_loaded(view, "[window.scrollX,window.scrollY]", "null");
+        view.evaluate_javascript(script, move |value| {
             if let Ok(JSValue::Array(a)) = value
                 && let [JSValue::Number(x), JSValue::Number(y)] = a.as_slice()
                 && x.is_finite()
@@ -390,6 +398,7 @@ impl Tabs {
             pinned: false,
             folder: String::new(),
             home: false,
+            settings: false,
             icon: None,
             scroll: [0., 0.],
             protected: None,
@@ -608,6 +617,7 @@ impl Tabs {
                 space: t.space,
                 url,
                 home: t.home,
+                settings: t.settings,
                 pinned: t.pinned,
                 folder: t.folder,
                 index: i,
@@ -631,6 +641,7 @@ impl Tabs {
         tab.scroll = [0., 0.];
         tab.protected = None;
         tab.home = false;
+        tab.settings = false;
         let view = tab.live().unwrap();
         // A new browsing context must commit its initial blank document before LoadUrl.
         if tab.url.as_str() == "about:blank" && view.load_status() != LoadStatus::Complete {
@@ -706,23 +717,21 @@ impl Tabs {
             self.arm(i, self.delay);
             return;
         }
-        if !matches!(
-            view.load_status(),
-            LoadStatus::Complete | LoadStatus::Stopped
-        ) || view.url().is_none()
-        {
+        if view.load_status() == LoadStatus::Started || view.url().is_none() {
             self.arm(i, Duration::from_secs(2));
             return;
         }
         let proxy = self.proxy.clone();
         let url = view.url().unwrap();
-        view.evaluate_javascript(
+        let script = when_loaded(
+            view,
             "(()=>{const f=window[Symbol.for('wisp.tabGuard.inspect')];if(typeof f==='function')return f();return [false,0,0,'missing_guard'];})()",
-            move |value| {
-                let snap = parse_snapshot(value);
-                let _ = proxy.send_event(Event::Snapshot(id, generation, url, snap));
-            },
+            "[false,NaN,NaN,'loading']",
         );
+        view.evaluate_javascript(script, move |value| {
+            let snap = parse_snapshot(value);
+            let _ = proxy.send_event(Event::Snapshot(id, generation, url, snap));
+        });
     }
     pub fn snapshot(&mut self, id: u64, generation: u64, url: Url, mut snap: Snapshot) {
         let Some(i) = self.background(id, generation) else {
@@ -772,10 +781,7 @@ impl Tabs {
             && t.url == url
             && t.restore.is_none()
             && t.pending_url.is_none()
-            && matches!(
-                t.live().unwrap().load_status(),
-                LoadStatus::Complete | LoadStatus::Stopped
-            )
+            && t.live().unwrap().load_status() != LoadStatus::Started
         {
             match self.db.save(id, &url, &t.title, xy) {
                 Ok(()) => {
@@ -791,6 +797,16 @@ impl Tabs {
         // The tab already exhausted its idle delay. Retry transient failures
         // promptly, keeping the original URL and position checks intact.
         self.arm(i, self.delay.min(Duration::from_secs(4)));
+    }
+}
+
+/// Going back before the next page has finished loading revives the previous
+/// document without another `Complete` status, so an unfinished status is
+/// checked against the document itself.
+fn when_loaded(view: &WebView, script: &str, otherwise: &str) -> String {
+    match view.load_status() {
+        LoadStatus::Complete | LoadStatus::Stopped => script.to_owned(),
+        _ => format!("document.readyState==='complete'?{script}:{otherwise}"),
     }
 }
 

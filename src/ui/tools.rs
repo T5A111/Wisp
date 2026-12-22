@@ -11,31 +11,8 @@ pub(crate) struct SitePanel {
 }
 
 impl SitePanel {
-    pub(super) fn show(&mut self, ui: &mut Ui, pal: &Palette) -> Option<Action> {
+    pub(super) fn show(&mut self, list: &mut Ui) -> Option<Action> {
         use libservo::StorageType;
-        let panel = Rect::from_center_size(
-            ui.max_rect().center(),
-            vec2(560., 450.).min(ui.max_rect().size()),
-        );
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
-        pal.pane(ui.painter(), panel, 16, pal.start);
-        if pal.button(
-            ui,
-            panel.right_top() + vec2(-26., 26.),
-            Icon::Close,
-            "關閉網站資料",
-            true,
-            false,
-        ) || ui.input(|i| {
-            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
-        }) {
-            return Some(Action::Dismiss);
-        }
-        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
-        list.visuals_mut().override_text_color = Some(pal.ink);
-        list.heading(format!("網站資料　{}", self.sites.len()));
-        list.add_space(12.);
         list.label("清除 Cookie、本機儲存、快取與網站權限。已儲存的密碼會保留。");
         list.label("不含 DRM 分頁、書籤與瀏覽紀錄。");
         list.add_space(12.);
@@ -71,35 +48,49 @@ impl SitePanel {
             }
         });
         let query = self.search.trim().to_lowercase();
-        egui::ScrollArea::vertical().show(&mut list, |ui| {
-            for site in &self.sites {
-                let name = site.name();
-                if !name.to_lowercase().contains(&query) {
-                    continue;
-                }
-                let types = site.storage_types();
-                let labels = [
-                    (StorageType::Cookies, "Cookie"),
-                    (StorageType::Local, "本機"),
-                    (StorageType::Session, "工作階段"),
-                ]
-                .into_iter()
-                .filter_map(|(flag, label)| types.contains(flag).then_some(label))
-                .collect::<Vec<_>>()
-                .join(" · ");
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("清除…").clicked() {
-                        self.confirm = Some(Some(name.clone()));
+        list.add_space(8.);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(list, |ui| {
+                for site in &self.sites {
+                    let name = site.name();
+                    if !name.to_lowercase().contains(&query) {
+                        continue;
                     }
-                    ui.label(labels);
-                    ui.add(egui::Label::new(&name).truncate())
-                        .on_hover_text(&name);
-                });
-            }
-        });
+                    let types = site.storage_types();
+                    let labels = [
+                        (StorageType::Cookies, "Cookie"),
+                        (StorageType::Local, "本機"),
+                        (StorageType::Session, "工作階段"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(flag, label)| types.contains(flag).then_some(label))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                    entry(ui, &name, &labels, "清除…", || {
+                        self.confirm = Some(Some(name.clone()));
+                    });
+                }
+            });
         action
     }
+}
+
+/// One item of a list, with a button at its end.
+pub(super) fn entry(ui: &mut Ui, name: &str, note: &str, button: &str, press: impl FnOnce()) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(button).clicked() {
+                press();
+            }
+            ui.weak(note);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(name).truncate())
+                    .on_hover_text(name);
+            });
+        });
+    });
 }
 
 /// Choose the fonts web pages are shown in.
@@ -107,39 +98,15 @@ impl SitePanel {
 pub(crate) struct FontPanel {
     families: Vec<String>,
     search: String,
-    monospace: bool,
 }
 
 impl FontPanel {
-    pub(super) fn show(&mut self, ui: &mut Ui, pal: &Palette) -> Option<Action> {
+    pub(super) fn show(&mut self, list: &mut Ui, monospace: bool) -> Option<Action> {
         if self.families.is_empty() {
             self.families = fonts::installed_families();
         }
-        let panel = Rect::from_center_size(
-            ui.max_rect().center(),
-            vec2(530., 480.).min(ui.max_rect().size()),
-        );
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
-        pal.pane(ui.painter(), panel, 16, pal.start);
-        if pal.button(
-            ui,
-            panel.right_top() + vec2(-26., 26.),
-            Icon::Close,
-            "關閉網頁字型",
-            true,
-            false,
-        ) || ui.input(|i| {
-            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
-        }) {
-            return Some(Action::Dismiss);
-        }
         let current = fonts::user_fonts();
         let mut action = None;
-        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
-        list.visuals_mut().override_text_color = Some(pal.ink);
-        list.heading("網頁字型");
-        list.add_space(12.);
         let shown = |name: &str| {
             if name.is_empty() {
                 "自動".to_owned()
@@ -147,46 +114,17 @@ impl FontPanel {
                 name.to_owned()
             }
         };
-        for (monospace, label, name) in [
-            (false, "一般文字", &current.text),
-            (true, "等寬文字", &current.monospace),
-        ] {
-            if list
-                .selectable_label(
-                    self.monospace == monospace,
-                    format!("{label}　{}", shown(name)),
-                )
-                .clicked()
-            {
-                self.monospace = monospace;
-            }
-        }
-        list.add_space(6.);
-        let mut everywhere = current.everywhere;
-        if list
-            .checkbox(&mut everywhere, "也取代網站自己指定的字型（圖示字型除外）")
-            .changed()
-        {
-            action = Some(Action::SetFonts(fonts::UserFonts {
-                everywhere,
-                ..current.clone()
-            }));
-        }
-        list.add_space(6.);
         list.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("搜尋已安裝的字型")
                     .desired_width(215.),
             );
-            if ui.button("重新載入目前分頁").clicked() {
-                action = Some(Action::Reload);
-            }
         });
-        list.label("已開啟的頁面重新載入後才會套用。");
-        list.separator();
+        list.label("已開啟的頁面重新整理後套用。");
+        list.add_space(8.);
         let query = self.search.trim().to_lowercase();
-        let selected = if self.monospace {
+        let selected = if monospace {
             &current.monospace
         } else {
             &current.text
@@ -198,14 +136,15 @@ impl FontPanel {
             .collect();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(&mut list, 22., rows.len(), |ui, range| {
+            .show_rows(list, 30., rows.len(), |ui, range| {
                 for name in &rows[range] {
+                    let row = egui::Button::selectable(*name == selected, shown(name));
                     if ui
-                        .selectable_label(*name == selected, shown(name))
+                        .add_sized([ui.available_width(), 30.], row.right_text(""))
                         .clicked()
                     {
                         let mut fonts = current.clone();
-                        if self.monospace {
+                        if monospace {
                             fonts.monospace = (*name).clone();
                         } else {
                             fonts.text = (*name).clone();
@@ -218,84 +157,37 @@ impl FontPanel {
     }
 }
 
-pub(super) fn permissions(ui: &mut Ui, pal: &Palette, tabs: &Tabs) -> Option<Action> {
-    let panel = Rect::from_center_size(
-        ui.max_rect().center(),
-        vec2(530., 410.).min(ui.max_rect().size()),
-    );
-    ui.painter()
-        .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
-    pal.pane(ui.painter(), panel, 16, pal.start);
-    if pal.button(
-        ui,
-        panel.right_top() + vec2(-26., 26.),
-        Icon::Close,
-        "關閉網站權限",
-        true,
-        false,
-    ) || ui.input(|i| {
-        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
-    }) {
-        return Some(Action::Dismiss);
-    }
-    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
-    list.visuals_mut().override_text_color = Some(pal.ink);
-    list.heading("網站權限");
-    list.add_space(12.);
-    list.label("移除後，網站下次需要時會重新詢問。已開啟的頁面請重新載入。");
-    list.add_space(8.);
+pub(super) fn permissions(list: &mut Ui, tabs: &Tabs) -> Option<Action> {
+    list.label("移除後，網站下次需要時會重新詢問。已開啟的頁面請重新整理。");
+    list.add_space(10.);
     let rows = tabs.permissions.list();
     if rows.is_empty() {
-        list.separator();
         list.label("目前沒有記住任何網站的選擇。");
     }
     let mut action = None;
-    egui::ScrollArea::vertical().show(&mut list, |ui| {
-        for (site, feature, allow) in rows {
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("移除").clicked() {
-                    action = Some(Action::Forget(site.clone(), feature));
-                }
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(list, |ui| {
+            for (site, feature, allow) in rows {
                 let state = match (allow, feature) {
                     (_, crate::browser::permissions::Feature::Passwords) => "不再",
                     (true, _) => "已允許",
                     _ => "已封鎖",
                 };
-                ui.label(format!("{state}　{}", feature.label()));
-                ui.add(egui::Label::new(&site).truncate())
-                    .on_hover_text(&site);
-            });
-        }
-    });
+                let note = format!("{state}{}", feature.label());
+                entry(ui, &site, &note, "移除", || {
+                    action = Some(Action::Forget(site.clone(), feature));
+                });
+            }
+        });
     action
 }
 
 pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs, exiting: bool) -> Option<Action> {
     use crate::browser::downloads::State;
-    let panel = Rect::from_center_size(
-        ui.max_rect().center(),
-        vec2(530., 410.).min(ui.max_rect().size()),
-    );
-    ui.painter()
-        .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
-    pal.pane(ui.painter(), panel, 16, pal.start);
-    if pal.button(
-        ui,
-        panel.right_top() + vec2(-26., 26.),
-        Icon::Close,
-        "關閉下載管理",
-        true,
-        false,
-    ) || ui.input(|i| {
-        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
-    }) {
+    let Some(mut list) = pal.sheet(ui, vec2(560., 440.), "下載管理") else {
         return Some(Action::Dismiss);
-    }
-    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
-    list.visuals_mut().override_text_color = Some(pal.ink);
-    list.heading("下載管理");
-    list.add_space(10.);
+    };
     if exiting {
         let count = tabs.downloads.active_count();
         list.label(if count == 0 {
@@ -462,7 +354,7 @@ impl Find {
             pos2((page.right() - 393.).max(8.), page.top() + 8.),
             vec2(382., 50.),
         );
-        pal.pane(ui.painter(), r, 12, pal.start);
+        pal.pane(ui.painter(), r, 12, pal.panel);
         if ui.input(|i| {
             i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pt| !r.contains(pt))
         }) {
@@ -514,137 +406,13 @@ impl Find {
         None
     }
 }
-pub(super) fn settings(
-    ui: &mut Ui,
-    pal: &Palette,
-    tabs: &Tabs,
-    engine: usize,
-    confirm: bool,
-) -> Option<Action> {
-    let panel = Rect::from_center_size(ui.max_rect().center(), vec2(490., 416.));
-    ui.painter()
-        .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(100));
-    pal.pane(ui.painter(), panel, 16, pal.start);
-    if pal.button(
-        ui,
-        panel.right_top() + vec2(-26., 26.),
-        Icon::Close,
-        "關閉設定中心",
-        true,
-        false,
-    ) || ui.input(|i| {
-        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panel.contains(p))
-    }) {
-        return Some(Action::Dismiss);
-    }
-    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
-    list.visuals_mut().override_text_color = Some(pal.ink);
-    list.heading("設定中心");
-    list.add_space(12.);
-    let mut a = None;
-    list.horizontal(|ui| {
-        let filter = &tabs.filter;
-        if !filter.easylist {
-            ui.label("尚未安裝 EasyList");
-            return;
-        }
-        if ui
-            .selectable_label(filter.enabled.get(), "攔截廣告 · EasyList")
-            .clicked()
-        {
-            a = Some(Action::Filter(false));
-        }
-        let url = &tabs.current().url;
-        if url.host_str().is_some()
-            && ui
-                .selectable_label(filter.excepted(url), "本次允許此站")
-                .clicked()
-        {
-            a = Some(Action::Filter(true));
-        }
-    });
-    if cfg!(windows)
-        && list
-            .selectable_label(tabs.drm.get(), "DRM 白名單使用系統 WebView")
-            .clicked()
-    {
-        a = Some(Action::Drm);
-    }
-    list.horizontal(|ui| {
-        if ui.button("外觀、圖示與網址列　›").clicked() {
-            a = Some(Action::Settings);
-        }
-        if ui.button("網頁字型　›").clicked() {
-            a = Some(Action::Fonts);
-        }
-    });
-    list.add_space(10.);
-    list.horizontal(|ui| {
-        ui.label("搜尋引擎　　　");
-        for (i, name) in ["DuckDuckGo", "Google", "Bing"].iter().enumerate() {
-            if ui.selectable_label(engine == i, *name).clicked() {
-                a = Some(Action::Engine(i));
-            }
-        }
-    });
-    list.add_space(10.);
-    list.horizontal(|ui| {
-        ui.label(format!("休眠 {} 秒　", tabs.delay.as_secs()));
-        for m in [1, 5, 15, 30] {
-            if ui
-                .selectable_label(tabs.delay.as_secs() == m * 60, format!("{m} 分鐘"))
-                .clicked()
-            {
-                a = Some(Action::Delay(m * 60));
-            }
-        }
-    });
-    list.add_space(10.);
-    list.horizontal(|ui| {
-        ui.label("隱私權　　　　");
-        #[cfg(windows)]
-        if ui.button("密碼管理…").clicked() {
-            a = Some(Action::Passwords);
-        }
-        if ui.button("網站資料…").clicked() {
-            a = Some(Action::SiteData);
-        }
-        if ui.button("網站權限…").clicked() {
-            a = Some(Action::Permissions);
-        }
-        if ui
-            .button(if confirm {
-                "確定清除全部瀏覽紀錄"
-            } else {
-                "清除瀏覽紀錄…"
-            })
-            .clicked()
-        {
-            a = Some(Action::Clear(confirm));
-        }
-    });
-    list.add_space(12.);
-    list.separator();
-    list.label("Ctrl+F　頁內搜尋　　　Ctrl + / − / 0　縮放與重設");
-    list.label("Ctrl+Shift+T　復原分頁　　　F11　全螢幕");
-    list.label("Ctrl+K　智慧搜尋　　　Ctrl+Shift+L　切換排列");
-    list.add_space(6.);
-    list.label(format!(
-        "Wisp {}　·　{} 個分頁",
-        env!("CARGO_PKG_VERSION"),
-        tabs.items.len()
-    ));
-    a
-}
-
 pub(super) fn recover_session(ui: &mut Ui, pal: &Palette, tabs: &Tabs) -> Option<Action> {
     let panel = Rect::from_center_size(
         ui.max_rect().center(),
         vec2(540., 400.).min(ui.max_rect().size()),
     );
-    ui.painter()
-        .rect_filled(ui.max_rect(), 0, egui::Color32::from_black_alpha(110));
-    pal.pane(ui.painter(), panel, 16, pal.start);
+    pal.scrim(ui);
+    pal.pane(ui.painter(), panel, 16, pal.panel);
     let mut box_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.)));
     box_ui.visuals_mut().override_text_color = Some(pal.ink);
     box_ui.heading("上次未正常關閉");

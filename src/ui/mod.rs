@@ -9,5 +9,6 @@ pub mod panes;
 #[cfg(windows)]
 mod passwords;
 mod prompts;
+pub(crate) mod settings;
 mod tabs;
 mod tools;
