@@ -301,6 +301,10 @@ pub(crate) struct HTMLMediaElement {
     media_source_seek: Cell<Option<f64>>,
     /// Wisp: Whether the player has shown anything from `media_source`.
     media_source_shown: Cell<bool>,
+    /// Wisp: Lets the browser show and silence the sound of this page.
+    #[no_trace]
+    #[ignore_malloc_size_of = "contains a function"]
+    sound: DomRefCell<Option<servo_media::player::sound::Source>>,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
@@ -468,6 +472,7 @@ impl HTMLMediaElement {
             media_source: Default::default(),
             media_source_seek: Default::default(),
             media_source_shown: Default::default(),
+            sound: Default::default(),
         }
     }
 
@@ -2388,10 +2393,6 @@ impl HTMLMediaElement {
                 warn!("Could not set download buffering: {error:?}");
             }
 
-            if let Err(error) = player_guard.set_mute(self.is_muted()) {
-                warn!("Could not set mute state: {error:?}");
-            }
-
             let id = player_guard.get_id();
             if shared_player_id.set(id).is_err() {
                 error!("Error setting player id. Already set?");
@@ -2399,7 +2400,20 @@ impl HTMLMediaElement {
             id
         };
 
+        let weak_player = Arc::downgrade(&player);
         *self.player.borrow_mut() = Some(player);
+        // Wisp: This also sets the initial mute state.
+        *self.sound.borrow_mut() = Some(servo_media::player::sound::Source::new(
+            self.owner_document().webview_id(),
+            self.is_muted(),
+            Arc::new(move |muted| {
+                if let Some(player) = weak_player.upgrade() &&
+                    let Err(error) = player.lock().unwrap().set_mute(muted)
+                {
+                    warn!("Could not set mute state: {error:?}");
+                }
+            }),
+        ));
 
         let task_source = self
             .owner_global()
@@ -2429,6 +2443,7 @@ impl HTMLMediaElement {
             error!("Could not stop player: {error:?}");
         }
 
+        *self.sound.borrow_mut() = None;
         *self.player.borrow_mut() = None;
         self.video_renderer.lock().unwrap().reset();
         *self.event_handler.borrow_mut() = None;
@@ -2577,6 +2592,10 @@ impl HTMLMediaElement {
             return;
         }
 
+        if !self.Loop() {
+            self.update_sound(false);
+        }
+
         match self.direction_of_playback() {
             PlaybackDirection::Forwards => self.end_of_playback_in_forwards_direction(cx),
             PlaybackDirection::Backwards => self.end_of_playback_in_backwards_direction(),
@@ -2682,6 +2701,8 @@ impl HTMLMediaElement {
                 .upcast::<Event>()
                 .fire(cx, audio_track_list.upcast::<EventTarget>());
         }
+
+        self.update_sound(self.is_potentially_playing());
 
         // => "If the media resource is found to have a video track"
         for (i, _track) in metadata.video_tracks.iter().enumerate() {
@@ -3009,7 +3030,25 @@ impl HTMLMediaElement {
         ScriptThread::await_stable_state(cx, Box::new(task));
     }
 
+    /// Wisp: Tell the browser whether this can be heard.
+    fn update_sound(&self, playing: bool) {
+        let tracks = self.audio_tracks_list.get();
+        let heard = self.volume.get() > 0. && tracks.is_some_and(|tracks| tracks.len() > 0);
+        if let Some(sound) = &*self.sound.borrow() {
+            sound.set_playing(playing && heard);
+        }
+    }
+
     fn playback_state_changed(&self, cx: &mut JSContext, state: &PlaybackState) {
+        match state {
+            // The clock of a page that appends its own data also stops while it waits.
+            PlaybackState::Paused if self.media_source.get().is_some() => {
+                self.update_sound(!self.Paused() && !self.Ended())
+            },
+            PlaybackState::Paused | PlaybackState::Stopped => self.update_sound(false),
+            PlaybackState::Playing => self.update_sound(true),
+            PlaybackState::Buffering => {},
+        }
         if self.media_source.get().is_some() {
             if matches!(state, PlaybackState::Paused | PlaybackState::Playing) {
                 self.media_source_player_state_changed(cx);
@@ -3422,10 +3461,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         // Step 2. Set element's muted state to value.
         self.muted_state.set(Some(value));
 
-        if let Some(ref player) = *self.player.borrow() &&
-            let Err(error) = player.lock().unwrap().set_mute(value)
-        {
-            warn!("Could not set mute state: {error:?}");
+        if let Some(sound) = &*self.sound.borrow() {
+            sound.set_muted(value);
         }
 
         // Step 3. If element is not allowed to play,
@@ -3787,6 +3824,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         {
             warn!("Could not set the volume: {error:?}");
         }
+        self.update_sound(self.is_potentially_playing());
 
         // The user agent must queue a media element task given the media element to fire an event
         // named volumechange at the media element.

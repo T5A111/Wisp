@@ -48,8 +48,8 @@ pub struct Logins {
     /// The page where another field had focus, which may be the name.
     naming: Option<WebViewId>,
     name: Option<Name>,
-    /// The page that can be filled, and the saved name.
-    pub offer: Option<(WebViewId, String)>,
+    /// The page that can be filled, and the saved names.
+    pub offer: Option<(WebViewId, Vec<String>)>,
     attempt: Option<Attempt>,
 }
 
@@ -76,10 +76,12 @@ impl Logins {
         if self.offer.as_ref().is_some_and(|(owner, _)| *owner == id) {
             return;
         }
-        if let Ok(Some(user)) = site.username() {
+        if let Ok(users) = site.accounts()
+            && !users.is_empty()
+        {
             view.evaluate_javascript(call("present", &site), move |result| {
                 if matches!(result, Ok(JSValue::Boolean(true))) {
-                    let _ = proxy.send_event(Event::Fillable(id, user));
+                    let _ = proxy.send_event(Event::Fillable(id, users));
                 }
             });
         }
@@ -179,19 +181,28 @@ impl Logins {
         (Some(next), due.then_some(attempt.view))
     }
     pub fn signed_in(&mut self, id: WebViewId) -> Option<(Site, Login, bool)> {
-        let Attempt { site, login, .. } = self.attempt.take_if(|a| a.view == id)?;
-        let saved = site.username().ok()?;
+        let Attempt {
+            site, mut login, ..
+        } = self.attempt.take_if(|a| a.view == id)?;
+        let saved = site.accounts().ok()?;
+        // The page did not say who signed in, but there is only one possibility.
+        if login.user.trim().is_empty()
+            && let [only] = &saved[..]
+        {
+            login.user.clone_from(only);
+        }
         if site.holds(&login.user, &login.password) {
             return None;
         }
-        Some((site, login, saved.is_some()))
+        let known = saved.contains(&login.user);
+        Some((site, login, known))
     }
     /// The user pressed the button.
-    pub fn fill(&self, view: &WebView) {
+    pub fn fill(&self, view: &WebView, name: &str) {
         let Some(site) = site(view) else {
             return;
         };
-        let script = site.read(|user, blob| {
+        let script = site.read(name, |user, blob| {
             let secret: Vec<u16> = std::str::from_utf8(blob)
                 .map_err(|_| std::io::ErrorKind::InvalidData)?
                 .encode_utf16()

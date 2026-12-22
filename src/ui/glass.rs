@@ -211,7 +211,7 @@ impl Palette {
         }
         response.clicked()
     }
-    fn paint_button(
+    pub(super) fn paint_button(
         &self,
         ui: &Ui,
         response: egui::Response,

@@ -26,6 +26,12 @@ pub enum Event {
     NativeOpen(u64, url::Url),
     /// Sound in the native view began or ended.
     NativeSound(u64, bool),
+    /// Bookmarks were read or a folder was chosen.
+    Library(super::servo_host::library::Outcome),
+    /// A page began or ended to play something with sound.
+    Sound(WebViewId, bool),
+    /// Another start of Wisp brings an address, or only looks for this window.
+    Open(Option<url::Url>, tokio::sync::oneshot::Sender<()>),
     Native(u64, url::Url),
     Wake,
     Created,
@@ -64,7 +70,7 @@ pub enum Event {
     /// Text entry began. True for a password.
     Typing(WebViewId, bool),
     #[cfg(windows)]
-    Fillable(WebViewId, String),
+    Fillable(WebViewId, Vec<String>),
     #[cfg(windows)]
     Submitted(WebViewId, super::logins::Login),
     #[cfg(windows)]

@@ -216,7 +216,9 @@ pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs, exiting: bool) 
         }
         list.separator();
     }
-    list.label("本次工作階段　·　儲存到系統下載資料夾");
+    let folder = tabs.downloads.place().unwrap_or_default();
+    let text = format!("本次工作階段　·　儲存到　{}", folder.display());
+    list.add(egui::Label::new(text).truncate());
     if let Some(message) = &tabs.downloads.notice {
         list.label(message);
     }
@@ -263,12 +265,37 @@ pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs, exiting: bool) 
                                     .show_percentage(),
                             );
                         }
+                        if ui.button("暫停").clicked() {
+                            job.pause();
+                        }
                         if ui.button("取消").clicked() {
                             job.cancel();
                         }
                     });
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                State::Paused(bytes, total, reason) => {
+                    ui.horizontal(|ui| {
+                        let mib = |n: u64| n as f64 / 1048576.;
+                        ui.label(match total.filter(|n| *n > 0) {
+                            Some(size) => {
+                                format!("已暫停　{:.2} / {:.2} MiB", mib(bytes), mib(size))
+                            }
+                            None => format!("已暫停　{:.2} MiB", mib(bytes)),
+                        });
+                        if ui.button("繼續").clicked() {
+                            job.resume();
+                        }
+                        if ui.button("取消").clicked() {
+                            job.cancel();
+                        }
+                    });
+                    if let Some(reason) = reason {
+                        ui.label(egui::RichText::new(reason).size(12.));
+                    }
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(500));
                 }
                 State::Saving => {
                     ui.label("正在儲存…");
@@ -305,7 +332,7 @@ pub(super) fn downloads(ui: &mut Ui, pal: &Palette, tabs: &Tabs, exiting: bool) 
 
 pub(super) fn suggestions(
     tabs: &Tabs,
-    bookmarks: &[(Url, String)],
+    bookmarks: &[crate::browser::storage::Bookmark],
     history: &[(Url, String)],
     query: &str,
 ) -> Vec<(String, Action)> {
@@ -322,7 +349,10 @@ pub(super) fn suggestions(
             }
         }
     }
-    for (label, list) in [("書籤", bookmarks), ("歷史", history)] {
+    type Pages<'a> = Box<dyn Iterator<Item = (&'a Url, &'a String)> + 'a>;
+    let marks: Pages = Box::new(bookmarks.iter().map(|b| (&b.url, &b.title)));
+    let visits: Pages = Box::new(history.iter().map(|(url, title)| (url, title)));
+    for (label, list) in [("書籤", marks), ("歷史", visits)] {
         let mut n = 0;
         for (u, title) in list {
             if matches(u, title) && seen.insert(u) {

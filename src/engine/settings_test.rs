@@ -4,7 +4,7 @@ use super::*;
 use crate::ui::layout::{Sidebar, Theme};
 use egui::Id;
 
-fn press(h: &mut ServoHost, id: Id) {
+pub(super) fn press(h: &mut ServoHost, id: Id) {
     // The sidebar may still be moving.
     h.draw();
     std::thread::sleep(Duration::from_millis(190));
@@ -19,14 +19,14 @@ fn press(h: &mut ServoHost, id: Id) {
         .center();
     click(h, at);
 }
-fn section(h: &mut ServoHost, i: usize) {
+pub(super) fn section(h: &mut ServoHost, i: usize) {
     press(h, Id::unique(("settings", i)));
 }
-fn setting(name: &str) -> Id {
+pub(super) fn setting(name: &str) -> Id {
     Id::unique(("setting", name))
 }
 
-fn write(h: &mut ServoHost, field: &'static str, text: &str) {
+pub(super) fn write(h: &mut ServoHost, field: &'static str, text: &str) {
     press(h, Id::unique(field));
     let input = h.chrome.gui.egui_winit.egui_input_mut();
     let key = |key, modifiers| egui::Event::Key {
@@ -42,12 +42,12 @@ fn write(h: &mut ServoHost, field: &'static str, text: &str) {
     input.events.push(egui::Event::Text(text.into()));
     h.draw();
 }
-fn exists(h: &ServoHost, id: Id) -> bool {
+pub(super) fn exists(h: &ServoHost, id: Id) -> bool {
     h.chrome.gui.egui_ctx.read_response(id).is_some()
 }
 
 /// Press a button of the user pages.
-fn push(h: &mut ServoHost, key: &'static str) {
+pub(super) fn push(h: &mut ServoHost, key: &'static str) {
     press(h, Id::unique(("button", key)));
 }
 
@@ -120,19 +120,32 @@ fn users_and_backups() {
     assert!(!users::folder(&list[2].id).unwrap().exists());
 
     // Starting again shows this window. Another user gets a process of their own.
-    assert!(matches!(users::claim().unwrap(), users::Claim::Ready));
+    assert!(matches!(users::claim(None).unwrap(), users::Claim::Ready));
     users::opened(&h.window);
-    let second = |id: &str| {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let proxy = h.delegate.waker.proxy.clone();
+    crate::browser::inbox::listen(&h.tabs.runtime, proxy).unwrap();
+    let count = h.tabs.items.len();
+    let mut second = |id: &str| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["second_start", "--ignored", "--nocapture"])
             .env("WISP_TEST_SECOND", id)
-            .output()
+            .env("WISP_TEST_LINK", "http://link.localhost:9/")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        b.wait("second start", |_| child.try_wait().unwrap().is_some());
+        let out = child.wait_with_output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     assert!(second(users::FIRST).contains("second default shown"));
     let other = &list[1].id;
     assert!(second(other).contains(&format!("second {other} ready")));
+    // The link was opened here once, and not for the other user.
+    let h = b.host();
+    assert_eq!(h.tabs.items.len(), count + 1);
+    assert_eq!(h.tabs.current().url.as_str(), "http://link.localhost:9/");
+    h.action(Action::CloseTab(h.tabs.active));
+    h.action(Action::Center);
 
     // Something to back up.
     let kept = Url::parse("https://kept.invalid/").unwrap();
@@ -181,7 +194,7 @@ fn users_and_backups() {
     capture_overlay(h, "users-restored");
     assert_eq!(h.tabs.delay.as_secs(), 900);
     assert!(h.chrome.layout.theme == Theme::Light);
-    let marks: Vec<_> = h.chrome.bookmarks.iter().map(|(u, _)| u.clone()).collect();
+    let marks: Vec<_> = h.chrome.bookmarks.iter().map(|b| b.url.clone()).collect();
     assert!(marks.contains(&kept) && marks.contains(&newer));
     assert!(!exists(h, Id::unique("backup-password")));
 
@@ -242,7 +255,7 @@ fn settings_page() {
     h.action(Action::Center);
     assert_eq!((h.tabs.active, h.tabs.items.len()), (page, 2));
 
-    for i in 0..8 {
+    for i in 0..10 {
         section(h, i);
         capture_overlay(h, &format!("settings-{i}"));
     }
@@ -278,7 +291,7 @@ fn settings_page() {
     capture_overlay(h, "settings-fonts");
     press(h, Id::unique("回到上一層"));
 
-    section(h, 3);
+    section(h, 5);
     let known = h.tabs.db.list(true).unwrap().len();
     h.tabs
         .db
@@ -298,7 +311,7 @@ fn settings_page() {
     press(h, setting("網站資料"));
     capture_overlay(h, "settings-data");
 
-    section(h, 5);
+    section(h, 7);
     press(h, setting("閒置多久後休眠").with(2usize));
     assert_eq!(h.tabs.delay.as_secs(), 900);
 
@@ -334,7 +347,7 @@ fn settings_page() {
             .is_some()
     );
     h.chrome.layout.theme = Theme::Obsidian;
-    section(h, 4);
+    section(h, 6);
     capture_overlay(h, "settings-obsidian");
 
     // Small windows keep every control reachable.

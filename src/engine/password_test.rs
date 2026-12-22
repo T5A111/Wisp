@@ -16,7 +16,9 @@ const FORM: &str = "<script>const $=id=>document.getElementById(id);window.log=[
 struct Cleanup(Site);
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let _ = self.0.delete();
+        for name in self.0.accounts().unwrap_or_default() {
+            let _ = self.0.delete(&name);
+        }
     }
 }
 
@@ -108,7 +110,7 @@ fn phase14_passwords() {
     b.title("Home");
     assert_eq!(asked(&mut b), ("小明".into(), false));
     capture_overlay(b.host(), "phase14-save");
-    assert_eq!(vault.0.username().unwrap(), None);
+    assert!(vault.0.accounts().unwrap().is_empty());
     b.answer(Reply::Accept);
     assert!(vault.0.holds("小明", "p'ä\\\"密1"));
     println!("saving ok");
@@ -122,7 +124,7 @@ fn phase14_passwords() {
     assert_eq!(b.js("$('u').value+$('p').value+log.length"), "0");
     b.host().draw();
     capture_overlay(b.host(), "phase14-fill");
-    b.host().action(Action::Fill);
+    b.host().action(Action::Fill("小明".into()));
     b.expect("$('u').value+'|'+$('p').value", "小明|p'ä\\\"密1");
     assert_eq!(b.js("log.join()+$('search').value"), "u,p");
     b.run("$('go').click()");
@@ -172,8 +174,32 @@ fn phase14_passwords() {
     b.wait("password focus", |h| h.logins.typing == Some(id));
     b.run("$('p').value='second';$('p').type='text'");
     press(&mut b);
-    assert_eq!(asked(&mut b), ("two@example.org".into(), true));
+    assert_eq!(asked(&mut b), ("two@example.org".into(), false));
     b.answer(Reply::Accept);
     assert!(vault.0.holds("two@example.org", "second"));
     println!("two pages ok");
+
+    // Both accounts are there. The page is filled with the one that is chosen.
+    assert!(vault.0.holds("小明", "newer"));
+    b.host().view.load(url("/"));
+    b.title("Login");
+    b.click("u");
+    b.wait("both accounts", |h| {
+        h.logins
+            .offer
+            .as_ref()
+            .is_some_and(|(_, list)| list.len() == 2)
+    });
+    b.host().draw();
+    capture_overlay(b.host(), "accounts-chip");
+    b.host().action(Action::Accounts(egui::pos2(600., 60.)));
+    capture_overlay(b.host(), "accounts-choice");
+    b.host().action(Action::Fill("two@example.org".into()));
+    b.expect("$('u').value+'|'+$('p').value", "two@example.org|second");
+    b.host().action(Action::Passwords(vault.0.clone()));
+    capture_overlay(b.host(), "accounts-sheet");
+    b.host().action(Action::Dismiss);
+    vault.0.delete("小明").unwrap();
+    assert_eq!(vault.0.accounts().unwrap(), ["two@example.org"]);
+    println!("several accounts ok");
 }

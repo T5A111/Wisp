@@ -54,3 +54,9 @@ Remove this override when upstream has these three fixes and can replay a video 
 - event_loop/script_thread.rs: an earlier rendering update replaces a later one that is already scheduled, and
   a page that waits for the renderer goes on after 17 ms without it.
 - media_elements/media_frame_renderer.rs: a hidden page keeps the last picture and sends it on return.
+
+## Sound of a page
+
+- htmlmediaelement.rs, dom/audio/audiocontext.rs: every player is a `Source` of
+  servo-media-player/sound.rs, which reports pages with sound and silences them for the embedder.
+  The `muted` attribute goes through it too, so that a page cannot undo the choice of the user.

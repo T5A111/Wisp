@@ -84,7 +84,7 @@ impl ServoHost {
             Action::ManageUsers => {
                 self.open_settings();
                 let ctx = self.chrome.gui.egui_ctx.clone();
-                self.chrome.settings.show_users(&ctx);
+                self.chrome.settings.open(0, &ctx);
             }
             Action::OpenUser(id) => {
                 self.chrome.blur();
@@ -204,9 +204,9 @@ impl ServoHost {
             self.chrome.layout = Layout::parse(&data.appearance);
             self.chrome.dirty = true;
         }
+        self.reload_bookmarks();
         let db = &self.tabs.db;
         self.chrome.engine = db.option("engine").unwrap_or(0).min(2) as usize;
-        self.chrome.bookmarks = db.list(false).unwrap_or_default();
         self.chrome.history = db.list(true).unwrap_or_default();
         let color = self.chrome.layout.color_icons;
         if let Err(e) = self.chrome.home.load(&self.chrome.gui.egui_ctx, db, color) {

@@ -10991,6 +10991,7 @@ dependencies = [
  "servo-base",
  "servo-constellation",
  "servo-fonts",
+ "servo-media-player",
  "servo-net",
  "servo-paint-api",
  "servo-url",

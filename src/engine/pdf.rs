@@ -346,6 +346,7 @@ impl Doc {
             requested: true,
             framed: self.framed,
             downgraded: self.downgraded,
+            resume: None,
             body,
         })
     }

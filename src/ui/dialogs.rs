@@ -38,6 +38,12 @@ fn menu(
             "Ctrl+Shift+N",
             Action::Private,
         ),
+        (
+            Icon::Star,
+            "管理書籤",
+            "Ctrl+Shift+O",
+            Action::Section(super::settings::BOOKMARKS),
+        ),
         (Icon::History, "歷史紀錄", "Ctrl+H", Action::History),
         (Icon::Download, "下載管理", "Ctrl+J", Action::Downloads),
         (Icon::Print, "列印", "Ctrl+P", Action::Print),
@@ -52,7 +58,7 @@ fn menu(
         && let Some(host) = site.url.host_str()
     {
         rows.insert(
-            7,
+            8,
             (
                 Icon::Shield,
                 if tabs.filter.excepted(&site.url) {
@@ -65,8 +71,10 @@ fn menu(
             ),
         );
     }
-    let split = 7;
-    let size = vec2(270., rows.len() as f32 * 36. + 24.);
+    let split = 8;
+    // Low windows show every row too.
+    let tall = ((ui.max_rect().height() - 32.) / rows.len() as f32).clamp(24., 36.);
+    let size = vec2(270., rows.len() as f32 * tall + 24.);
     let panel = Rect::from_min_size(anchor.min(ui.max_rect().max - size), size);
     let p = ui.painter();
     pal.pane(p, panel, 12, pal.panel);
@@ -83,8 +91,8 @@ fn menu(
     for (i, (icon, label, hint, command)) in rows.into_iter().enumerate() {
         let gap = if i >= split { 8. } else { 0. };
         let rect = Rect::from_min_size(
-            panel.min + vec2(8., 8. + i as f32 * 36. + gap),
-            vec2(254., 36.),
+            panel.min + vec2(8., 8. + i as f32 * tall + gap),
+            vec2(254., tall),
         );
         if i == split {
             p.hline(
@@ -134,7 +142,7 @@ pub(super) fn show(
     dialog: Dialog,
     pal: &Palette,
     layout: &Layout,
-    bookmarks: &[(Url, String)],
+    history: &[(Url, String)],
     suggestions: usize,
     tabs: &Tabs,
 ) -> (Option<Action>, Option<Rect>) {
@@ -201,13 +209,18 @@ pub(super) fn show(
         ) {
             action = Some(Action::Dismiss);
         }
-        if bookmarks.is_empty() {
+        let all = Rect::from_min_size(panel.right_top() + vec2(-150., 13.), vec2(104., 30.));
+        let button = egui::Button::new("管理紀錄…");
+        if ui.place(all, button).clicked() {
+            action = Some(Action::Section(super::settings::HISTORY));
+        }
+        if history.is_empty() {
             text(22., 75., "尚無瀏覽紀錄", 14., pal.muted);
         }
         let area = Rect::from_min_max(panel.min + vec2(16., 54.), panel.max - vec2(16., 16.));
         let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area));
         egui::ScrollArea::vertical().show(&mut list, |ui| {
-            for (url, title) in bookmarks {
+            for (url, title) in history {
                 let (r, resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click());
                 if resp.hovered() {

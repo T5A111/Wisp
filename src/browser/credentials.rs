@@ -23,7 +23,7 @@ fn prefix(user: &str) -> String {
     }
 }
 
-/// The sites Wisp has a password for, with the account names. Passwords are not read.
+/// The sites Wisp has a password for, with every account name. Passwords are not read.
 pub fn saved() -> io::Result<Vec<(Site, String)>> {
     saved_by(super::users::current())
 }
@@ -33,8 +33,8 @@ pub fn forget(user: &str) -> io::Result<()> {
     if user == super::users::FIRST {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    for (site, _) in saved_by(user)? {
-        site.delete_for(user)?;
+    for (site, name) in saved_by(user)? {
+        site.delete_for(user, &name)?;
     }
     Ok(())
 }
@@ -42,8 +42,8 @@ pub fn forget(user: &str) -> io::Result<()> {
 /// Site, account name and password of everything the current user saved.
 pub fn export() -> io::Result<Vec<(String, String, String)>> {
     let mut all = vec![];
-    for (site, _) in saved()? {
-        let entry = site.read(|user, blob| {
+    for (site, name) in saved()? {
+        let entry = site.read(&name, |user, blob| {
             let text = |_| io::Error::from(io::ErrorKind::InvalidData);
             Ok((
                 String::from_utf16(user).map_err(|_| io::ErrorKind::InvalidData)?,
@@ -57,7 +57,7 @@ pub fn export() -> io::Result<Vec<(String, String, String)>> {
     Ok(all)
 }
 
-/// Save passwords for sites that have none yet. Returns how many could not be saved.
+/// Save passwords for accounts that have none yet. Returns how many could not be saved.
 pub fn import(user: &str, entries: &[(String, String, String)]) -> usize {
     entries
         .iter()
@@ -66,9 +66,9 @@ pub fn import(user: &str, entries: &[(String, String, String)]) -> usize {
             let Some(site) = site.as_ref().and_then(Site::from_url) else {
                 return true;
             };
-            match site.read_for(user, |_, _| Ok(())) {
-                Ok(Some(())) => false,
-                Ok(None) => site.save_for(user, name, password).is_err(),
+            match site.accounts_of(user) {
+                Ok(known) if known.contains(name) => false,
+                Ok(_) => site.save_for(user, name, password).is_err(),
                 Err(_) => true,
             }
         })
@@ -80,7 +80,20 @@ fn saved_by(user: &str) -> io::Result<Vec<(Site, String)>> {
     if cfg!(test) && user == super::users::FIRST {
         return Ok(vec![]);
     }
-    let prefix = prefix(user);
+    let mut sites: Vec<_> = records(&prefix(user))?
+        .into_iter()
+        .map(|(rest, name)| {
+            // An origin has no fragment, so this only divides what Wisp added.
+            let site = rest.split_once('#').map_or(rest.as_str(), |(site, _)| site);
+            (Site(site.into()), name)
+        })
+        .collect();
+    sites.sort();
+    Ok(sites)
+}
+
+/// Every record whose name begins with `prefix`: the rest of its name, and the account.
+fn records(prefix: &str) -> io::Result<Vec<(String, String)>> {
     let filter: Vec<u16> = format!("{prefix}*").encode_utf16().chain([0]).collect();
     let (mut count, mut list) = (0, ptr::null_mut());
     // SAFETY: filter is a live NUL-terminated buffer and both results are writable.
@@ -104,15 +117,13 @@ fn saved_by(user: &str) -> io::Result<Vec<(Site, String)>> {
         String::from_utf16(units).ok()
     };
     // SAFETY: on success the list holds `count` live records in one allocation.
-    let records = unsafe { std::slice::from_raw_parts(list, count as usize) };
-    let mut sites: Vec<_> = records
+    let list_of = unsafe { std::slice::from_raw_parts(list, count as usize) };
+    let found = list_of
         .iter()
         .filter_map(|record| {
             // SAFETY: every entry points into the same allocation.
             let record = unsafe { record.as_ref()? };
-            let site = text(record.TargetName)?
-                .strip_prefix(prefix.as_str())?
-                .to_owned();
+            let site = text(record.TargetName)?.strip_prefix(prefix)?.to_owned();
             // Passwords came along unasked. Do not leave copies in freed memory.
             if !record.CredentialBlob.is_null() {
                 // SAFETY: the blob is a writable part of the allocation Wisp owns.
@@ -124,13 +135,12 @@ fn saved_by(user: &str) -> io::Result<Vec<(Site, String)>> {
                 }
                 .zeroize();
             }
-            Some((Site(site), text(record.UserName).unwrap_or_default()))
+            Some((site, text(record.UserName).unwrap_or_default()))
         })
         .collect();
     // SAFETY: the list came from CredEnumerateW and is not used afterwards.
     unsafe { CredFree(list.cast()) };
-    sites.sort();
-    Ok(sites)
+    Ok(found)
 }
 
 impl Site {
@@ -144,11 +154,47 @@ impl Site {
     pub fn label(&self) -> &str {
         &self.0
     }
-    fn target(&self, user: &str) -> Vec<u16> {
-        format!("{}{}", prefix(user), self.0)
-            .encode_utf16()
-            .chain([0])
-            .collect()
+    /// The account names saved for this site.
+    pub fn accounts(&self) -> io::Result<Vec<String>> {
+        self.accounts_of(super::users::current())
+    }
+    fn accounts_of(&self, owner: &str) -> io::Result<Vec<String>> {
+        let own = self.records_of(owner)?;
+        Ok(own.into_iter().map(|(_, name)| name).collect())
+    }
+    /// The full names of the records, and their accounts.
+    fn records_of(&self, owner: &str) -> io::Result<Vec<(String, String)>> {
+        let base = format!("{}{}", prefix(owner), self.0);
+        let mut own = records(&base)?;
+        // Another port can begin with the same digits.
+        own.retain(|(rest, _)| rest.is_empty() || rest.starts_with('#'));
+        for (rest, _) in &mut own {
+            rest.insert_str(0, &base);
+        }
+        own.sort();
+        Ok(own)
+    }
+    /// The record of an account, or the one it should get. The first account of a site
+    /// uses the plain name, which is all that earlier versions know.
+    fn target(&self, owner: &str, name: &str) -> io::Result<(Vec<u16>, bool)> {
+        let own = self.records_of(owner)?;
+        let known = own.iter().find(|(_, other)| other == name);
+        let target = match known {
+            Some((target, _)) => target.clone(),
+            None => {
+                let base = format!("{}{}", prefix(owner), self.0);
+                if own.iter().any(|(target, _)| *target == base) {
+                    let name = percent_encoding::utf8_percent_encode(
+                        name,
+                        percent_encoding::NON_ALPHANUMERIC,
+                    );
+                    format!("{base}#{name}")
+                } else {
+                    base
+                }
+            }
+        };
+        Ok((target.encode_utf16().chain([0]).collect(), known.is_some()))
     }
     pub fn save(&self, user: &str, password: &str) -> io::Result<()> {
         self.save_for(super::users::current(), user, password)
@@ -163,7 +209,7 @@ impl Site {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut target = self.target(owner);
+        let (mut target, _) = self.target(owner, user)?;
         let mut name: Vec<_> = user.encode_utf16().chain([0]).collect();
         let mut secret = Zeroizing::new(password.as_bytes().to_vec());
         let record = CREDENTIALW {
@@ -182,11 +228,14 @@ impl Site {
         }
         Ok(())
     }
-    pub fn delete(&self) -> io::Result<()> {
-        self.delete_for(super::users::current())
+    pub fn delete(&self, name: &str) -> io::Result<()> {
+        self.delete_for(super::users::current(), name)
     }
-    fn delete_for(&self, owner: &str) -> io::Result<()> {
-        let target = self.target(owner);
+    fn delete_for(&self, owner: &str, name: &str) -> io::Result<()> {
+        let (target, known) = self.target(owner, name)?;
+        if !known {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         // SAFETY: target is a live NUL-terminated UTF-16 buffer for this call.
         if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
             return Err(io::Error::last_os_error());
@@ -195,16 +244,21 @@ impl Site {
     }
     pub fn read<T>(
         &self,
+        name: &str,
         consume: impl FnOnce(&[u16], &[u8]) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
-        self.read_for(super::users::current(), consume)
+        self.read_for(super::users::current(), name, consume)
     }
     fn read_for<T>(
         &self,
         owner: &str,
+        name: &str,
         consume: impl FnOnce(&[u16], &[u8]) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
-        let target = self.target(owner);
+        let (target, known) = self.target(owner, name)?;
+        if !known {
+            return Ok(None);
+        }
         let mut raw = ptr::null_mut();
         // SAFETY: target remains valid, raw is a writable out parameter.
         if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) } == 0 {
@@ -251,17 +305,14 @@ impl Site {
             result.map(Some)
         }
     }
-    pub fn username(&self) -> io::Result<Option<String>> {
-        self.read(|user, _| String::from_utf16(user).map_err(|_| io::ErrorKind::InvalidData.into()))
-    }
     pub fn holds(&self, name: &str, password: &str) -> bool {
-        let same = self.read(|user, blob| {
+        let same = self.read(name, |user, blob| {
             Ok(user.iter().copied().eq(name.encode_utf16()) && blob == password.as_bytes())
         });
         matches!(same, Ok(Some(true)))
     }
     pub fn copy(&self, window: &Window, expected: &str) -> io::Result<CopyLease> {
-        self.read(|user, blob| {
+        self.read(expected, |user, blob| {
             if !user.iter().copied().eq(expected.encode_utf16()) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -379,17 +430,39 @@ fn users_do_not_share_passwords() {
     assert_eq!(import(a, &[entry("me", "one"), bad]), 1);
     assert_eq!(import(b, &[entry("you", "two")]), 0);
     // What is there stays.
-    assert_eq!(import(a, &[entry("other", "three")]), 0);
-    let read = |user: &str| {
-        let entry = site.read_for(user, |_, blob| Ok(blob.to_vec()));
+    assert_eq!(import(a, &[entry("me", "three")]), 0);
+    let secret = |user: &str, name: &str| {
+        let entry = site.read_for(user, name, |_, blob| Ok(blob.to_vec()));
         entry.unwrap()
     };
+    let read = |user: &str| secret(user, "me").or_else(|| secret(user, "you"));
     assert_eq!(
         (read(a), read(b)),
         (Some(b"one".to_vec()), Some(b"two".to_vec()))
     );
-    assert!(site.read(|_, _| Ok(())).unwrap().is_none());
+    assert!(site.read("me", |_, _| Ok(())).unwrap().is_none());
     assert_eq!(saved_by(a).unwrap().len(), 1);
+
+    // Several accounts on one site. Another port is another site.
+    let near = Site(format!("{}:8", site.0));
+    let nearer = Site(format!("{}:80", site.0));
+    near.save_for(a, "port", "8").unwrap();
+    nearer.save_for(a, "port", "80").unwrap();
+    assert_eq!(
+        import(a, &[entry("二 #/%", "four"), entry("ME", "five")]),
+        0
+    );
+    assert_eq!(site.accounts_of(a).unwrap().len(), 3);
+    assert_eq!(near.accounts_of(a).unwrap(), ["port"]);
+    site.save_for(a, "二 #/%", "six").unwrap();
+    assert_eq!(secret(a, "二 #/%"), Some(b"six".to_vec()));
+    assert_eq!(secret(a, "ME"), Some(b"five".to_vec()));
+    // Removing the first account leaves the others alone.
+    site.delete_for(a, "me").unwrap();
+    assert!(site.delete_for(a, "me").is_err() && secret(a, "me").is_none());
+    assert_eq!(secret(a, "ME"), Some(b"five".to_vec()));
+    site.save_for(a, "me", "one").unwrap();
+    assert_eq!(saved_by(a).unwrap().len(), 5);
     forget(a).unwrap();
     assert!(read(a).is_none() && read(b).is_some());
     assert!(forget(super::users::FIRST).is_err());

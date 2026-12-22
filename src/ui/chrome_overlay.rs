@@ -33,7 +33,10 @@ pub enum Action {
     Forget(String, crate::browser::permissions::Feature),
     Private,
     #[cfg(windows)]
-    Fill,
+    Fill(String),
+    /// Choose between the accounts saved for a page.
+    #[cfg(windows)]
+    Accounts(Pos2),
     WebMenu(Pos2, Option<Url>, Option<Url>),
     OpenUrl(Url),
     CopyLink(Url),
@@ -53,6 +56,16 @@ pub enum Action {
     Ratio(f32),
     Promote,
     Center,
+    /// One section of the settings.
+    Section(usize),
+    Library(super::library::Change),
+    Mute(u64),
+    /// Continue with the last tabs at the next start, or not.
+    Startup(bool),
+    /// Choose, open or reset it.
+    DownloadFolder(usize),
+    #[cfg(windows)]
+    DefaultBrowser,
     Drm,
     Filter,
     /// Block ads on this site, or stop doing so.
@@ -103,6 +116,7 @@ pub(super) enum Dialog {
     Passwords,
     Downloads,
     Web(Pos2),
+    Accounts(Pos2),
     Spaces,
     Users,
     Find,
@@ -121,9 +135,9 @@ pub struct Chrome {
     passwords: super::passwords::Passwords,
     #[cfg(windows)]
     pub password_copy: Option<crate::browser::credentials::CopyLease>,
-    /// The saved name that the current page can be filled with.
+    /// The saved names that the current page can be filled with.
     #[cfg(windows)]
-    pub fill: Option<String>,
+    pub fill: Option<Vec<String>>,
     #[cfg(windows)]
     vault_site: Option<crate::browser::credentials::Site>,
     pub settings: super::settings::Settings,
@@ -154,7 +168,9 @@ pub struct Chrome {
     address: String,
     name: String,
     pub history: Vec<(Url, String)>,
-    pub bookmarks: Vec<(Url, String)>,
+    pub bookmarks: Vec<crate::browser::storage::Bookmark>,
+    /// Folders of bookmarks that are open in the sidebar.
+    folders: Vec<String>,
     pub dirty: bool,
 }
 
@@ -239,6 +255,58 @@ fn system_font(name: &'static str) -> Option<&'static [u8]> {
     bytes
 }
 
+/// The bookmarks of the sidebar. Folders are closed until they are pressed.
+fn marks(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    list: &[crate::browser::storage::Bookmark],
+    open: &mut Vec<String>,
+) -> Option<Url> {
+    const ROW: f32 = 31.;
+    let (top, folders) = super::library::arrange(list);
+    let mut rows: Vec<_> = top.into_iter().map(|b| (Ok(b), 0.)).collect();
+    for (name, inside) in folders {
+        let shown = open.iter().any(|open| open == name);
+        rows.push((Err((name, shown)), 0.));
+        if shown {
+            rows.extend(inside.into_iter().map(|b| (Ok(b), 12.)));
+        }
+    }
+    let mut chosen = None;
+    ui.spacing_mut().item_spacing.y = 0.;
+    egui::ScrollArea::vertical()
+        .id_salt("side-marks")
+        .show_rows(ui, ROW, rows.len(), |ui, range| {
+            for (row, indent) in &rows[range] {
+                let size = vec2(ui.available_width(), ROW);
+                let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+                if response.hovered() || response.has_focus() {
+                    ui.painter().rect_filled(rect, 7, pal.hover);
+                }
+                let (icon, name) = match row {
+                    Ok(b) => (Icon::Star, b.title.as_str()),
+                    Err((name, true)) => (Icon::Down, *name),
+                    Err((name, false)) => (Icon::Folder, *name),
+                };
+                let at = rect.left_center() + vec2(14. + indent, 0.);
+                icons::draw(ui.painter(), at, icon, pal.ink, false);
+                let text = Rect::from_min_max(rect.min + vec2(32. + indent, 0.), rect.max);
+                pal.label(ui, text, name, 13., pal.ink);
+                if let Ok(b) = row {
+                    response = response.on_hover_text(b.url.as_str());
+                }
+                if response.clicked() {
+                    match row {
+                        Ok(b) => chosen = Some(b.url.clone()),
+                        Err((name, true)) => open.retain(|open| open != name),
+                        Err((name, false)) => open.push((*name).to_owned()),
+                    }
+                }
+            }
+        });
+    chosen
+}
+
 impl Chrome {
     pub fn new(
         events: &ActiveEventLoop,
@@ -316,6 +384,7 @@ impl Chrome {
             name: String::new(),
             history: Vec::new(),
             bookmarks: Vec::new(),
+            folders: Vec::new(),
             dirty: false,
         }
     }
@@ -436,10 +505,19 @@ impl Chrome {
             | Action::PickBackup
             | Action::Import(..) => unreachable!("host users"),
             #[cfg(windows)]
-            Action::Fill => unreachable!("host page"),
+            Action::Fill(_) => unreachable!("host page"),
+            #[cfg(windows)]
+            Action::Accounts(at) => self.dialog = Some(Dialog::Accounts(at)),
+            #[cfg(windows)]
+            Action::DefaultBrowser => unreachable!("host settings"),
             Action::Match(_)
             | Action::Clear
             | Action::Center
+            | Action::Section(_)
+            | Action::Library(_)
+            | Action::Mute(_)
+            | Action::Startup(_)
+            | Action::DownloadFolder(_)
             | Action::Drm
             | Action::Filter
             | Action::AllowAds(_)
@@ -601,6 +679,7 @@ impl Chrome {
         }
         let expanded = &mut self.expanded;
         let bookmarks = &self.bookmarks;
+        let open_folders = &mut self.folders;
         let user = self.settings.user();
         let focus = std::mem::take(&mut self.focus_requested) || std::mem::take(&mut home.focus);
         let editing = &mut self.editing;
@@ -641,7 +720,7 @@ impl Chrome {
             } else if settings {
                 action = self
                     .settings
-                    .show(ui, page, &pal, tabs, layout, self.engine);
+                    .show(ui, page, &pal, tabs, bookmarks, layout, self.engine);
             }
             if !immersive {
                 pal.background(root, page);
@@ -810,7 +889,7 @@ impl Chrome {
                         action = Some(Action::Zoom(0));
                     }
                 }
-                let saved = bookmarks.iter().any(|(u, _)| Some(u) == url.as_ref());
+                let saved = bookmarks.iter().any(|b| Some(&b.url) == url.as_ref());
                 if btn(
                     field.right() - 18.,
                     y,
@@ -978,34 +1057,9 @@ impl Chrome {
                 );
                 if !bookmarks.is_empty() && area.height() > 0. {
                     let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area));
-                    egui::ScrollArea::vertical().show(&mut list, |ui| {
-                        for (link, name) in bookmarks {
-                            let (rect, response) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 31.),
-                                Sense::click(),
-                            );
-                            if response.hovered() {
-                                ui.painter().rect_filled(rect, 7, pal.hover);
-                            }
-                            icons::draw(
-                                ui.painter(),
-                                rect.left_center() + vec2(14., 0.),
-                                Icon::Star,
-                                pal.ink,
-                                false,
-                            );
-                            pal.label(
-                                ui,
-                                Rect::from_min_max(rect.min + vec2(32., 0.), rect.max),
-                                name,
-                                13.,
-                                pal.ink,
-                            );
-                            if response.on_hover_text(link.as_str()).clicked() {
-                                action = Some(Action::Go(link.clone()));
-                            }
-                        }
-                    });
+                    if let Some(url) = marks(&mut list, &pal, bookmarks, open_folders) {
+                        action = Some(Action::Go(url));
+                    }
                 }
                 let btn = |x, y, icon, label, enabled, active| {
                     pal.button(ui, pos2(x, y), icon, label, enabled, active)
@@ -1158,7 +1212,7 @@ impl Chrome {
                 && !internal
                 && modal.is_none()
                 && !*editing
-                && let Some(user) = &self.fill
+                && let Some(users) = &self.fill
                 && inline.width() > 260.
             {
                 let chip =
@@ -1169,10 +1223,16 @@ impl Chrome {
                 pal.label(ui, text, "填入帳密", 13., pal.ink);
                 if button
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("填入 {user} 的帳號與密碼"))
+                    .on_hover_text(match &users[..] {
+                        [user] => format!("填入 {user} 的帳號與密碼"),
+                        _ => format!("選擇 {} 個帳號之一", users.len()),
+                    })
                     .clicked()
                 {
-                    action = Some(Action::Fill);
+                    action = Some(match &users[..] {
+                        [user] => Action::Fill(user.clone()),
+                        _ => Action::Accounts(pos2(chip.left(), chip.bottom() + 6.)),
+                    });
                 }
                 inline.max.x = chip.left() - 8.;
             }
@@ -1260,6 +1320,17 @@ impl Chrome {
                     ("列印…".into(), Action::Print),
                 ]);
                 action = super::tabs::choices(root, &pal, at, rows);
+            } else if let Some(Dialog::Accounts(at)) = modal {
+                #[cfg(windows)]
+                {
+                    let users = self.fill.iter().flatten();
+                    let rows = users
+                        .map(|user| (user.clone(), Action::Fill(user.clone())))
+                        .collect();
+                    action = super::tabs::choices(root, &pal, at, rows);
+                }
+                #[cfg(not(windows))]
+                let _ = at;
             } else if modal == Some(Dialog::Spaces) {
                 let rows = crate::browser::tab_manager::SPACES
                     .iter()
@@ -1354,11 +1425,7 @@ impl Chrome {
                     dialog,
                     &pal,
                     layout,
-                    if dialog == Dialog::History {
-                        &self.history
-                    } else {
-                        bookmarks
-                    },
+                    &self.history,
                     candidates.len(),
                     tabs,
                 );

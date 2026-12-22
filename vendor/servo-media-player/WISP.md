@@ -23,3 +23,8 @@ append window, sequence mode, replacement of overlapping frames, removal and buf
 - Above 40 MiB, data more than 20 seconds behind the position is dropped. At 128 MiB of video or 16 MiB of
   sound an append fails with `QuotaExceededError`, after which pages remove data themselves.
 - WebM has millisecond times. An overlap of up to 2 ms or a quarter of a frame does not remove the next one.
+
+## Sound of a page
+
+sound.rs knows which pages play something with sound and can silence a whole page. The page cannot
+see that it is silenced. tab_sound covers it.

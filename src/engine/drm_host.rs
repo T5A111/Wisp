@@ -77,6 +77,20 @@ fn watch_sound(child: &wry::WebView, token: u64, proxy: EventLoopProxy<Event>) {
 }
 
 impl DrmHost {
+    pub fn mute(&self, on: bool) {
+        #[cfg(windows)]
+        {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+            use windows::core::Interface;
+            use wry::WebViewExtWindows;
+            if let Ok(view) = self.child.webview().cast::<ICoreWebView2_8>() {
+                // SAFETY: The view is live.
+                let _ = unsafe { view.SetIsMuted(on) };
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = on;
+    }
     pub fn playing(&self) -> bool {
         #[cfg(windows)]
         {

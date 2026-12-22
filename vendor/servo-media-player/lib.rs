@@ -13,6 +13,7 @@ pub mod audio;
 pub mod context;
 pub mod metadata;
 pub mod mse;
+pub mod sound;
 pub mod video;
 
 use malloc_size_of::MallocSizeOf;

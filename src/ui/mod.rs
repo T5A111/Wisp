@@ -5,6 +5,7 @@ mod glass;
 mod home;
 mod icons;
 pub mod layout;
+pub(crate) mod library;
 pub mod panes;
 #[cfg(windows)]
 mod passwords;

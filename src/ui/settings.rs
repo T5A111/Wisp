@@ -4,26 +4,32 @@ use super::{
     glass::{Palette, strong},
     icons::{self, Icon},
     layout::{Layout, Sidebar, Theme},
+    library::Library,
     tools::{self, FontPanel, SitePanel},
     users::{Form, Page, avatar},
 };
 use crate::browser::{
+    storage::Bookmark,
     tab_manager::Tabs,
     users::{self, User},
 };
 use egui::{Color32 as Color, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-const SECTIONS: [(Icon, &str); 8] = [
+const SECTIONS: [(Icon, &str); 10] = [
     (Icon::Profile, "使用者"),
     (Icon::Sliders, "一般"),
     (Icon::Palette, "外觀"),
+    (Icon::Star, "書籤"),
+    (Icon::History, "歷史紀錄"),
     (Icon::Shield, "隱私與安全"),
     (Icon::Key, "密碼"),
     (Icon::Play, "影音與效能"),
     (Icon::Keyboard, "快捷鍵"),
     (Icon::Info, "關於"),
 ];
-const PASSWORDS: usize = 4;
+pub const BOOKMARKS: usize = 3;
+pub const HISTORY: usize = 4;
+const PASSWORDS: usize = 6;
 const SLEEP: [u64; 4] = [1, 5, 15, 30];
 const SHORTCUTS: [(&str, &[(&str, &str)]); 3] = [
     (
@@ -33,6 +39,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 3] = [
             ("關閉分頁", "Ctrl + W"),
             ("復原關閉的分頁", "Ctrl + Shift + T"),
             ("下一個分頁", "Ctrl + Tab"),
+            ("將分頁靜音", "Ctrl + Shift + M"),
             ("切換工作空間", "Ctrl + Shift + S"),
             ("開啟無痕視窗", "Ctrl + Shift + N"),
         ],
@@ -45,6 +52,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 3] = [
             ("在頁面中尋找", "Ctrl + F"),
             ("重新整理", "Ctrl + R"),
             ("加入或移除書籤", "Ctrl + D"),
+            ("管理書籤", "Ctrl + Shift + O"),
             ("放大、縮小、重設", "Ctrl + ＋ / − / 0"),
             ("列印", "Ctrl + P"),
         ],
@@ -74,6 +82,10 @@ enum Sub {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Key {
+    Startup,
+    Default,
+    Section(usize),
+    Folder,
     Engine,
     Spotlight,
     Position,
@@ -151,6 +163,7 @@ pub(crate) struct Settings {
     address_error: bool,
     pub users: Vec<User>,
     form: Form,
+    pub library: Library,
 }
 
 impl Settings {
@@ -171,9 +184,6 @@ impl Settings {
                 name: "Wisp".into(),
                 color: 0,
             })
-    }
-    pub fn show_users(&mut self, ctx: &egui::Context) {
-        self.open(0, ctx);
     }
     fn enter(&mut self, page: Page) -> Option<Action> {
         self.form = Form::new(page, &self.users);
@@ -253,13 +263,15 @@ impl Settings {
     /// What the page shows may have changed elsewhere.
     pub fn refresh(&mut self) {
         self.load_users();
+        self.library.refresh();
         #[cfg(windows)]
         {
             self.saved = None;
         }
     }
 
-    fn open(&mut self, section: usize, ctx: &egui::Context) {
+    pub fn open(&mut self, section: usize, ctx: &egui::Context) {
+        self.library.reset();
         Form::forget(ctx);
         self.form = Form::default();
         self.section = section;
@@ -297,7 +309,38 @@ impl Settings {
                         ),
                     )
                 };
+                #[cfg(windows)]
+                let default = crate::browser::default_app::active();
+                #[cfg(not(windows))]
+                let default = false;
+                let place = tabs.downloads.place().unwrap_or_default();
+                let resume = tabs.db.option("startup") == Some(1);
                 vec![
+                    group(
+                        "啟動",
+                        vec![
+                            row(
+                                Key::Startup,
+                                "啟動時",
+                                "接續時，背景分頁先休眠，點選後才載入",
+                                choice(&["開新分頁", "接續上次的分頁"], Some(usize::from(resume))),
+                            ),
+                            row(
+                                Key::Default,
+                                "預設瀏覽器",
+                                if default {
+                                    "其他程式的連結會在 Wisp 開啟"
+                                } else {
+                                    "在 Windows 設定中選擇 Wisp 後生效"
+                                },
+                                if default {
+                                    Control::Text("使用中".into())
+                                } else {
+                                    button("設為預設…")
+                                },
+                            ),
+                        ],
+                    ),
                     group(
                         "搜尋與網址列",
                         vec![
@@ -329,12 +372,20 @@ impl Settings {
                     ),
                     group(
                         "下載",
-                        vec![row(
-                            Key::Downloads,
-                            "下載管理",
-                            "檔案存放在系統的下載資料夾",
-                            button("開啟"),
-                        )],
+                        vec![
+                            row(
+                                Key::Folder,
+                                "存放位置",
+                                &place.display().to_string(),
+                                choice(&["變更…", "開啟", "預設"], None),
+                            ),
+                            row(
+                                Key::Downloads,
+                                "下載管理",
+                                "暫停、繼續或取消這次的下載",
+                                button("開啟"),
+                            ),
+                        ],
                     ),
                 ]
             }
@@ -381,7 +432,23 @@ impl Settings {
                     ),
                 ]
             }
-            3 => {
+            BOOKMARKS => {
+                let detail = "整理書籤，或從其他瀏覽器匯入";
+                let open = button("開啟");
+                vec![group(
+                    "書籤",
+                    vec![row(Key::Section(section), "管理書籤", detail, open)],
+                )]
+            }
+            HISTORY => {
+                let detail = "搜尋或刪除一部分紀錄";
+                let open = button("開啟");
+                vec![group(
+                    "歷史紀錄",
+                    vec![row(Key::Section(section), "管理歷史紀錄", detail, open)],
+                )]
+            }
+            5 => {
                 let filter = &tabs.filter;
                 let allowed = filter.sites().len();
                 let known = tabs.permissions.list().len();
@@ -476,7 +543,7 @@ impl Settings {
                 let rows = vec![];
                 vec![group("已儲存的密碼", rows)]
             }
-            5 => {
+            7 => {
                 let minutes = SLEEP.map(|m| format!("{m} 分鐘"));
                 let mut groups = vec![group(
                     "分頁休眠",
@@ -503,7 +570,7 @@ impl Settings {
                 }
                 groups
             }
-            6 => SHORTCUTS
+            8 => SHORTCUTS
                 .iter()
                 .map(|(title, keys)| {
                     group(
@@ -538,6 +605,14 @@ impl Settings {
     }
 
     fn apply(&mut self, key: Key, value: usize, layout: &mut Layout) -> Option<Action> {
+        match key {
+            Key::Startup => return Some(Action::Startup(value == 1)),
+            Key::Folder => return Some(Action::DownloadFolder(value)),
+            Key::Section(section) => return Some(Action::Section(section)),
+            #[cfg(windows)]
+            Key::Default => return Some(Action::DefaultBrowser),
+            _ => {}
+        }
         if key != Key::Clear {
             self.clearing = false;
         }
@@ -606,6 +681,7 @@ impl Settings {
         page: Rect,
         pal: &Palette,
         tabs: &Tabs,
+        bookmarks: &[Bookmark],
         layout: &mut Layout,
         engine: usize,
     ) -> Option<Action> {
@@ -665,10 +741,12 @@ impl Settings {
             y += 52.;
         }
         let query = self.query.trim().to_lowercase();
+        // Short windows show every section too.
+        let step = ((page.bottom() - 8. - y) / SECTIONS.len() as f32).clamp(24., 40.);
         for (i, (icon, name)) in SECTIONS.iter().enumerate() {
             let r = Rect::from_min_size(
-                pos2(nav.left() + 10., y + i as f32 * 40.),
-                vec2(nav.width() - 20., 38.),
+                pos2(nav.left() + 10., y + i as f32 * step),
+                vec2(nav.width() - 20., step - 2.),
             );
             let here = query.is_empty() && self.section == i;
             let response = ui
@@ -717,6 +795,15 @@ impl Settings {
 
         if let Some(sub) = self.sub.filter(|_| query.is_empty()) {
             return self.sub_page(ui, pal, tabs, sub, area, width);
+        }
+        if query.is_empty() && matches!(self.section, BOOKMARKS | HISTORY) {
+            let body = Rect::from_min_size(area.min, vec2(width, area.height() - 12.));
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(body));
+            return if self.section == BOOKMARKS {
+                self.library.bookmarks(&mut ui, pal, bookmarks)
+            } else {
+                self.library.history(&mut ui, pal, &tabs.db)
+            };
         }
         #[cfg(windows)]
         if self.section == PASSWORDS && self.saved.is_none() {

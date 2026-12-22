@@ -7,10 +7,10 @@ use zeroize::Zeroizing;
 #[derive(Default)]
 pub(super) struct Passwords {
     site: Option<Site>,
-    saved: Option<String>,
+    saved: Vec<String>,
     user: String,
     password: Zeroizing<String>,
-    deleting: bool,
+    deleting: Option<String>,
     failed: bool,
     message: &'static str,
 }
@@ -35,15 +35,12 @@ impl Passwords {
         site: &Site,
         lease: &mut Option<CopyLease>,
     ) -> Option<Action> {
-        let Some(mut body) = pal.sheet(ui, vec2(490., 390.), "密碼管理") else {
+        let Some(mut body) = pal.sheet(ui, vec2(490., 430.), "密碼管理") else {
             return Some(Action::Dismiss);
         };
         if self.site.is_none() {
-            match site.username() {
-                Ok(saved) => {
-                    self.user = saved.clone().unwrap_or_default();
-                    self.saved = saved;
-                }
+            match site.accounts() {
+                Ok(saved) => self.saved = saved,
                 Err(_) => self.failed = true,
             }
             self.site = Some(site.clone());
@@ -54,15 +51,15 @@ impl Passwords {
             body.label("無法讀取 Windows 認證管理員，請關閉後再試。");
             return None;
         }
-        if self.deleting {
-            body.label("確定從 Windows 認證管理員刪除此網站的帳密？");
+        if let Some(name) = self.deleting.clone() {
+            body.label(format!("確定刪除「{name}」的帳密？無法復原。"));
             body.horizontal(|ui| {
                 if ui.button("取消").clicked() {
-                    self.deleting = false;
+                    self.deleting = None;
                 }
                 if ui.button("確定刪除").clicked() {
-                    if site.delete().is_ok() {
-                        self.saved = None;
+                    if site.delete(&name).is_ok() {
+                        self.saved.retain(|saved| *saved != name);
                         self.user.clear();
                         self.password = Default::default();
                         Self::forget_edit(ui.ctx());
@@ -70,31 +67,37 @@ impl Passwords {
                     } else {
                         self.message = "無法刪除，請重新開啟密碼管理。";
                     }
-                    self.deleting = false;
+                    self.deleting = None;
                 }
             });
             return None;
         }
-        if let Some(saved) = self.saved.as_deref() {
-            body.horizontal(|ui| {
-                if ui.button("複製密碼").clicked() {
-                    self.message = match site.copy(window, saved) {
-                        Ok(copy) => {
-                            *lease = Some(copy);
-                            "已複製，30 秒後嘗試清除剪貼簿。"
-                        }
-                        Err(_) => "無法複製，請重新開啟密碼管理。",
-                    };
-                }
-                if ui.button("刪除…").clicked() {
-                    self.deleting = true;
-                }
-                ui.add(egui::Label::new(saved).truncate())
-                    .on_hover_text(saved);
-            });
-        } else {
+        if self.saved.is_empty() {
             body.label("這個網站尚未儲存帳密。");
         }
+        egui::ScrollArea::vertical()
+            .id_salt("accounts")
+            .max_height(114.)
+            .show(&mut body, |ui| {
+                for name in &self.saved {
+                    ui.horizontal(|ui| {
+                        if ui.button("複製密碼").clicked() {
+                            self.message = match site.copy(window, name) {
+                                Ok(copy) => {
+                                    *lease = Some(copy);
+                                    "已複製，30 秒後嘗試清除剪貼簿。"
+                                }
+                                Err(_) => "無法複製，請重新開啟密碼管理。",
+                            };
+                        }
+                        if ui.button("刪除…").clicked() {
+                            self.deleting = Some(name.clone());
+                        }
+                        ui.add(egui::Label::new(name).truncate())
+                            .on_hover_text(name);
+                    });
+                }
+            });
         body.separator();
         body.label("帳號");
         body.add(
@@ -111,10 +114,11 @@ impl Passwords {
                 .hint_text("輸入要儲存的密碼"),
         );
         body.add_space(10.);
-        let label = if self.saved.is_some() {
-            "取代此網站的帳密"
+        let known = self.saved.contains(&self.user);
+        let label = if known {
+            "更新這個帳號的密碼"
         } else {
-            "儲存帳密"
+            "新增帳號"
         };
         if body
             .add_enabled(
@@ -125,7 +129,9 @@ impl Passwords {
         {
             match site.save(&self.user, &self.password) {
                 Ok(()) => {
-                    self.saved = Some(self.user.clone());
+                    if !known {
+                        self.saved.push(std::mem::take(&mut self.user));
+                    }
                     self.password = Default::default();
                     Self::forget_edit(body.ctx());
                     self.message = "已儲存至 Windows 認證管理員。";

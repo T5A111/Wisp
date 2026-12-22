@@ -25,6 +25,9 @@ pub struct Data {
     pub preferences: Vec<(String, String)>,
     /// Address and title, oldest first.
     pub bookmarks: Vec<(String, String)>,
+    /// Address and folder, for bookmarks that are in one.
+    #[serde(default)]
+    pub folders: Vec<(String, String)>,
     pub shortcuts: Vec<(String, String, Option<Vec<u8>>)>,
     pub history: Vec<(String, String, i64)>,
     pub permissions: Vec<(String, String, bool)>,

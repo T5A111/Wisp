@@ -1,6 +1,8 @@
 use super::*;
 #[path = "corner_probe.rs"]
 mod corners;
+#[path = "daily_test.rs"]
+mod daily;
 #[path = "display_test.rs"]
 mod display;
 #[path = "files_test.rs"]

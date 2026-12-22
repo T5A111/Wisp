@@ -277,11 +277,20 @@ pub fn enter(wanted: Option<&str>) {
         |root| {
             sweep(&root);
             let last = fs::read_to_string(root.join(LAST)).unwrap_or_default();
-            [wanted.unwrap_or_default(), last.trim()]
+            let known = |id: &str| valid(id) && read(&root, id).is_some();
+            let open = |id: &str| window_in(&folder_in(&root, id)).is_some();
+            let mut choices = vec![last.trim().to_owned()];
+            // A link goes to a window that is open, if there is any.
+            if wanted.is_none() && !open(last.trim()) {
+                let running = list_in(&root).into_iter().map(|u| u.id);
+                choices.splice(0..0, running.filter(|id| open(id)));
+            }
+            wanted
+                .map(str::to_owned)
                 .into_iter()
-                .find(|id| valid(id) && read(&root, id).is_some())
-                .unwrap_or(FIRST)
-                .to_owned()
+                .chain(choices)
+                .find(|id| known(id))
+                .unwrap_or_else(|| FIRST.into())
         },
     );
     let _ = CURRENT.set(id);
@@ -318,8 +327,9 @@ pub enum Claim {
     Busy,
 }
 
-/// One process at a time may use the folder of a user.
-pub fn claim() -> io::Result<Claim> {
+/// One process at a time may use the folder of a user. A window that is already open
+/// gets the address instead.
+pub fn claim(url: Option<&url::Url>) -> io::Result<Claim> {
     let root = root().ok_or(io::ErrorKind::NotFound)?;
     let folder = folder_in(&root, current());
     let begin = Instant::now();
@@ -332,16 +342,16 @@ pub fn claim() -> io::Result<Claim> {
             }
             return Ok(Claim::Ready);
         }
-        if show_window(&folder) {
-            // It may have been about to close, and then this process has to open one.
-            let gone = (0..20).any(|_| {
-                std::thread::sleep(Duration::from_millis(50));
-                !folder.join(WINDOW).exists()
-            });
-            if !gone {
-                return Ok(Claim::Shown);
-            }
+        // A window that is about to close does not take it.
+        #[cfg(windows)]
+        if let Some((process, window)) = window_in(&folder)
+            && super::inbox::deliver(process, url)
+        {
+            show(window);
+            return Ok(Claim::Shown);
         }
+        #[cfg(not(windows))]
+        let _ = url;
         // The other window may just be opening, or still saving after it closed.
         if begin.elapsed() > Duration::from_secs(12) {
             return Ok(Claim::Busy);
@@ -380,36 +390,38 @@ pub fn closing() {
     }
 }
 
+/// The process and the window of a user, if there is one.
 #[cfg(windows)]
-fn show_window(folder: &Path) -> bool {
+fn window_in(folder: &Path) -> Option<(u32, isize)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let raw = fs::read_to_string(folder.join(WINDOW)).ok()?;
+    let (process, window) = raw.split_once(' ')?;
+    let (process, window) = (process.parse().ok()?, window.parse::<isize>().ok()?);
+    let mut owner = 0;
+    // SAFETY: The call accepts any handle value and fails for one that is gone. The
+    // process is compared because Windows reuses handles.
+    let found = unsafe { GetWindowThreadProcessId(window as _, &mut owner) } != 0;
+    (found && owner == process).then_some((process, window))
+}
+#[cfg(not(windows))]
+fn window_in(_: &Path) -> Option<(u32, isize)> {
+    None
+}
+
+/// The process that the user started may bring a window to the front.
+#[cfg(windows)]
+fn show(window: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
-    };
-    let raw = fs::read_to_string(folder.join(WINDOW)).unwrap_or_default();
-    let Some((process, window)) = raw.split_once(' ') else {
-        return false;
-    };
-    let (Ok(process), Ok(window)) = (process.parse::<u32>(), window.parse::<isize>()) else {
-        return false;
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
     };
     let window = window as _;
-    let mut owner = 0;
-    // SAFETY: These calls accept any handle value and fail for one that is gone. The
-    // process is compared because Windows reuses handles.
+    // SAFETY: These calls accept any handle value and fail for one that is gone.
     unsafe {
-        if GetWindowThreadProcessId(window, &mut owner) == 0 || owner != process {
-            return false;
-        }
         if IsIconic(window) != 0 {
             ShowWindowAsync(window, SW_RESTORE);
         }
         SetForegroundWindow(window);
     }
-    true
-}
-#[cfg(not(windows))]
-fn show_window(_: &Path) -> bool {
-    false
 }
 
 /// Open the window of a user, in a process of its own.
@@ -474,7 +486,9 @@ fn users_have_folders_of_their_own() {
 #[ignore = "started by users_and_backups"]
 fn second_start() {
     enter(std::env::var("WISP_TEST_SECOND").ok().as_deref());
-    let claim = match claim().unwrap() {
+    let url = std::env::var("WISP_TEST_LINK").ok();
+    let url = url.map(|url| url::Url::parse(&url).unwrap());
+    let claim = match claim(url.as_ref()).unwrap() {
         Claim::Ready => "ready",
         Claim::Shown => "shown",
         Claim::Busy => "busy",

@@ -41,8 +41,61 @@ pub struct Download {
     pub framed: bool,
     /// A secure page or link led to an insecure response.
     pub downgraded: bool,
+    /// How to ask for the rest later, if the server can do that.
+    pub resume: Option<Resume>,
     /// Dropping the receiver stops the transfer.
     pub body: Receiver<io::Result<Bytes>>,
+}
+
+/// What a request for the remaining bytes needs. The headers can hold cookies, so
+/// they only go to the address they were made for.
+#[derive(Clone)]
+pub struct Resume {
+    pub url: url::Url,
+    pub headers: HeaderMap,
+    /// Proves that the file did not change meanwhile.
+    pub validator: HeaderValue,
+}
+
+impl std::fmt::Debug for Resume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Resume")
+    }
+}
+
+impl Resume {
+    pub fn new(url: url::Url, request: &HeaderMap, response: &HeaderMap) -> Option<Self> {
+        let ranges = response.get(header::ACCEPT_RANGES)?;
+        if !ranges.as_bytes().eq_ignore_ascii_case(b"bytes") ||
+            response.contains_key(header::CONTENT_ENCODING)
+        {
+            return None;
+        }
+        let strong = response
+            .get(header::ETAG)
+            .filter(|tag| tag.as_bytes().starts_with(b"\""));
+        let validator = strong.or_else(|| response.get(header::LAST_MODIFIED))?;
+        let mut headers = request.clone();
+        for name in [
+            header::ACCEPT_ENCODING,
+            header::CONNECTION,
+            header::CONTENT_LENGTH,
+            header::HOST,
+            header::IF_MODIFIED_SINCE,
+            header::IF_NONE_MATCH,
+            header::IF_RANGE,
+            header::RANGE,
+            header::TRANSFER_ENCODING,
+            header::UPGRADE,
+        ] {
+            headers.remove(name);
+        }
+        Some(Self {
+            url,
+            headers,
+            validator: validator.clone(),
+        })
+    }
 }
 
 type Sink = Box<dyn Fn(Download) + Send + Sync>;
@@ -283,6 +336,11 @@ fn deliver(
         (from_secure_page || request.url_list.iter().any(|url| secure(&url.url())));
     let mut url = url.clone().into_url();
     url.set_fragment(None);
+    // Only a plain request can be repeated.
+    let resume = (request.method == http::Method::GET &&
+        matches!(url.scheme(), "http" | "https"))
+    .then(|| Resume::new(url.clone(), &request.headers, headers))
+    .flatten();
     let mut download = Download {
         webview: request.target_webview_id,
         url,
@@ -292,6 +350,7 @@ fn deliver(
         requested: claim.requested,
         framed: !matches!(request.destination, Destination::Document),
         downgraded,
+        resume,
         body,
     };
     if claim.unshown &&

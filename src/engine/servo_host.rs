@@ -156,10 +156,6 @@ impl ServoHost {
                 .with_corner_preference(CornerPreference::Round)
         };
         let window = Rc::new(events.create_window(attrs)?);
-        #[cfg(all(windows, not(test)))]
-        if !crate::browser::private::on() {
-            crate::browser::users::opened(&window);
-        }
         let size = window.inner_size();
         let context = Rc::new(
             WindowRenderingContext::new(
@@ -203,10 +199,22 @@ impl ServoHost {
         let content = Rc::new(context.offscreen_context(viewport.size));
         let pending = Rc::new(RefCell::new(vec![]));
         let mut tabs = Tabs::new(waker.proxy.clone())?;
+        #[cfg(all(windows, not(test)))]
+        if !crate::browser::private::on() {
+            if let Err(e) = crate::browser::inbox::listen(&tabs.runtime, waker.proxy.clone()) {
+                eprintln!("Links from other programs: {e}");
+            }
+            crate::browser::users::opened(&window);
+        }
         let proxy = waker.proxy.clone();
         net::wisp_downloads::set_sink(Box::new(move |download| {
             let _ = proxy.send_event(Event::Download(download));
         }));
+        let proxy = waker.proxy.clone();
+        servo_media_player::sound::set_sink(Box::new(move |view, on| {
+            let _ = proxy.send_event(Event::Sound(view, on));
+        }));
+        tabs.downloads.folder = tabs.db.text_option("download_folder").map(Into::into);
         #[cfg(windows)]
         let shelf = super::pdf::Shelf::new(waker.proxy.clone());
         #[cfg(windows)]
@@ -225,7 +233,7 @@ impl ServoHost {
             .load(&chrome.gui.egui_ctx, &tabs.db, chrome.layout.color_icons)?;
         fonts::set_user_fonts(tabs.db.fonts());
         chrome.engine = tabs.db.option("engine").unwrap_or(0).min(2) as usize;
-        chrome.bookmarks = tabs.db.list(false)?;
+        chrome.bookmarks = tabs.db.bookmarks()?;
         chrome.settings.load_users();
         let delegate = Rc::new_cyclic(|owner| Delegate {
             prompts: Default::default(),
@@ -479,14 +487,15 @@ impl ServoHost {
             tabs.items[0].enter_native(url);
         }
         tabs.items[0].home = home;
-        if !tabs.recovery.is_empty() {
+        let resume = tabs.resume;
+        if !tabs.recovery.is_empty() && !resume {
             chrome.open_recovery();
         }
         delegate.active.set(Some(view.id()));
         view.set_focused(!native && !chrome.modal() && window.has_focus());
         servo.spin_event_loop();
         window.request_redraw();
-        Ok(Self {
+        let mut host = Self {
             native: None,
             resting: Vec::new(),
             fine_timers: false,
@@ -551,7 +560,17 @@ impl ServoHost {
             cursor: DevicePoint::new(-1., -1.),
             drawable: size.width > 0 && size.height > 0,
             modifiers: ModifiersState::empty(),
-        })
+        };
+        if resume {
+            // A link that started Wisp stays in front.
+            let link = (!home).then_some(host.tabs.active);
+            host.action(Action::RecoverSession);
+            host.chrome.home.focus = false;
+            if let Some(id) = link {
+                host.activate(id);
+            }
+        }
+        Ok(host)
     }
 
     pub fn id(&self) -> WindowId {
@@ -1005,7 +1024,12 @@ impl ServoHost {
                 self.mount_token,
                 self.delegate.waker.proxy.clone(),
             ) {
-                Ok(host) => self.native = Some(host),
+                Ok(host) => {
+                    if self.tabs.current().muted {
+                        host.mute(true);
+                    }
+                    self.native = Some(host);
+                }
                 Err(error) => {
                     eprintln!("Native DRM unavailable, disabling for this session: {error}");
                     self.tabs.drm.set(false);
@@ -1062,7 +1086,33 @@ impl ServoHost {
                     None => return false,
                 }
             }
+            Event::Sound(view, on) => {
+                if let Some(i) = self.tabs.find(view) {
+                    self.tabs.items[i].audible = on;
+                }
+            }
+            #[cfg(windows)]
+            Event::Open(url, taken) => {
+                let _ = taken.send(());
+                if let Some(url) = url {
+                    self.leave_film(true);
+                    if !self.chrome.recovering() {
+                        self.chrome.blur();
+                    }
+                    self.open_tab(url, false);
+                }
+            }
             Event::NativeSound(token, on) => {
+                let resting = self.resting.iter().find(|(_, h)| h.token == token);
+                let tab = match (resting, &self.native) {
+                    (Some((id, _)), _) => Some(*id),
+                    (_, Some(host)) if host.token == token => Some(self.tabs.active),
+                    _ => None,
+                };
+                if let Some(tab) = self.tabs.items.iter_mut().find(|t| Some(t.id) == tab) {
+                    tab.audible = on;
+                    self.window.request_redraw();
+                }
                 if let Some((_, host)) = self.resting.iter_mut().find(|(_, h)| h.token == token) {
                     host.quiet = (!on).then(Instant::now);
                 }
@@ -1168,11 +1218,11 @@ impl ServoHost {
             #[cfg(not(windows))]
             Event::Typing(..) => return false,
             #[cfg(windows)]
-            Event::Fillable(id, user) => {
+            Event::Fillable(id, users) => {
                 if self.view.id() != id {
                     return false;
                 }
-                self.logins.offer = Some((id, user));
+                self.logins.offer = Some((id, users));
             }
             #[cfg(windows)]
             Event::Submitted(id, login) => {
@@ -1305,6 +1355,7 @@ impl ServoHost {
             }
             #[cfg(windows)]
             Event::Backup(outcome) => self.backup(outcome),
+            Event::Library(outcome) => self.arrived(outcome),
             Event::Picked(token, paths) => {
                 self.delegate.files.picked(token, paths);
                 self.sync_focus(self.window.has_focus());
@@ -1412,6 +1463,9 @@ impl ServoHost {
                 .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))
                 .build()
         });
+        if self.tabs.current().settings {
+            self.chrome.settings.refresh();
+        }
         self.delegate.active.set(Some(self.view.id()));
         if self.suspended {
             self.view.hide();
@@ -1492,6 +1546,7 @@ impl ServoHost {
         if let Action::Select(id)
         | Action::CloseTab(id)
         | Action::Pin(id)
+        | Action::Mute(id)
         | Action::CopyUrl(id)
         | Action::Duplicate(id)
         | Action::MoveSpace(id, _)
@@ -1551,8 +1606,9 @@ impl ServoHost {
                 }
             }
             #[cfg(windows)]
-            Action::Fill => {
-                self.logins.fill(&self.view);
+            Action::Fill(name) => {
+                self.chrome.blur();
+                self.logins.fill(&self.view, &name);
                 self.sync_focus(self.window.has_focus());
             }
             Action::Private => {
@@ -1724,6 +1780,31 @@ impl ServoHost {
                 }
             }
             Action::Center => self.open_settings(),
+            Action::Section(section) => {
+                self.open_settings();
+                let ctx = self.chrome.gui.egui_ctx.clone();
+                self.chrome.settings.open(section, &ctx);
+            }
+            Action::Library(change) => self.change(change),
+            Action::Mute(id) => {
+                let on = self.tabs.mute(id);
+                if let Some((_, host)) = self.resting.iter().find(|(tab, _)| *tab == id) {
+                    host.mute(on);
+                } else if let Some(host) = &self.native
+                    && id == self.tabs.active
+                {
+                    host.mute(on);
+                }
+            }
+            Action::Startup(resume) => self.tabs.db.set_option("startup", u64::from(resume)),
+            Action::DownloadFolder(choice) => self.download_folder(choice),
+            #[cfg(windows)]
+            Action::DefaultBrowser => {
+                if let Err(e) = crate::browser::default_app::choose() {
+                    let text = format!("無法登記為瀏覽器：{e}");
+                    self.chrome.note = Some((Instant::now(), text));
+                }
+            }
             #[cfg(windows)]
             Action::ManageUsers
             | Action::OpenUser(_)
@@ -1788,7 +1869,7 @@ impl ServoHost {
             }
             Action::Close | Action::ExitNow => {
                 self.native = None;
-                self.tabs.clean_shutdown();
+                self.tabs.clean_shutdown(true);
                 return true;
             }
             Action::New => {
@@ -1851,7 +1932,7 @@ impl ServoHost {
                     self.native = None;
                 }
                 if self.tabs.items.len() == 1 {
-                    self.tabs.clean_shutdown();
+                    self.tabs.clean_shutdown(false);
                     return true;
                 }
                 let successor = (self.tabs.active == id).then(|| self.tabs.successor(id));
@@ -1876,17 +1957,12 @@ impl ServoHost {
                 })
                 .filter(|u| matches!(u.scheme(), "https" | "http") && u.password().is_none())
                 {
-                    let remove = self.chrome.bookmarks.iter().any(|(u, _)| u == &url);
+                    let remove = self.chrome.bookmarks.iter().any(|b| b.url == url);
                     let title = current.title.clone();
-                    match self
-                        .tabs
-                        .db
-                        .bookmark(&url, &title, remove)
-                        .and_then(|_| self.tabs.db.list(false))
-                    {
-                        Ok(list) => self.chrome.bookmarks = list,
-                        Err(e) => eprintln!("Bookmarks: {e}"),
+                    if let Err(e) = self.tabs.db.bookmark(&url, &title, remove) {
+                        eprintln!("Bookmarks: {e}");
                     }
+                    self.reload_bookmarks();
                 }
             }
             Action::History => match self.tabs.db.list(true) {
@@ -1952,7 +2028,7 @@ impl ServoHost {
                 let offer = self.logins.offer.as_ref();
                 self.chrome.fill = offer
                     .filter(|(id, _)| *id == self.view.id())
-                    .map(|(_, user)| user.clone());
+                    .map(|(_, users)| users.clone());
             }
             self.chrome
                 .run(&self.window, &self.view, full, &self.tabs, pane, prompt)
@@ -2438,6 +2514,8 @@ impl ServoHost {
                 KeyW if ctrl => Some(Action::CloseTab(self.tabs.active)),
                 KeyH if ctrl => Some(Action::History),
                 KeyJ if ctrl => Some(Action::Downloads),
+                KeyO if ctrl && shift => Some(Action::Section(crate::ui::settings::BOOKMARKS)),
+                KeyM if ctrl && shift => Some(Action::Mute(self.tabs.active)),
                 Tab if ctrl => Some(Action::Select(self.tabs.relative(if shift {
                     -1
                 } else {
@@ -2543,7 +2621,7 @@ impl ServoHost {
             WindowEvent::CloseRequested => return self.action(Action::Close),
             WindowEvent::Destroyed => {
                 self.native = None;
-                self.tabs.clean_shutdown();
+                self.tabs.clean_shutdown(true);
                 return true;
             }
             WindowEvent::DroppedFile(path) => {
@@ -2735,6 +2813,8 @@ fn wheel_pixels(delta: MouseScrollDelta) -> WheelDelta {
 #[cfg(windows)]
 #[path = "accounts.rs"]
 mod accounts;
+#[path = "library.rs"]
+pub mod library;
 #[cfg(test)]
 mod tests {
     use super::*;

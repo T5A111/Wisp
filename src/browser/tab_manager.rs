@@ -5,6 +5,7 @@ use super::{
 };
 use crate::engine::delegate::{Event, Snapshot};
 use libservo::{JSValue, LoadStatus, WebView, WebViewId};
+use servo_media_player::sound;
 use std::time::Duration;
 use url::Url;
 use winit::event_loop::EventLoopProxy;
@@ -34,6 +35,10 @@ pub struct Tab {
     pub url: Url,
     pub scroll: [f64; 2],
     pub protected: Option<String>,
+    /// The page plays something with sound.
+    pub audible: bool,
+    /// The user silenced the tab.
+    pub muted: bool,
     backend: TabEngineBackend,
     timer: Option<tokio::task::JoinHandle<()>>,
     generation: u64,
@@ -139,6 +144,8 @@ pub struct Tabs {
     pub items: Vec<Tab>,
     pub active: u64,
     pub recovery: Vec<SessionTab>,
+    /// The tabs in `recovery` were left open on purpose and come back without asking.
+    pub resume: bool,
     persist_enabled: bool,
     next: u64,
     pub db: Storage,
@@ -149,7 +156,11 @@ pub struct Tabs {
 impl Tabs {
     pub fn new(proxy: EventLoopProxy<Event>) -> Result<Self, Box<dyn std::error::Error>> {
         let db = Storage::open()?;
-        let recovery = db.session_recovery().unwrap_or_default();
+        let mut recovery = db.session_recovery().unwrap_or_default();
+        let resume = recovery.is_empty();
+        if resume {
+            recovery = db.last_session().unwrap_or_default();
+        }
         let persist_enabled = recovery.is_empty();
         if let Err(e) = db.mark_session_active() {
             eprintln!("Session: {e}");
@@ -175,6 +186,7 @@ impl Tabs {
             closed: vec![],
             collapsed: Default::default(),
             active: 0,
+            resume: resume && !recovery.is_empty(),
             recovery,
             persist_enabled,
             next: 1,
@@ -210,10 +222,12 @@ impl Tabs {
             eprintln!("Session: {e}");
         }
     }
-    pub fn clean_shutdown(&mut self) {
+    /// `keep` the open tabs for the next start, if the user wants that.
+    pub fn clean_shutdown(&mut self, keep: bool) {
         super::users::closing();
+        self.persist_session();
         self.persist_enabled = false;
-        if let Err(e) = self.db.mark_session_clean() {
+        if let Err(e) = self.db.mark_session_clean(keep) {
             eprintln!("Session: {e}");
         }
     }
@@ -224,6 +238,7 @@ impl Tabs {
     }
     pub fn restore_session(&mut self, build: impl FnOnce(Url) -> WebView) -> Option<WebView> {
         let saved = std::mem::take(&mut self.recovery);
+        self.resume = false;
         if saved.is_empty() {
             self.discard_recovery();
             return None;
@@ -289,6 +304,8 @@ impl Tabs {
                     icon: None,
                     scroll: entry.scroll,
                     protected: None,
+                    audible: false,
+                    muted: false,
                     backend,
                     timer: None,
                     generation: 0,
@@ -319,6 +336,8 @@ impl Tabs {
                     icon: None,
                     scroll: entry.scroll,
                     protected: None,
+                    audible: false,
+                    muted: false,
                     backend,
                     timer: None,
                     generation: 0,
@@ -403,6 +422,8 @@ impl Tabs {
             icon: None,
             scroll: [0., 0.],
             protected: None,
+            audible: false,
+            muted: false,
             backend: TabEngineBackend::Servo(v),
             timer: None,
             generation: 0,
@@ -578,7 +599,11 @@ impl Tabs {
                 .position(id)
                 .map_err(|e| eprintln!("Restore: {e}"))
                 .ok();
-            t.backend = TabEngineBackend::Servo(build(t.url.clone()));
+            let view = build(t.url.clone());
+            if t.muted {
+                sound::silence(view.id(), true);
+            }
+            t.backend = TabEngineBackend::Servo(view);
             self.db.forget(id);
         }
         let v = t.live().unwrap().clone();
@@ -604,6 +629,11 @@ impl Tabs {
             }
             self.active = 0;
         }
+        if t.muted
+            && let Some(view) = t.live()
+        {
+            sound::silence(view.id(), false);
+        }
         let url = t.pending_url.unwrap_or(t.url);
         if url.as_str().len() <= 1_048_576 {
             if self.closed.len() >= 20 {
@@ -621,6 +651,16 @@ impl Tabs {
         }
         self.db.forget(id);
         self.persist_session();
+    }
+    /// Silence a tab, or stop doing so. The native view is the caller's to change.
+    pub fn mute(&mut self, id: u64) -> bool {
+        let i = self.index(id);
+        let tab = &mut self.items[i];
+        tab.muted = !tab.muted;
+        if let Some(view) = tab.live() {
+            sound::silence(view.id(), tab.muted);
+        }
+        tab.muted
     }
     pub fn navigate(&mut self, url: Url) {
         let i = self.index(self.active);
@@ -781,6 +821,7 @@ impl Tabs {
                     t.cancel();
                     t.protected = None;
                     t.backend = TabEngineBackend::Hibernated;
+                    t.audible = false;
                     self.persist_session();
                     return;
                 }

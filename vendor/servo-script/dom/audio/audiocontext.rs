@@ -16,6 +16,7 @@ use script_bindings::codegen::GenericBindings::MediaStreamAudioSourceNodeBinding
 use script_bindings::codegen::GenericBindings::MediaStreamTrackAudioSourceNodeBinding::{
     MediaStreamTrackAudioSourceNodeMethods, MediaStreamTrackAudioSourceOptions,
 };
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::trace::RootedTraceableBox;
 use servo_base::id::PipelineId;
@@ -55,6 +56,10 @@ pub(crate) struct AudioContext {
     base_latency: f64,
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-outputlatency>
     output_latency: f64,
+    /// Wisp: See `HTMLMediaElement`.
+    #[no_trace]
+    #[ignore_malloc_size_of = "contains a function"]
+    sound: DomRefCell<Option<servo_media::player::sound::Source>>,
 }
 
 impl AudioContext {
@@ -90,6 +95,7 @@ impl AudioContext {
             latency_hint,
             base_latency: 0.,   // TODO
             output_latency: 0., // TODO
+            sound: Default::default(),
         })
     }
 
@@ -103,6 +109,17 @@ impl AudioContext {
         let pipeline_id = window.pipeline_id();
         let context = AudioContext::new_inherited(options, pipeline_id)?;
         let context = reflect_dom_object_with_proto(cx, Box::new(context), window, proto);
+        // Wisp: Lets the browser silence the page. Whether a graph can be heard is unknown.
+        let weak = std::sync::Arc::downgrade(&context.context.audio_context_impl());
+        *context.sound.borrow_mut() = Some(servo_media::player::sound::Source::new(
+            window.webview_id(),
+            false,
+            std::sync::Arc::new(move |muted| {
+                if let Some(context) = weak.upgrade() {
+                    let _ = servo_media::MediaInstance::mute(&*context.lock().unwrap(), muted);
+                }
+            }),
+        ));
         context.resume();
         window.Document().register_audio_context(context.upcast());
         Ok(context)

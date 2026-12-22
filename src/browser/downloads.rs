@@ -1,5 +1,5 @@
 use libservo::WebViewId;
-use net::wisp_downloads::Download;
+use net::wisp_downloads::{Download, Resume};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -9,12 +9,15 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     runtime::Runtime,
-    sync::{Semaphore, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch},
     task::JoinHandle,
 };
 use url::Url;
 
 type Body = tokio::sync::mpsc::Receiver<io::Result<bytes::Bytes>>;
+
+/// What a request gives: the content, its size, and how to ask for the rest later.
+type Source = (Body, Option<u64>, Option<Resume>);
 
 #[derive(Clone, Debug)]
 pub enum State {
@@ -22,6 +25,8 @@ pub enum State {
     Asking,
     Queued,
     Running(u64, Option<u64>),
+    /// By the user, or because the connection broke for the given reason.
+    Paused(u64, Option<u64>, Option<String>),
     Saving,
     Done(PathBuf),
     Failed(String),
@@ -33,6 +38,7 @@ pub struct Job {
     pub source: String,
     allow: Option<oneshot::Sender<()>>,
     state: Arc<Mutex<State>>,
+    hold: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 impl Job {
@@ -42,10 +48,19 @@ impl Job {
     pub fn cancel(&self) {
         let mut state = self.state.lock().unwrap();
         // Once publication starts, never label a completed file cancelled.
-        if matches!(*state, State::Asking | State::Queued | State::Running(..)) {
+        if matches!(
+            *state,
+            State::Asking | State::Queued | State::Running(..) | State::Paused(..)
+        ) {
             *state = State::Cancelled;
             self.task.abort();
         }
+    }
+    pub fn pause(&self) {
+        self.hold.send_replace(true);
+    }
+    pub fn resume(&self) {
+        self.hold.send_replace(false);
     }
 }
 impl Drop for Job {
@@ -57,6 +72,8 @@ impl Drop for Job {
 pub struct Downloads {
     pub jobs: Vec<Job>,
     pub notice: Option<String>,
+    /// Where files go, if the user chose a folder.
+    pub folder: Option<PathBuf>,
     slots: Arc<Semaphore>,
     recent: Vec<(Instant, Option<WebViewId>)>,
 }
@@ -66,6 +83,7 @@ impl Default for Downloads {
         Self {
             jobs: vec![],
             notice: None,
+            folder: None,
             slots: Arc::new(Semaphore::new(PARALLEL)),
             recent: vec![],
         }
@@ -170,6 +188,10 @@ const BURST: usize = 3;
 const BURST_TIME: Duration = Duration::from_secs(10);
 
 impl Downloads {
+    /// The folder that new files go to.
+    pub fn place(&self) -> Option<PathBuf> {
+        self.folder.clone().or_else(dirs::download_dir)
+    }
     pub fn active_count(&self) -> usize {
         self.jobs
             .iter()
@@ -198,7 +220,7 @@ impl Downloads {
         source: String,
         gate: Option<oneshot::Receiver<()>>,
         allow: Option<oneshot::Sender<()>>,
-        transfer: impl Future<Output = io::Result<(Body, Option<u64>)>> + Send + 'static,
+        transfer: impl Future<Output = io::Result<Source>> + Send + 'static,
     ) {
         let state = Arc::new(Mutex::new(if gate.is_some() {
             State::Asking
@@ -208,13 +230,19 @@ impl Downloads {
         let progress = state.clone();
         let output = name.clone();
         let slots = self.slots.clone();
+        let folder = self.folder.clone();
+        let (hold, held) = watch::channel(false);
         let task = runtime.spawn(async move {
             let result = async {
                 if let Some(gate) = gate {
                     gate.await.map_err(|_| io::ErrorKind::Interrupted)?;
                 }
-                let _slot = slots.acquire_owned().await.map_err(io::Error::other)?;
-                let (body, total) = transfer.await?;
+                let slot = slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(io::Error::other)?;
+                let (body, total, resume) = transfer.await?;
                 {
                     let mut current = progress.lock().unwrap();
                     if matches!(*current, State::Cancelled) {
@@ -222,7 +250,17 @@ impl Downloads {
                     }
                     *current = State::Running(0, total);
                 }
-                receive(body, total, output, &progress).await
+                let transfer = Transfer {
+                    body: Some(body),
+                    total,
+                    resume,
+                    held,
+                    slots,
+                    slot: Some(slot),
+                    done: 0,
+                    state: &progress,
+                };
+                receive(transfer, folder, output).await
             }
             .await;
             let mut current = progress.lock().unwrap();
@@ -238,6 +276,7 @@ impl Downloads {
             source,
             allow,
             state,
+            hold,
             task,
         });
     }
@@ -295,13 +334,14 @@ impl Downloads {
             body,
             total,
             downgraded,
+            resume,
             ..
         } = download;
         self.push(runtime, name, source, gate, allow, async move {
             if downgraded {
                 return Err(io::Error::other("已阻擋：安全網頁中的不安全連線"));
             }
-            Ok((body, total))
+            Ok((body, total, resume))
         });
     }
 
@@ -323,31 +363,78 @@ fn network_error(err: reqwest::Error) -> io::Error {
     io::Error::other(err.without_url())
 }
 
-async fn request(url: Url) -> io::Result<(Body, Option<u64>)> {
-    let client = reqwest::Client::builder()
+fn client(redirect: reqwest::redirect::Policy) -> io::Result<reqwest::Client> {
+    reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 8
-                || !public_link(attempt.url())
-                || (attempt
-                    .previous()
-                    .last()
-                    .is_some_and(|u| u.scheme() == "https")
-                    && attempt.url().scheme() != "https")
-            {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
+        .redirect(redirect)
         .build()
-        .map_err(network_error)?;
-    let mut response = client.get(url).send().await.map_err(network_error)?;
+        .map_err(network_error)
+}
+
+async fn request(url: Url) -> io::Result<Source> {
+    let client = client(reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 8
+            || !public_link(attempt.url())
+            || (attempt
+                .previous()
+                .last()
+                .is_some_and(|u| u.scheme() == "https")
+                && attempt.url().scheme() != "https")
+        {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    }))?;
+    let response = client.get(url).send().await.map_err(network_error)?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(io::Error::other(format!("HTTP {}", response.status())));
     }
     let total = response.content_length();
+    let resume = Resume::new(
+        response.url().clone(),
+        &reqwest::header::HeaderMap::new(),
+        response.headers(),
+    );
+    Ok((stream(response), total, resume))
+}
+
+/// Ask for everything from `at` on. The server has to confirm that it is the same file.
+async fn rest(source: &Resume, at: u64, total: Option<u64>) -> io::Result<Body> {
+    use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
+    let changed = || io::Error::other("伺服器上的檔案已變更，或不支援續傳。請重新下載");
+    // The headers can hold cookies, so they never follow a redirect.
+    let client = client(reqwest::redirect::Policy::none())?;
+    let response = client
+        .get(source.url.clone())
+        .headers(source.headers.clone())
+        .header(RANGE, format!("bytes={at}-"))
+        .header(IF_RANGE, source.validator.clone())
+        .send()
+        .await
+        .map_err(network_error)?;
+    if response.status().is_server_error() {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(changed());
+    }
+    let range = response.headers().get(CONTENT_RANGE);
+    let range = range.and_then(|value| value.to_str().ok()).unwrap_or("");
+    let (span, size) = range
+        .strip_prefix("bytes ")
+        .and_then(|range| range.split_once('/'))
+        .ok_or_else(changed)?;
+    let begins = span.split_once('-').and_then(|(from, _)| from.parse().ok());
+    let same = size == "*" || total.is_none_or(|total| size.parse() == Ok(total));
+    if begins != Some(at) || !same {
+        return Err(changed());
+    }
+    Ok(stream(response))
+}
+
+fn stream(mut response: reqwest::Response) -> Body {
     let (sender, body) = tokio::sync::mpsc::channel(16);
     tokio::spawn(async move {
         while let Some(chunk) = response.chunk().await.map_err(network_error).transpose() {
@@ -357,18 +444,132 @@ async fn request(url: Url) -> io::Result<(Body, Option<u64>)> {
             }
         }
     });
-    Ok((body, total))
+    body
+}
+
+/// How often a broken connection is replaced without asking.
+const RETRIES: u32 = 4;
+
+struct Transfer<'a> {
+    /// Nothing while paused, if the rest can be requested later.
+    body: Option<Body>,
+    total: Option<u64>,
+    resume: Option<Resume>,
+    held: watch::Receiver<bool>,
+    slots: Arc<Semaphore>,
+    slot: Option<OwnedSemaphorePermit>,
+    done: u64,
+    state: &'a Mutex<State>,
+}
+
+impl Transfer<'_> {
+    fn show(&self, state: State) -> io::Result<()> {
+        let mut current = self.state.lock().unwrap();
+        if matches!(*current, State::Cancelled) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        *current = state;
+        Ok(())
+    }
+    /// Wait until the user wants to go on.
+    async fn wait(&mut self, reason: Option<String>) -> io::Result<()> {
+        self.show(State::Paused(self.done, self.total, reason))?;
+        if self.resume.is_some() {
+            self.body = None;
+        }
+        // Others may use the time.
+        self.slot = None;
+        self.held
+            .wait_for(|held| !held)
+            .await
+            .map_err(|_| io::ErrorKind::Interrupted)?;
+        self.show(State::Queued)?;
+        let slot = self.slots.clone().acquire_owned().await;
+        self.slot = Some(slot.map_err(io::Error::other)?);
+        self.show(State::Running(self.done, self.total))
+    }
+    /// The next piece. Nothing at the end of the file.
+    async fn next(&mut self) -> io::Result<Option<bytes::Bytes>> {
+        let mut failures = 0;
+        loop {
+            if *self.held.borrow_and_update() {
+                self.wait(None).await?;
+                failures = 0;
+            }
+            let result = match &mut self.body {
+                Some(body) => {
+                    tokio::select! {
+                        biased;
+                        _ = self.held.changed() => continue,
+                        chunk = body.recv() => chunk.transpose(),
+                    }
+                }
+                None => {
+                    let source = self.resume.as_ref().ok_or(io::ErrorKind::Interrupted)?;
+                    match rest(source, self.done, self.total).await {
+                        Ok(body) => {
+                            self.body = Some(body);
+                            continue;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => Err(e),
+                        // The server answered, and asking again would not help.
+                        Err(e) if e.get_ref().is_some_and(|e| !e.is::<reqwest::Error>()) => {
+                            return Err(e);
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            let short = || io::Error::new(io::ErrorKind::UnexpectedEof, "連線提早中斷");
+            let error = match result {
+                Ok(Some(chunk)) => {
+                    self.done += chunk.len() as u64;
+                    self.show(State::Running(self.done, self.total))?;
+                    return Ok(Some(chunk));
+                }
+                Ok(None) if self.total.is_none_or(|total| total == self.done) => return Ok(None),
+                Ok(None) => short(),
+                Err(e) => e,
+            };
+            if self.resume.is_none() || self.total.is_some_and(|total| self.done > total) {
+                return Err(error);
+            }
+            self.body = None;
+            if failures == RETRIES {
+                // Keep what is there until the user tries again or gives up.
+                self.held_by_failure(error.to_string()).await?;
+                failures = 0;
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(500 << failures)).await;
+            failures += 1;
+        }
+    }
+    async fn held_by_failure(&mut self, reason: String) -> io::Result<()> {
+        self.show(State::Paused(self.done, self.total, Some(reason)))?;
+        self.slot = None;
+        // Any press of the button counts, also when nothing was held.
+        self.held.borrow_and_update();
+        self.held
+            .changed()
+            .await
+            .map_err(|_| io::ErrorKind::Interrupted)?;
+        self.wait(None).await
+    }
 }
 
 async fn receive(
-    mut body: Body,
-    total: Option<u64>,
+    mut from: Transfer<'_>,
+    folder: Option<PathBuf>,
     name: String,
-    state: &Mutex<State>,
 ) -> io::Result<PathBuf> {
     // The first item decides whether there is anything to save at all.
-    let mut next = body.recv().await.transpose()?;
-    let dir = dirs::download_dir().ok_or_else(|| io::Error::other("找不到下載資料夾"))?;
+    let mut next = from.next().await?;
+    // A folder on a drive that is gone must not lose the file.
+    let dir = folder
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+        .or_else(dirs::download_dir)
+        .ok_or_else(|| io::Error::other("找不到下載資料夾"))?;
     #[cfg(test)]
     let dir = std::env::var_os("WISP_TEST_DOWNLOADS").map_or(dir, PathBuf::from);
     tokio::fs::create_dir_all(&dir).await?;
@@ -378,34 +579,13 @@ async fn receive(
         .tempfile_in(&dir)?;
     let (handle, path) = temp.into_parts();
     let mut file = tokio::fs::File::from_std(handle);
-    let mut done = 0u64;
     while let Some(chunk) = next {
         file.write_all(&chunk).await?;
-        done += chunk.len() as u64;
-        {
-            let mut current = state.lock().unwrap();
-            if matches!(*current, State::Cancelled) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            *current = State::Running(done, total);
-        }
-        next = body.recv().await.transpose()?;
-    }
-    if total.is_some_and(|n| n != done) {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "連線提早中斷，檔案不完整",
-        ));
+        next = from.next().await?;
     }
     file.flush().await?;
     drop(file);
-    {
-        let mut current = state.lock().unwrap();
-        if matches!(*current, State::Cancelled) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        *current = State::Saving;
-    }
+    from.show(State::Saving)?;
     tokio::task::spawn_blocking(move || publish(path, &dir, &name)).await?
 }
 
@@ -473,6 +653,137 @@ mod tests {
         for raw in ["file:///a", "data:,abc", "https://a:b@example.org/"] {
             assert!(!public_link(&Url::parse(raw).unwrap()));
         }
+    }
+    /// A server that breaks the first connection and can continue.
+    fn server(content: Vec<u8>, ranges: bool, breaks: usize) -> (u16, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            let mut left = breaks;
+            for mut socket in listener.incoming().flatten() {
+                let (mut from, mut head) = (0, String::new());
+                for line in BufReader::new(&socket).lines().map_while(Result::ok) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(range) = lower.strip_prefix("range: bytes=") {
+                        from = range.trim_end_matches('-').parse().unwrap();
+                    }
+                    if lower.starts_with("range") || lower.starts_with("if-range") {
+                        head += &format!("{line};");
+                    }
+                }
+                log.lock().unwrap().push(head);
+                let total = content.len();
+                let part = &content[from..];
+                let status = if from > 0 {
+                    format!(
+                        "206 Partial Content\r\nContent-Range: bytes {from}-{}/{total}",
+                        total - 1
+                    )
+                } else {
+                    "200 OK".into()
+                };
+                let extra = if ranges {
+                    "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n"
+                } else {
+                    ""
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                    part.len()
+                );
+                let end = if left > 0 {
+                    left -= 1;
+                    part.len() / 3
+                } else {
+                    part.len()
+                };
+                for piece in part[..end].chunks(20_000) {
+                    if socket.write_all(piece).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        (port, seen)
+    }
+    #[test]
+    fn pausing_and_broken_connections() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let content: Vec<u8> = (0..3_000_000u32).map(|n| (n * 31 % 251) as u8).collect();
+        let until = |job: &Job, what: &str, done: &dyn Fn(&State) -> bool| {
+            let begin = Instant::now();
+            while !done(&job.state()) {
+                assert!(begin.elapsed().as_secs() < 20, "{what}: {:?}", job.state());
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let mut all = Downloads {
+            folder: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        // Every connection breaks twice, once the server can go on and once not.
+        for (n, (ranges, breaks)) in [(true, 2), (true, 0), (false, 0), (false, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let (port, seen) = server(content.clone(), ranges, breaks);
+            let url = format!("http://127.0.0.1:{port}/file{n}.bin");
+            all.start(&runtime, Url::parse(&url).unwrap());
+            let job = &all.jobs[n];
+            if breaks == 0 {
+                until(
+                    job,
+                    "running",
+                    &|s| matches!(s, State::Running(n, _) if *n > 100_000),
+                );
+                job.pause();
+                until(job, "paused", &|s| matches!(s, State::Paused(_, _, None)));
+                let State::Paused(before, ..) = job.state() else {
+                    unreachable!()
+                };
+                std::thread::sleep(Duration::from_millis(120));
+                assert!(matches!(job.state(), State::Paused(now, ..) if now == before));
+                assert_eq!(all.slots.available_permits(), PARALLEL);
+                job.resume();
+            }
+            until(job, "end", &|s| {
+                matches!(s, State::Done(_) | State::Failed(_))
+            });
+            match job.state() {
+                State::Done(path) => {
+                    assert!(ranges || breaks == 0);
+                    assert!(std::fs::read(path).unwrap() == content);
+                }
+                State::Failed(_) => assert!(!ranges && breaks > 0),
+                other => panic!("{other:?}"),
+            }
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), if ranges { breaks.max(1) + 1 } else { 1 });
+            if ranges {
+                let last = seen.last().unwrap().to_ascii_lowercase();
+                assert!(last.contains("range: bytes=") && last.contains("if-range: \"v1\""));
+            }
+        }
+        let left = dir.path().read_dir().unwrap().flatten();
+        assert_eq!(
+            left.filter(|f| f.file_name().to_string_lossy().ends_with(".part"))
+                .count(),
+            0
+        );
+        let job = &all.jobs[0];
+        job.pause();
+        job.cancel();
+        assert!(matches!(job.state(), State::Done(_)));
     }
     #[test]
     fn never_overwrites() -> io::Result<()> {

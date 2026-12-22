@@ -133,7 +133,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(not(test))]
     if private.is_none() {
         use browser::users::{Claim, claim};
-        match claim()? {
+        let link = args.first().and_then(|arg| Url::parse(arg).ok());
+        match claim(link.as_ref())? {
             Claim::Ready => {}
             Claim::Shown => return Ok(()),
             Claim::Busy => {

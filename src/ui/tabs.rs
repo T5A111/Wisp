@@ -66,9 +66,11 @@ pub(super) fn strip(
             },
         );
         let selected = t.id == tabs.active;
+        // Silencing stays visible, so that nobody looks for a missing sound.
+        let noisy = t.audible || t.muted;
         let mut hit = r;
         if !rail {
-            hit.max.x -= 32.;
+            hit.max.x -= if noisy { 60. } else { 32. };
         }
         let response = ui.interact(
             hit,
@@ -136,6 +138,12 @@ pub(super) fn strip(
                 0.66,
             );
         }
+        if rail && noisy {
+            let corner = c + vec2(8., -7.);
+            p.circle_filled(corner, 7., if selected { pal.card } else { pal.start });
+            let icon = if t.muted { Icon::Mute } else { Icon::Sound };
+            icons::draw_scaled(p, corner, icon, pal.ink, false, 0.66);
+        }
         if !rail {
             let title = if t.folder.is_empty() {
                 t.title.clone()
@@ -155,6 +163,19 @@ pub(super) fn strip(
                 13.5,
                 color,
             );
+            if noisy {
+                let at = r.right_center() - vec2(44., 0.);
+                let place = Rect::from_center_size(at, vec2(26., 32.));
+                let button = ui.interact(place, Id::unique(("tab-sound", t.id)), Sense::click());
+                let (icon, label) = if t.muted {
+                    (Icon::Mute, "取消靜音  Ctrl+Shift+M")
+                } else {
+                    (Icon::Sound, "將分頁靜音  Ctrl+Shift+M")
+                };
+                if pal.paint_button(ui, button.on_hover_text(label), icon, true, false) {
+                    action = Some(Action::Mute(t.id));
+                }
+            }
             if pal.tab_close(ui, r, t.id) {
                 action = Some(Action::CloseTab(t.id));
             }
@@ -269,6 +290,15 @@ pub(super) fn menu(
             }
             .into(),
             Action::Pin(id),
+        ),
+        (
+            if t.muted {
+                "取消靜音"
+            } else {
+                "將分頁靜音"
+            }
+            .into(),
+            Action::Mute(id),
         ),
         (
             "建立資料夾…".into(),

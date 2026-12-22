@@ -301,7 +301,7 @@ impl Form {
     }
 }
 
-fn note(ui: &mut Ui, pal: &Palette, text: &str) {
+pub(super) fn note(ui: &mut Ui, pal: &Palette, text: &str) {
     ui.label(egui::RichText::new(text).size(13.).color(pal.muted));
 }
 
@@ -318,7 +318,7 @@ fn field(ui: &mut Ui, key: &str, text: &mut String, secret: bool) -> egui::Respo
 }
 
 /// A button that keeps its identity when its text changes.
-fn button(ui: &mut Ui, key: &str, label: &str, enabled: bool) -> bool {
+pub(super) fn button(ui: &mut Ui, key: &str, label: &str, enabled: bool) -> bool {
     let response = ui.add_enabled(enabled, egui::Button::new(label));
     let id = Id::unique(("button", key));
     // Tests find the button by this name.

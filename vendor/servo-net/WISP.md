@@ -83,3 +83,6 @@ host_limit.rs lets a host without HTTP/2 answer six requests at a time, at most 
 pictures. Upstream opened a connection for every file of a page, 60 for a page with 60 pictures.
 The firewall of www.post.gov.tw then blocked the address of the user for some seconds and the page
 stayed blank. Pages, media and event streams do not wait. A canceled load leaves the queue.
+
+A download also carries what is needed to continue it: address, request headers and a validator
+(`Resume`). It is only there if the server accepts ranges and the body is not encoded.

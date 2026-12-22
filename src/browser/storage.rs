@@ -30,10 +30,27 @@ pub fn persistable_session_url(url: &Url) -> bool {
 const FILE: &str = "browser.sqlite3";
 
 /// Rows that describe this installation rather than what the user chose.
-const LOCAL: &str = "key NOT IN ('session_clean','seeded')";
+const LOCAL: &str = "key NOT IN ('session_clean','seeded','download_folder')";
 
 fn web(raw: &str) -> bool {
     Url::parse(raw).is_ok_and(|url| persistable_session_url(&url))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bookmark {
+    pub url: Url,
+    pub title: String,
+    /// Empty for those that are always visible.
+    pub folder: String,
+}
+
+/// An address in the history. The time is local and ready to be shown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Visit {
+    pub url: Url,
+    pub title: String,
+    pub day: String,
+    pub time: String,
 }
 
 pub struct Storage(Connection);
@@ -60,6 +77,11 @@ impl Storage {
         data.bookmarks = rows(db, "SELECT url,title FROM bookmarks ORDER BY rowid", |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
+        data.folders = rows(
+            db,
+            "SELECT url,folder FROM bookmarks WHERE folder<>'' ORDER BY rowid",
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         data.shortcuts = rows(
             db,
             "SELECT url,name,rgba FROM shortcuts ORDER BY rowid",
@@ -86,10 +108,15 @@ impl Storage {
                 params![key, value],
             )?;
         }
+        let folders: std::collections::HashMap<_, _> = data
+            .folders
+            .iter()
+            .map(|(url, folder)| (url, folder.as_str()))
+            .collect();
         for (url, title) in data.bookmarks.iter().filter(|(url, _)| web(url)) {
             tx.execute(
-                "INSERT OR IGNORE INTO bookmarks VALUES(?,?)",
-                params![url, title],
+                "INSERT OR IGNORE INTO bookmarks(url,title,folder) VALUES(?,?,?)",
+                params![url, title, folders.get(url).copied().unwrap_or_default()],
             )?;
         }
         if fresh {
@@ -175,7 +202,18 @@ impl Storage {
         INSERT OR IGNORE INTO preferences VALUES('seeded','yes');
         COMMIT;
         CREATE TEMP TABLE snapshots(id INTEGER PRIMARY KEY,url TEXT NOT NULL,title TEXT NOT NULL,x REAL,y REAL);")?;
+        // Databases of earlier versions have no folders.
+        if !Self::has_folders(&db, "main")? {
+            db.execute_batch("ALTER TABLE bookmarks ADD COLUMN folder TEXT NOT NULL DEFAULT ''")?;
+        }
         Ok(Self(db))
+    }
+    fn has_folders(db: &Connection, schema: &str) -> Result<bool> {
+        db.query_row(
+            "SELECT count(*) FROM pragma_table_info('bookmarks',?) WHERE name='folder'",
+            [schema],
+            |r| Ok(r.get::<_, i64>(0)? > 0),
+        )
     }
     /// Start a private window with the user's own settings and bookmarks. The
     /// ordinary database is opened read-only, and changes are not written back.
@@ -188,13 +226,18 @@ impl Storage {
         };
         uri.set_query(Some("mode=ro"));
         self.0.execute("ATTACH ? AS usual", [uri.as_str()])?;
-        let copied = self.0.execute_batch(
-            "INSERT OR REPLACE INTO bookmarks SELECT url,title FROM usual.bookmarks ORDER BY rowid;
+        let folder = if Self::has_folders(&self.0, "usual")? {
+            "folder"
+        } else {
+            "''"
+        };
+        let copied = self.0.execute_batch(&format!(
+            "INSERT OR REPLACE INTO bookmarks SELECT url,title,{folder} FROM usual.bookmarks ORDER BY rowid;
             DELETE FROM shortcuts;
             INSERT INTO shortcuts SELECT url,name,rgba FROM usual.shortcuts ORDER BY rowid;
             INSERT OR REPLACE INTO preferences
               SELECT key,value FROM usual.preferences WHERE key<>'session_clean';",
-        );
+        ));
         self.0.execute("DETACH usual", [])?;
         copied
     }
@@ -319,11 +362,115 @@ impl Storage {
                 .execute("DELETE FROM bookmarks WHERE url=?", [url.as_str()])?;
         } else {
             self.0.execute(
-                "INSERT OR REPLACE INTO bookmarks VALUES(?,?)",
+                "INSERT INTO bookmarks(url,title) VALUES(?,?)
+                 ON CONFLICT(url) DO UPDATE SET title=excluded.title",
                 params![url.as_str(), title],
             )?;
         }
         Ok(())
+    }
+    /// Newest first.
+    pub fn bookmarks(&self) -> Result<Vec<Bookmark>> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT url,title,folder FROM bookmarks ORDER BY rowid DESC")?;
+        let mut rows = stmt.query([])?;
+        let mut list = vec![];
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            if web(&raw)
+                && let Ok(url) = Url::parse(&raw)
+            {
+                list.push(Bookmark {
+                    url,
+                    title: row.get(1)?,
+                    folder: row.get(2)?,
+                });
+            }
+        }
+        Ok(list)
+    }
+    /// Add what is not there yet, in the given order. Returns how many were new.
+    pub fn add_bookmarks(&self, list: &[Bookmark]) -> Result<usize> {
+        let tx = self.0.unchecked_transaction()?;
+        let mut added = 0;
+        // The newest one is shown first.
+        for b in list.iter().rev().filter(|b| web(b.url.as_str())) {
+            added += tx.execute(
+                "INSERT OR IGNORE INTO bookmarks(url,title,folder) VALUES(?,?,?)",
+                params![b.url.as_str(), b.title, b.folder],
+            )?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+    /// Change a bookmark. It keeps its place, unless another one has the new address.
+    pub fn edit_bookmark(&self, old: &Url, new: &Bookmark) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        if *old != new.url {
+            tx.execute("DELETE FROM bookmarks WHERE url=?", [new.url.as_str()])?;
+        }
+        tx.execute(
+            "UPDATE bookmarks SET url=?,title=?,folder=? WHERE url=?",
+            params![new.url.as_str(), new.title, new.folder, old.as_str()],
+        )?;
+        tx.commit()
+    }
+    pub fn rename_folder(&self, old: &str, new: &str) -> Result<()> {
+        self.0
+            .execute("UPDATE bookmarks SET folder=? WHERE folder=?", [new, old])?;
+        Ok(())
+    }
+    pub fn delete_folder(&self, name: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM bookmarks WHERE folder=?", [name])?;
+        Ok(())
+    }
+    /// The newest visits whose title or address contains every word.
+    pub fn history(&self, query: &str, limit: usize) -> Result<Vec<Visit>> {
+        let words: Vec<String> = query
+            .split_whitespace()
+            .take(8)
+            .map(|word| {
+                let word = word.replace('\\', "\\\\").replace('%', "\\%");
+                format!("%{}%", word.replace('_', "\\_"))
+            })
+            .collect();
+        let filter =
+            " AND (title LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\')".repeat(words.len());
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT url,title,strftime('%Y-%m-%d',visited,'unixepoch','localtime'),
+             strftime('%H:%M',visited,'unixepoch','localtime')
+             FROM history WHERE 1{filter} ORDER BY visited DESC,rowid DESC LIMIT {limit}"
+        ))?;
+        let twice = words.iter().flat_map(|word| [word, word]);
+        let mut rows = stmt.query(rusqlite::params_from_iter(twice))?;
+        let mut list = vec![];
+        while let Some(row) = rows.next()? {
+            if let Ok(url) = Url::parse(&row.get::<_, String>(0)?) {
+                list.push(Visit {
+                    url,
+                    title: row.get(1)?,
+                    day: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    time: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                });
+            }
+        }
+        Ok(list)
+    }
+    pub fn forget_visits(&self, urls: &[Url]) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        for url in urls {
+            tx.execute("DELETE FROM history WHERE url=?", [url.as_str()])?;
+        }
+        tx.commit()
+    }
+    /// Forget the last so many seconds.
+    pub fn forget_recent(&self, seconds: i64) -> Result<usize> {
+        self.0.execute(
+            "DELETE FROM history WHERE visited>=unixepoch()-?",
+            [seconds],
+        )
     }
     pub fn visit(&self, url: &Url, title: &str) -> Result<()> {
         if matches!(url.scheme(), "https" | "http") && url.password().is_none() {
@@ -359,6 +506,16 @@ impl Storage {
         if self.option("session_clean") != Some(0) {
             return Ok(Vec::new());
         }
+        self.session()
+    }
+    /// The tabs that were open when Wisp was closed, if the user wants them back.
+    pub fn last_session(&self) -> Result<Vec<SessionTab>> {
+        if self.option("startup") != Some(1) || self.option("session_clean") != Some(1) {
+            return Ok(Vec::new());
+        }
+        self.session()
+    }
+    fn session(&self) -> Result<Vec<SessionTab>> {
         let mut stmt = self.0.prepare(
             "SELECT space,url,title,pinned,folder,active,x,y FROM session_tabs ORDER BY ord ASC",
         )?;
@@ -438,10 +595,12 @@ impl Storage {
         )?;
         Ok(())
     }
-    /// Atomically clears crash-recovery rows and records a clean shutdown.
-    pub fn mark_session_clean(&self) -> Result<()> {
+    /// Atomically records a clean shutdown. The rows stay only for the next start.
+    pub fn mark_session_clean(&self, keep: bool) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        tx.execute("DELETE FROM session_tabs", [])?;
+        if !keep || self.option("startup") != Some(1) {
+            tx.execute("DELETE FROM session_tabs", [])?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO preferences VALUES('session_clean','1')",
             [],
@@ -596,7 +755,7 @@ fn crash_recovery_lifecycle_and_url_filtering() {
         let db = open();
         let recovered = db.session_recovery().unwrap();
         assert_eq!(recovered.len(), 2);
-        db.mark_session_clean().unwrap();
+        db.mark_session_clean(true).unwrap();
     }
 
     // Launch 4: after clean shutdown, no recovery is offered.
@@ -722,4 +881,102 @@ fn a_backup_adds_without_losing_anything() {
         [("https://a.test".into(), "location".into(), false)]
     );
     assert_eq!(mine.sites().unwrap().len(), 4);
+}
+
+#[test]
+fn bookmark_folders_and_partial_history() {
+    let db = Storage::init({
+        // As earlier versions left it.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE bookmarks(url TEXT UNIQUE NOT NULL,title TEXT NOT NULL);
+             INSERT INTO bookmarks VALUES('https://old.test/','Old');",
+        )
+        .unwrap();
+        db
+    })
+    .unwrap();
+    let mark = |host: &str, folder: &str| Bookmark {
+        url: Url::parse(&format!("https://{host}.test/")).unwrap(),
+        title: host.into(),
+        folder: folder.into(),
+    };
+    let names = |db: &Storage| -> Vec<String> {
+        let list = db.bookmarks().unwrap();
+        list.iter()
+            .map(|b| format!("{}/{}", b.folder, b.title))
+            .collect()
+    };
+    let new = [
+        mark("a", ""),
+        mark("b", "F"),
+        mark("old", "F"),
+        mark("c", "F"),
+    ];
+    assert_eq!(db.add_bookmarks(&new).unwrap(), 3);
+    assert_eq!(names(&db), ["/a", "F/b", "F/c", "/Old"]);
+    db.edit_bookmark(&new[1].url, &mark("b", "G")).unwrap();
+    assert_eq!(names(&db), ["/a", "G/b", "F/c", "/Old"]);
+    db.edit_bookmark(&new[1].url, &mark("c", "G")).unwrap();
+    assert_eq!(names(&db), ["/a", "G/c", "/Old"]);
+    // The star changes the title only.
+    db.bookmark(&new[3].url, "C", false).unwrap();
+    db.rename_folder("G", "H").unwrap();
+    assert_eq!(names(&db), ["/a", "H/C", "/Old"]);
+    let copy = Storage::init(Connection::open_in_memory().unwrap()).unwrap();
+    copy.import(&db.export(false).unwrap(), true).unwrap();
+    assert_eq!(names(&copy), names(&db));
+    db.delete_folder("H").unwrap();
+    assert_eq!(names(&db), ["/a", "/Old"]);
+
+    let day = 86400;
+    for (address, title, age) in [
+        ("https://x.test/100%25_a", "Hundred percent", 0),
+        ("https://x.test/news", "今天的新聞", 1800),
+        ("https://y.test/", "Yesterday news", day),
+        ("https://z.test/", "Long ago", 30 * day),
+    ] {
+        db.visit(&Url::parse(address).unwrap(), title).unwrap();
+        db.0.execute(
+            "UPDATE history SET visited=unixepoch()-? WHERE url=?",
+            params![age, address],
+        )
+        .unwrap();
+    }
+    let found = |query: &str| db.history(query, 9).unwrap().len();
+    assert_eq!((found(""), found("news"), found("NEWS x.test")), (4, 2, 1));
+    assert_eq!(
+        (found("%25_"), found("_"), found("%%"), found("新聞")),
+        (1, 1, 0, 1)
+    );
+    assert_eq!(db.history("", 2).unwrap().len(), 2);
+    assert_eq!(db.history("", 1).unwrap()[0].time.len(), 5);
+    db.forget_visits(&[Url::parse("https://y.test/").unwrap()])
+        .unwrap();
+    assert_eq!(db.forget_recent(3600).unwrap(), 2);
+    assert_eq!(db.history("", 9).unwrap()[0].title, "Long ago");
+}
+
+#[test]
+fn last_tabs_come_back_only_when_wanted() {
+    let db = Storage::init(Connection::open_in_memory().unwrap()).unwrap();
+    let tab = SessionTab {
+        space: 1,
+        url: Url::parse("https://a.test/").unwrap(),
+        title: "A".into(),
+        pinned: true,
+        folder: "F".into(),
+        active: true,
+        scroll: [0., 5.],
+    };
+    for (wanted, keep, expected) in [(0, true, 0), (1, true, 1), (1, false, 0)] {
+        db.set_option("startup", wanted);
+        db.save_session(std::slice::from_ref(&tab)).unwrap();
+        // After a crash the user is asked instead.
+        assert!(db.last_session().unwrap().is_empty());
+        assert_eq!(db.session_recovery().unwrap().len(), 1);
+        db.mark_session_clean(keep).unwrap();
+        assert_eq!(db.last_session().unwrap().len(), expected);
+        assert!(db.session_recovery().unwrap().is_empty());
+    }
 }
