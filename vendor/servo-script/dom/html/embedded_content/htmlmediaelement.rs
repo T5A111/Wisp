@@ -2412,6 +2412,7 @@ impl HTMLMediaElement {
             .lock()
             .unwrap()
             .setup(player_id, task_source, weak_video_renderer);
+        self.owner_window().add_video(&self.video_renderer);
 
         Ok(())
     }

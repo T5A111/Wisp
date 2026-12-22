@@ -12,14 +12,17 @@ pub enum Feature {
     Clipboard,
     /// Only refusals are kept: never offer to save here.
     Passwords,
+    /// Play this site with the media component of Windows.
+    Protected,
 }
 
 impl Feature {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Location,
         Self::Notifications,
         Self::Clipboard,
         Self::Passwords,
+        Self::Protected,
     ];
     fn key(self) -> &'static str {
         match self {
@@ -27,6 +30,7 @@ impl Feature {
             Self::Notifications => "notifications",
             Self::Clipboard => "clipboard",
             Self::Passwords => "passwords",
+            Self::Protected => "protected",
         }
     }
     pub fn label(self) -> &'static str {
@@ -35,6 +39,7 @@ impl Feature {
             Self::Notifications => "通知",
             Self::Clipboard => "讀取剪貼簿",
             Self::Passwords => "詢問儲存密碼",
+            Self::Protected => "受保護的影音",
         }
     }
     /// Servo cannot tell which frame wants to read the clipboard, so a yes only
@@ -59,14 +64,23 @@ impl Permissions {
             eprintln!("Permissions: {e}");
             vec![]
         });
-        Self(RefCell::new(
+        let all = Self(RefCell::new(
             rows.into_iter()
                 .filter_map(|(origin, key, allow)| {
                     let feature = Feature::ALL.into_iter().find(|f| f.key() == key)?;
                     Some(((origin, feature), allow))
                 })
                 .collect(),
-        ))
+        ));
+        all.route();
+        all
+    }
+    /// Tell the router which sites the user plays with the native view.
+    fn route(&self) {
+        let chosen = self.list().into_iter();
+        crate::engine::router::choose(chosen.filter_map(|(site, feature, allow)| {
+            (allow && feature == Feature::Protected).then_some(site)
+        }));
     }
     pub fn get(&self, origin: &str, feature: Feature) -> Option<bool> {
         self.0.borrow().get(&(origin.to_owned(), feature)).copied()
@@ -77,6 +91,7 @@ impl Permissions {
             Some(allow) => self.0.borrow_mut().insert(key, allow),
             None => self.0.borrow_mut().remove(&key),
         };
+        self.route();
         if let Err(e) = db.set_permission(origin, feature.key(), allow) {
             eprintln!("Permissions: {e}");
         }

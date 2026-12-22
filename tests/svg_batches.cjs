@@ -60,8 +60,9 @@ function drain() {
     }
 }
 function paints() {
-    assert.equal(svg.getAttribute('color'),color);
-    assert.equal(svg.getAttribute('fill'),color);
+    // The engine supplies the root's own colors.
+    assert.equal(svg.getAttribute('color'),null);
+    assert.equal(svg.getAttribute('fill'),null);
     assert.equal(paths[0].getAttribute('stroke'),'currentColor');
     assert.equal(paths[1].getAttribute('fill'),'#123456');
     assert.equal(paths[2].getAttribute('fill'),null);

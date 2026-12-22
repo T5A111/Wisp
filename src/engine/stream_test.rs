@@ -386,7 +386,7 @@ fn streaming_again_webm() {
 }
 
 /// A real page: every line of `WISP_STREAM_STEPS` is "seconds script" or
-/// "seconds @size width height" and is followed by that many seconds of samples and a picture.
+/// "seconds @size width height", "seconds @hide" or "seconds @show" and is followed by that many seconds of samples and a picture.
 #[test]
 #[ignore = "Streaming desktop measurement: a public page and what its player does"]
 fn streaming_site() {
@@ -413,12 +413,37 @@ fn streaming_site() {
         {
             let size = LogicalSize::<f64>::new(width.parse().unwrap(), height.parse().unwrap());
             let _ = b.host().window.request_inner_size(size);
+        } else if script == "@hide" || script == "@show" {
+            b.host().window.set_minimized(script == "@hide");
         } else {
             b.run(script);
         }
         for _ in 0..seconds.parse::<u32>().unwrap() {
+            let host = b.host();
+            host.paint_times.clear();
+            host.draw_stats.take();
+            host.pump_stats.take();
             settle(&mut b, 1000);
             println!("{}", b.js(sample));
+            println!("   MiB {:?}", process_counters().map(|n| n / 1048576));
+            let host = b.host();
+            let mut gaps: Vec<_> = host
+                .paint_times
+                .windows(2)
+                .map(|t| (t[1] - t[0]).as_secs_f32() * 1000.)
+                .collect();
+            gaps.sort_by(f32::total_cmp);
+            let (draw, pump) = (host.draw_stats.get(), host.pump_stats.get());
+            println!(
+                "   paints {} gap ms median {:.1} late {:.1?} | draw {} max {} us | pump {} max {} us",
+                gaps.len() + 1,
+                gaps.get(gaps.len() / 2).unwrap_or(&0.),
+                &gaps[gaps.len().saturating_sub(4)..],
+                draw.calls,
+                draw.max_us,
+                pump.calls,
+                pump.max_us
+            );
         }
         capture_overlay(b.host(), &format!("stream-{name}-{index}"));
     }

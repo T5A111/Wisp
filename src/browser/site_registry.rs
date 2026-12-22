@@ -22,7 +22,7 @@ fn origins(db: &Connection) -> Result<Vec<String>> {
 }
 
 /// The registrable domain, as Servo names sites elsewhere.
-fn site(origin: &str) -> Option<String> {
+pub fn site(origin: &str) -> Option<String> {
     let url = Url::parse(origin).ok()?;
     let mut name = url.host_str()?;
     if url.domain().is_some() {

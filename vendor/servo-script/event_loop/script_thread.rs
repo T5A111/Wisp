@@ -418,7 +418,8 @@ pub struct ScriptThread {
     /// The ScriptThread schedules calls to "update the rendering," but the renderer can
     /// also do this when animating. Renderer-based calls always take precedence.
     #[no_trace]
-    scheduled_update_the_rendering: RefCell<Option<TimerId>>,
+    /// Wisp: With the moment when it is due.
+    scheduled_update_the_rendering: RefCell<Option<(TimerId, Instant)>>,
 
     /// Whether an animation tick or ScriptThread-triggered rendering update is pending. This might
     /// either be because the Servo renderer is managing animations and the [`ScriptThread`] has
@@ -1098,15 +1099,24 @@ impl ScriptThread {
     }
 
     fn cancel_scheduled_update_the_rendering(&self) {
-        if let Some(timer_id) = self.scheduled_update_the_rendering.borrow_mut().take() {
+        if let Some((timer_id, _)) = self.scheduled_update_the_rendering.borrow_mut().take() {
             self.timer_scheduler.borrow_mut().cancel_timer(timer_id);
         }
     }
 
     fn schedule_update_the_rendering_timer_if_necessary(&self, delay: Duration) {
-        if self.scheduled_update_the_rendering.borrow().is_some() {
+        // Wisp: A slow tick for idle animations must not hold back a change that came later,
+        // such as the next picture of a video.
+        let due = Instant::now() + delay;
+        let scheduled = self
+            .scheduled_update_the_rendering
+            .borrow()
+            .as_ref()
+            .map(|(_, due)| *due);
+        if scheduled.is_some_and(|scheduled| scheduled <= due + Duration::from_millis(1)) {
             return;
         }
+        self.cancel_scheduled_update_the_rendering();
 
         debug!("Scheduling ScriptThread animation frame.");
         let trigger_script_thread_animation = self.needs_rendering_update.clone();
@@ -1117,7 +1127,7 @@ impl ScriptThread {
             duration: delay,
         });
 
-        *self.scheduled_update_the_rendering.borrow_mut() = Some(timer_id);
+        *self.scheduled_update_the_rendering.borrow_mut() = Some((timer_id, due));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-rendering>
@@ -1343,6 +1353,10 @@ impl ScriptThread {
         // produced a display list, rely on the renderer to inform us of the
         // next animation tick / rendering opportunity.
         if running_animations && built_any_display_lists {
+            // Wisp: The renderer does not always inform us, for example when the display list
+            // changed nothing that is visible. Do not stand still then: its tick normally comes
+            // well before this timer, and cancels it.
+            self.schedule_update_the_rendering_timer_if_necessary(Duration::from_millis(17));
             return;
         }
 
@@ -1359,9 +1373,9 @@ impl ScriptThread {
             // renderer-based ticks to arrive first.
             Duration::from_millis(30)
         } else {
-            // 20 milliseconds (50 FPS) is used here in order to allow any renderer-based
-            // animation ticks to arrive first.
-            Duration::from_millis(20)
+            // Wisp: 12 milliseconds instead of 20, which is too slow for a video with 60
+            // pictures per second. Renderer-based ticks arrive every 8 milliseconds.
+            Duration::from_millis(12)
         };
 
         let time_since_last_rendering_opportunity = self

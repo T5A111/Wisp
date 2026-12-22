@@ -172,6 +172,7 @@ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::location::Location;
+use crate::dom::html::embedded_content::media_elements::media_frame_renderer::MediaFrameRenderer;
 use crate::dom::medialist::MediaList;
 use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
 use crate::dom::mediaquerylistevent::MediaQueryListEvent;
@@ -477,6 +478,11 @@ pub(crate) struct Window {
     /// and timers will be slowed down. [`Window`]s become throttled when their [`Document`] is
     /// no longer active or when the `WebView` that contains them is hidden.
     throttled: Cell<bool>,
+
+    /// Wisp: The pictures of all videos, which stop at the renderer while nobody sees them.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Belongs to the media elements"]
+    videos: RefCell<Vec<std::sync::Weak<std::sync::Mutex<MediaFrameRenderer>>>>,
 
     /// A shared marker for the validity of any cached layout values. A value of true
     /// indicates that any such values remain valid; any new layout that invalidates
@@ -3929,11 +3935,22 @@ impl Window {
     /// Set whether to use less resources by running timers at a heavily limited rate.
     pub(crate) fn set_throttled(&self, throttled: bool) {
         self.throttled.set(throttled);
+        for video in self.videos.borrow().iter().filter_map(|v| v.upgrade()) {
+            video.lock().unwrap().set_hidden(throttled);
+        }
         if throttled {
             self.as_global_scope().slow_down_timers();
         } else {
             self.as_global_scope().speed_up_timers();
         }
+    }
+
+    pub(crate) fn add_video(&self, video: &Arc<std::sync::Mutex<MediaFrameRenderer>>) {
+        video.lock().unwrap().set_hidden(self.throttled());
+        let new = Arc::downgrade(video);
+        let mut videos = self.videos.borrow_mut();
+        videos.retain(|old| old.strong_count() != 0 && !old.ptr_eq(&new));
+        videos.push(new);
     }
 
     pub(crate) fn throttled(&self) -> bool {
@@ -4144,8 +4161,18 @@ impl Window {
         for node in pending_svg_element_for_serialization.into_iter() {
             let node = unsafe { from_untrusted_node_address(node) };
             let svg = node.downcast::<SVGSVGElement>().unwrap();
-            svg.serialize_and_cache_subtree(cx);
-            node.dirty(cx.no_gc(), NodeDamage::Other);
+            // Wisp: Layout also names elements whose style changed.
+            let repaint = svg.update_paint(cx.no_gc());
+            if svg.needs_serialization() {
+                svg.serialize_and_cache_subtree(cx);
+                node.dirty(cx.no_gc(), NodeDamage::Other);
+            }
+            if repaint {
+                self.upcast::<GlobalScope>()
+                    .task_manager()
+                    .dom_manipulation_task_source()
+                    .queue_simple_event(svg.upcast(), Atom::from("wisp-svg-style"));
+            }
         }
     }
 
@@ -4413,6 +4440,7 @@ impl Window {
             user_scripts,
             player_context,
             throttled: Cell::new(false),
+            videos: Default::default(),
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
             current_event: MutNullableDom::new(None),
             trusted_types: Default::default(),

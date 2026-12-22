@@ -67,6 +67,25 @@ pub fn keep_display(on: bool) {
     let _ = on;
 }
 
+/// Windows rounds waits to 15.6 ms unless a program asks for more, which makes
+/// movement uneven. Only ask while something moves, because it costs power.
+pub fn fine_timers(on: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+        // SAFETY: The calls take no pointers, and every begin gets one end.
+        unsafe {
+            if on {
+                timeBeginPeriod(1)
+            } else {
+                timeEndPeriod(1)
+            }
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 /// `None` hides the cursor, as players do while nobody moves the mouse.
 pub fn cursor(cursor: Cursor) -> Option<CursorIcon> {
     let Cursor::Named(name) = cursor else {

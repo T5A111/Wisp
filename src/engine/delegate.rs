@@ -22,6 +22,10 @@ pub struct Snapshot {
 #[derive(Debug)]
 pub enum Event {
     Route(WebViewId, url::Url),
+    /// A link in the native view wants a window of its own.
+    NativeOpen(u64, url::Url),
+    /// Sound in the native view began or ended.
+    NativeSound(u64, bool),
     Native(u64, url::Url),
     Wake,
     Created,
@@ -31,7 +35,6 @@ pub enum Event {
     Icon(WebViewId),
     Closed(WebViewId),
     Changed(WebViewId, bool),
-    Playing(WebViewId),
     Idle(u64, u64),
     Snapshot(u64, u64, url::Url, Snapshot),
     Scroll(u64, url::Url, [f64; 2]),
@@ -52,6 +55,8 @@ pub enum Event {
     /// Print an open PDF document of this page.
     #[cfg(windows)]
     PrintSheets(WebViewId, Arc<super::pdf::Sheets>),
+    /// A page asked for a decryption module and then played nothing.
+    Protected(WebViewId),
     /// A new document began to load.
     Started(WebViewId),
     /// Text entry began. True for a password.
@@ -62,6 +67,9 @@ pub enum Event {
     Submitted(WebViewId, super::logins::Login),
     #[cfg(windows)]
     SignedIn(WebViewId),
+    /// A page was sent a name without a password.
+    #[cfg(windows)]
+    Named(WebViewId, String),
     Disconnected,
 }
 
@@ -286,16 +294,6 @@ impl WebViewDelegate for Delegate {
         );
     }
     fn notify_media_session_event(&self, view: WebView, event: libservo::MediaSessionEvent) {
-        if matches!(
-            event,
-            libservo::MediaSessionEvent::PlaybackStateChange(
-                libservo::MediaSessionPlaybackState::Playing
-            )
-        ) && self.active.get() != Some(view.id())
-            && self.secondary.get() != Some(view.id())
-        {
-            let _ = self.waker.proxy.send_event(Event::Playing(view.id()));
-        }
         if matches!(event, libservo::MediaSessionEvent::PlaybackStateChange(_)) {
             let _ = self.waker.proxy.send_event(Event::Media(view.id()));
         }
@@ -344,6 +342,14 @@ impl WebViewDelegate for Delegate {
                 if self.shows(view.id()) {
                     let _ = self.waker.proxy.send_event(Event::PrintPage(view.id()));
                 }
+                return;
+            }
+            #[cfg(windows)]
+            libservo::EmbedderControl::SimpleDialog(libservo::SimpleDialog::Alert(alert))
+                if alert.message() == super::router::MESSAGE =>
+            {
+                alert.confirm();
+                let _ = self.waker.proxy.send_event(Event::Protected(view.id()));
                 return;
             }
             libservo::EmbedderControl::SimpleDialog(dialog) => {
@@ -435,7 +441,11 @@ impl WebViewDelegate for Delegate {
         }
     }
 
-    fn notify_url_changed(&self, view: WebView, _: url::Url) {
+    fn notify_url_changed(&self, view: WebView, url: url::Url) {
+        // Redirects do not pass through load_web_resource.
+        if self.drm.get() && self.active.get() == Some(view.id()) && super::router::eligible(&url) {
+            let _ = self.waker.proxy.send_event(Event::Route(view.id(), url));
+        }
         let _ = self
             .waker
             .proxy

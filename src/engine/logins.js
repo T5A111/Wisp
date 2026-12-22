@@ -14,8 +14,12 @@
     };
     collect(document);
     const usable = fields.filter(e => !e.disabled && !e.readOnly && shown(e));
-    const secrets = usable.filter(e => e.type === 'password');
-    const names = usable.filter(e => ['text', 'email', 'tel'].includes(e.type));
+    const called = (e, words) => words.test(e.autocomplete) || words.test(e.name) || words.test(e.id);
+    // A button of the page may have made the password readable.
+    const secrets = usable.filter(e => e.type === 'password' ||
+        e.type === 'text' && /^(current|new)-password$|passw(or)?d|^pwd$/i.test(e.autocomplete + ' ' + e.name + ' ' + e.id));
+    const names = usable.filter(e => ['text', 'email', 'tel'].includes(e.type) && !secrets.includes(e));
+    const USER = /user|email|login|account|identifier|phone|mobile/i;
     // The name comes before the password, in the same form if there is one.
     const nameFor = secret => {
         const near = names.filter(e => !secret ||
@@ -29,10 +33,18 @@
         // A page that changes a password asks for the old one first.
         const secret = secrets.findLast(e => e.value);
         // An empty form replaces an earlier attempt, a page without one does not.
-        if (!secret) return secrets.length ? ['', ''] : null;
-        const hidden = fields.find(e => e.form === secret.form &&
-            /username/i.test(e.autocomplete) && e.type !== 'password');
-        return [(nameFor(secret) ?? hidden)?.value ?? '', secret.value];
+        if (!secret) {
+            if (secrets.length) return ['', ''];
+            // Some sites ask for the name first and for the password on the next page.
+            const name = names.find(e => e.value && (e.type === 'email' || called(e, USER)));
+            return name ? [name.value] : null;
+        }
+        // There the name is often kept in a field that cannot be seen.
+        const hidden = fields.find(e => e.form === secret.form && e.value && !secrets.includes(e) &&
+            ['text', 'email', 'tel', 'hidden'].includes(e.type) &&
+            (e.type === 'email' || /username|email/i.test(e.autocomplete) ||
+                e.type !== 'hidden' && called(e, USER)));
+        return [nameFor(secret)?.value || hidden?.value || '', secret.value];
     }
     const text = units => {
         let s = '';

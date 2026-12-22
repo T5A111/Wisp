@@ -9,6 +9,8 @@ pub struct DrmHost {
     child: wry::WebView,
     bounds: Viewport,
     visible: bool,
+    /// Since when a view without a visible tab has been silent.
+    pub quiet: Option<std::time::Instant>,
 }
 
 #[cfg(windows)]
@@ -43,7 +45,53 @@ fn watch_fullscreen(child: &wry::WebView, token: u64, proxy: EventLoopProxy<Even
     };
 }
 
+#[cfg(windows)]
+fn sounding(view: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) -> bool {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::Interface;
+    let mut on = Default::default();
+    // SAFETY: The view is live and the pointer outlives the call.
+    view.cast::<ICoreWebView2_8>()
+        .and_then(|view| unsafe { view.IsDocumentPlayingAudio(&mut on) })
+        .is_ok_and(|()| on.as_bool())
+}
+
+#[cfg(windows)]
+fn watch_sound(child: &wry::WebView, token: u64, proxy: EventLoopProxy<Event>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+    let handler = webview2_com::IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
+        move |view, _| {
+            if let Some(view) = view {
+                let _ = proxy.send_event(Event::NativeSound(token, sounding(&view)));
+            }
+            Ok(())
+        },
+    ));
+    let mut registration = 0;
+    if let Ok(view) = child.webview().cast::<ICoreWebView2_8>() {
+        // SAFETY: Both pointers outlive the call. The view keeps the handler.
+        let _ = unsafe { view.add_IsDocumentPlayingAudioChanged(&handler, &mut registration) };
+    }
+}
+
 impl DrmHost {
+    pub fn playing(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            sounding(&self.child.webview())
+        }
+        #[cfg(not(windows))]
+        false
+    }
+    pub fn load(&self, url: &Url) {
+        #[cfg(windows)]
+        let _ = self.child.load_url(url.as_str());
+        #[cfg(not(windows))]
+        let _ = url;
+    }
     pub fn mount(
         window: &Window,
         url: &Url,
@@ -51,22 +99,29 @@ impl DrmHost {
         token: u64,
         proxy: EventLoopProxy<Event>,
     ) -> Result<Self, String> {
-        if !router::eligible(url) {
+        if !router::stays(url) {
             return Err("Outside DRM policy".into());
         }
         #[cfg(windows)]
         {
-            let screen = proxy.clone();
+            let (screen, sound, opener) = (proxy.clone(), proxy.clone(), proxy.clone());
             let child = wry::WebViewBuilder::new()
                 .with_bounds(rect(v))
                 .with_visible(false)
                 .with_incognito(crate::browser::private::on())
-                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                .with_new_window_req_handler(move |raw, _| {
+                    if let Ok(url) = Url::parse(&raw)
+                        && matches!(url.scheme(), "https" | "http")
+                    {
+                        let _ = opener.send_event(Event::NativeOpen(token, url));
+                    }
+                    wry::NewWindowResponse::Deny
+                })
                 .with_navigation_handler(move |raw| {
                     let Ok(url) = Url::parse(&raw) else {
                         return false;
                     };
-                    let allowed = router::eligible(&url);
+                    let allowed = router::stays(&url);
                     // Never destroy a controller reentrantly inside its own callback.
                     // Reject off-list navigations before commit and transfer HTTP(S)
                     // to the event loop. Stale events cannot affect a later mount.
@@ -79,11 +134,13 @@ impl DrmHost {
                 .build_as_child(window)
                 .map_err(|e| e.to_string())?;
             watch_fullscreen(&child, token, screen);
+            watch_sound(&child, token, sound);
             Ok(Self {
                 child,
                 token,
                 bounds: v,
                 visible: false,
+                quiet: None,
             })
         }
         #[cfg(not(windows))]

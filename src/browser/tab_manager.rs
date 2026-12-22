@@ -58,7 +58,7 @@ impl Tab {
         )
     }
     pub fn enter_native(&mut self, url: Url) {
-        debug_assert!(crate::engine::router::eligible(&url));
+        debug_assert!(crate::engine::router::stays(&url));
         if !self.native() {
             let Some(view) = self.live().cloned() else {
                 return;
@@ -66,7 +66,7 @@ impl Tab {
             self.cancel();
             view.set_focused(false);
             view.hide();
-            media_policy::background(&view);
+            media_policy::pause(&view);
             self.backend = TabEngineBackend::NativeDrm(view);
             self.pending_url = None;
             self.restore = None;
@@ -548,7 +548,6 @@ impl Tabs {
                 self.capture_scroll(old_id);
             }
             let v = self.items[old].live().unwrap();
-            media_policy::background(v);
             v.set_focused(false);
             v.hide();
             if self.items[old].native() {
@@ -565,7 +564,6 @@ impl Tabs {
         let i = self.index(id);
         self.collapsed[self.space].remove(&self.items[i].folder);
         let t = &mut self.items[i];
-        let returning = t.timer.is_some();
         t.cancel();
         t.protected = None;
         if matches!(t.backend, TabEngineBackend::DormantDrm) {
@@ -587,9 +585,6 @@ impl Tabs {
         self.persist_session();
         if native {
             return v;
-        }
-        if returning {
-            media_policy::foreground(&v);
         }
         v.show();
         v
@@ -659,9 +654,6 @@ impl Tabs {
             return;
         }
         let navigated = t.refresh();
-        if t.id != self.active && (complete || navigated) {
-            media_policy::background(t.live().unwrap());
-        }
         if complete {
             if let Some(url) = t.pending_url.take() {
                 t.live().unwrap().load(url);

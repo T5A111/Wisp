@@ -30,6 +30,16 @@ fn answer(path: &str) -> String {
                 "<form onsubmit='event.preventDefault();this.remove()'>",
             ),
         ),
+        "/first" => page(
+            "Name",
+            "<script>const $=id=>document.getElementById(id)</script><form action=/second>\
+<input id=p name=identifier type=email><button id=go style='width:90px;height:30px'>Next</button></form>",
+        ),
+        _ if path.starts_with("/second") => page(
+            "Secret",
+            "<script>const $=id=>document.getElementById(id)</script><form onsubmit='event.preventDefault();setTimeout(()=>this.remove(),4000)'>\
+<input id=p name=password type=password><button id=go style='width:90px;height:30px'>Sign in</button></form>",
+        ),
         _ if path.contains("p=wrong") => page("Login", FORM),
         _ => page(
             "Home",
@@ -45,6 +55,10 @@ fn sign_in(b: &mut Browser, user: &str, password: &str) {
     b.wait("password focus", |h| h.logins.typing == Some(id));
     let password = serde_json::to_string(password).unwrap();
     b.run(&format!("$('u').value='{user}';$('p').value={password}"));
+    press(b);
+}
+
+fn press(b: &mut Browser) {
     let at = b.js("(()=>{const r=$('go').getBoundingClientRect();return (r.x+20)*devicePixelRatio+','+(r.y+10)*devicePixelRatio})()");
     let (x, y) = at.split_once(',').unwrap();
     let area = b.host().viewport;
@@ -144,4 +158,22 @@ fn phase14_passwords() {
     b.answer(Reply::Accept);
     assert!(vault.0.holds("小明", "newer"));
     println!("single page ok");
+
+    // The name on one page, the password on the next, made readable, and a slow answer.
+    b.host().view.load(url("/first"));
+    b.title("Name");
+    b.click("p");
+    b.wait("name focus", |h| h.delegate.ime.get().is_some());
+    b.run("$('p').value='two@example.org'");
+    press(&mut b);
+    b.title("Secret");
+    b.click("p");
+    let id = b.host().view.id();
+    b.wait("password focus", |h| h.logins.typing == Some(id));
+    b.run("$('p').value='second';$('p').type='text'");
+    press(&mut b);
+    assert_eq!(asked(&mut b), ("two@example.org".into(), true));
+    b.answer(Reply::Accept);
+    assert!(vault.0.holds("two@example.org", "second"));
+    println!("two pages ok");
 }

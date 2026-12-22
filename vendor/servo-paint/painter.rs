@@ -90,6 +90,9 @@ pub(crate) struct Painter {
     /// Tracks whether or not the view needs to be repainted.
     pub(crate) needs_repaint: Cell<RepaintReason>,
 
+    /// Wisp: How often WebRender had new frames since the last paint.
+    unpainted: u32,
+
     /// The number of frames pending to receive from WebRender.
     pub(crate) pending_frames: Cell<usize>,
 
@@ -290,6 +293,7 @@ impl Painter {
             webview_renderers: Default::default(),
             rendering_context,
             needs_repaint: Cell::default(),
+            unpainted: 0,
             pending_frames: Default::default(),
             screenshot_taker: Default::default(),
             refresh_driver,
@@ -416,6 +420,18 @@ impl Painter {
         }
     }
 
+    fn discard_frames(&mut self) {
+        if self.rendering_context.make_current().is_err() {
+            return;
+        }
+        self.rendering_context.prepare_for_rendering();
+        let size = self.rendering_context.size2d().to_i32();
+        if let Some(renderer) = self.webrender_renderer.as_mut() {
+            renderer.update();
+            renderer.render(size, 0 /* buffer_age */).ok();
+        }
+    }
+
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
         let refresh_driver = self.refresh_driver.clone();
@@ -450,6 +466,7 @@ impl Painter {
         // We've painted the default target, which means that from the embedder's perspective,
         // the scene no longer needs to be repainted.
         self.needs_repaint.set(RepaintReason::empty());
+        self.unpainted = 0;
 
         if !notified_refresh_driver_observers {
             self.set_needs_repaint(RepaintReason::FrameStart);
@@ -1581,7 +1598,15 @@ impl Painter {
         }
     }
 
-    pub(crate) fn handle_new_webrender_frame_ready(&self, repaint_needed: bool) {
+    pub(crate) fn handle_new_webrender_frame_ready(&mut self, repaint_needed: bool) {
+        // Wisp: WebRender keeps every frame until the next paint, which never comes while the
+        // page is hidden or the changes are out of view. Take them without telling the embedder.
+        self.unpainted += 1;
+        if self.unpainted >= 30 {
+            self.unpainted = 0;
+            self.discard_frames();
+        }
+
         if repaint_needed {
             self.refresh_cursor()
         }

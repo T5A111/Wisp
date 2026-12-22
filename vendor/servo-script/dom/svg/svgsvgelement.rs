@@ -13,13 +13,16 @@ use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use layout_api::SVGElementData;
+use script_bindings::cell::DomRefCell;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
 use style::parser::ParserContext;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
+use style::values::computed::{SVGPaint, SVGPaintKind};
 use style::values::specified::LengthPercentage;
-use style_traits::ParsingMode;
+use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
@@ -51,6 +54,35 @@ pub(crate) struct SVGSVGElement {
     // on each layout and must be invalidated when the subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
+    /// Wisp: The colors of this element and its children when they were last compared.
+    paint: DomRefCell<String>,
+}
+
+/// Wisp: What the serialized copy cannot inherit from the surrounding document.
+fn paint_attributes(style: &ComputedValues) -> [(&'static str, Option<String>, &'static str); 7] {
+    let color = style.get_inherited_text().color.clone();
+    let paint = |paint: &SVGPaint| match &paint.kind {
+        SVGPaintKind::None => Some("none".to_owned()),
+        SVGPaintKind::Color(value) => Some(
+            value
+                .resolve_to_absolute(&color)
+                .into_srgb_legacy()
+                .to_css_string(),
+        ),
+        // The copy finds gradients by the original attribute.
+        _ => None,
+    };
+    let text = |id| Some(style.computed_value_to_string(PropertyDeclarationId::Longhand(id)));
+    let svg = style.get_inherited_svg();
+    [
+        ("color", Some(color.into_srgb_legacy().to_css_string()), "rgb(0, 0, 0)"),
+        ("fill", paint(&svg.fill), "rgb(0, 0, 0)"),
+        ("stroke", paint(&svg.stroke), "none"),
+        ("stroke-width", text(LonghandId::StrokeWidth), "1px"),
+        ("fill-opacity", text(LonghandId::FillOpacity), "1"),
+        ("stroke-opacity", text(LonghandId::StrokeOpacity), "1"),
+        ("fill-rule", text(LonghandId::FillRule), "nonzero"),
+    ]
 }
 
 impl SVGSVGElement {
@@ -64,6 +96,7 @@ impl SVGSVGElement {
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
             cached_serialized_data_url: Default::default(),
+            paint: Default::default(),
         }
     }
 
@@ -81,6 +114,58 @@ impl SVGSVGElement {
             document,
             proto,
         )
+    }
+
+    pub(crate) fn needs_serialization(&self) -> bool {
+        self.cached_serialized_data_url.borrow().is_none()
+    }
+
+    /// Wisp: Drop the serialized copy when the colors differ from the last time. Returns
+    /// whether they do.
+    pub(crate) fn update_paint(&self, no_gc: &NoGC) -> bool {
+        let mut paint = String::new();
+        let mut add = |element: &Element| {
+            if let Some(style) = element.style_without_reflow() {
+                for (_, value, _) in paint_attributes(&style) {
+                    paint.push_str(value.as_deref().unwrap_or("-"));
+                    paint.push(';');
+                }
+            }
+        };
+        add(self.upcast());
+        for child in self.upcast::<Node>().children().take(16) {
+            if let Some(child) = child.downcast::<Element>() {
+                add(child);
+            }
+        }
+        let previous = std::mem::replace(&mut *self.paint.borrow_mut(), paint);
+        let changed = !previous.is_empty() && previous != *self.paint.borrow();
+        if changed && !self.needs_serialization() {
+            self.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
+        }
+        changed
+    }
+
+    /// Wisp: Give the copy the computed colors of this element.
+    fn copy_paint(&self, cx: &mut JSContext, copy: &Element) {
+        let Some(style) = self.upcast::<Element>().style_without_reflow() else {
+            return;
+        };
+        for (name, value, initial) in paint_attributes(&style) {
+            let Some(value) = value else { continue };
+            let name = LocalName::from(name);
+            let author = copy
+                .has_attribute(&name)
+                .then(|| copy.get_string_attribute(&name));
+            // Variables are not supported here. The script resolves them.
+            let skip = match &author {
+                Some(author) => author.str().trim_start().starts_with("var("),
+                None => value == initial,
+            };
+            if !skip {
+                copy.set_string_attribute(cx, &name, value.into());
+            }
+        }
     }
 
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
@@ -102,6 +187,9 @@ impl SVGSVGElement {
             return;
         }
 
+        if let Some(copy) = cloned_node.downcast::<Element>() {
+            self.copy_paint(cx, copy);
+        }
         self.process_use_elements(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {

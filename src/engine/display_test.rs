@@ -49,6 +49,71 @@ fn settle(b: &mut Browser) {
     });
 }
 
+/// Inline icons follow a change of an attribute far above them, as when a site darkens its header.
+#[test]
+#[ignore = "requires a Windows desktop: colors of inline icons"]
+fn icon_colors() {
+    let port = serve(|line, _| match line {
+        "GET /" => respond(
+            "200 OK",
+            "",
+            &super::login::page(
+                "Icons",
+                r#"<style>
+                body{margin:20px} svg{width:40px;height:40px;display:block}
+                header{color:#c00000;--ink:#c00000}
+                header[dark]{color:#00a000;--ink:#00a000}
+                header .outer{fill:#c00000} header[dark] .outer{fill:#00a000}
+                .current svg{fill:currentColor}
+                header .own path{fill:#c00000} header[dark] .own path{fill:#00a000}
+                .rule path{fill:var(--ink)}
+                </style><header id="top"><div><div>
+                <div class="outer"><svg id="inherit" viewBox="0 0 9 9"><path d="M0 0H9V9H0z"/></svg></div>
+                <div class="current"><svg id="current" viewBox="0 0 9 9"><g><path d="M0 0H9V9H0z"/></g></svg></div>
+                <svg id="attribute" viewBox="0 0 9 9"><g><path fill="currentColor" d="M0 0H9V9H0z"/></g></svg>
+                <svg id="stroke" viewBox="0 0 9 9" stroke="currentColor" stroke-width="9" fill="none"><path d="M0 4.5H9"/></svg>
+                <div class="own"><svg id="child" viewBox="0 0 9 9"><path d="M0 0H9V9H0z"/></svg></div>
+                <div class="rule"><svg id="deep" viewBox="0 0 9 9"><g><g><path d="M0 0H9V9H0z"/></g></g></svg></div>
+                <svg id="fixed" viewBox="0 0 9 9"><path fill="blue" d="M0 0H9V9H0z"/></svg>
+                </div></div></header><script>window.$=id=>document.getElementById(id)</script>"#,
+            ),
+        ),
+        _ => respond("404 Not Found", "", ""),
+    });
+    let mut b = Browser::open(&format!("http://127.0.0.1:{port}/"));
+    b.title("Icons");
+    settle(&mut b);
+    let check = |b: &mut Browser, color: [u8; 3], when: &str| {
+        for id in ["inherit", "current", "attribute", "stroke", "child", "deep"] {
+            let image = pixels(b, id);
+            let part = share(&image, |p| near(p, color));
+            assert!(part > 0.9, "{id} {when}: {part}");
+        }
+        let image = pixels(b, "fixed");
+        assert!(share(&image, |p| near(p, [0, 0, 255])) > 0.9, "{when}");
+    };
+    check(&mut b, [192, 0, 0], "at first");
+    for (code, color, when) in [
+        ("$('top').setAttribute('dark','')", [0, 160, 0], "dark"),
+        (
+            "$('top').removeAttribute('dark')",
+            [192, 0, 0],
+            "light again",
+        ),
+    ] {
+        b.run(code);
+        settle(&mut b);
+        check(&mut b, color, when);
+    }
+    // Following the colors must come to rest.
+    b.run("window.seen=0;document.addEventListener('wisp-svg-style',()=>seen++,true);$('top').setAttribute('dark','')");
+    settle(&mut b);
+    let seen = b.js("seen");
+    settle(&mut b);
+    assert_eq!(b.js("seen"), seen);
+    println!("icons ok, {seen} notices");
+}
+
 #[test]
 #[ignore = "requires a Windows desktop: text, emoji, controls, clips and fonts"]
 fn display_and_fonts() {
@@ -189,4 +254,47 @@ fn display_and_fonts() {
     assert!(all[2] == own[2] && all[3] == before[3], "{own:?} {all:?}");
     assert_eq!(choose("", "", false), before);
     println!("fonts ok");
+}
+
+/// A window that comes back shows the page as it was, without laying it out for another size.
+#[test]
+#[ignore = "requires a Windows desktop: minimizing and restoring"]
+fn window_restore() {
+    let port = serve(|line, _| match line {
+        "GET /" => respond(
+            "200 OK",
+            "",
+            &super::login::page(
+                "Restore",
+                "<script>window.$=id=>document.getElementById(id);window.sizes=[];\
+                 addEventListener('resize',()=>sizes.push(innerWidth+'x'+innerHeight))</script>\
+                 <div style='height:3000px'>text</div>",
+            ),
+        ),
+        _ => respond("404 Not Found", "", ""),
+    });
+    let mut b = Browser::open(&format!("http://127.0.0.1:{port}/"));
+    b.title("Restore");
+    for maximized in [false, true] {
+        b.host().window.set_maximized(maximized);
+        settle(&mut b);
+        settle(&mut b);
+        let before = b.js("innerWidth+'x'+innerHeight");
+        let size = b.host().context.size();
+        b.run("sizes.length=0");
+        b.host().window.set_minimized(true);
+        b.wait("minimize", |h| h.window.is_minimized() == Some(true));
+        let start = Instant::now();
+        b.wait("minimized", |_| {
+            start.elapsed() > Duration::from_millis(1500)
+        });
+        println!("minimized as {:?}", b.host().window.inner_size());
+        b.host().window.set_minimized(false);
+        b.wait("restore", |h| !h.suspended && h.context.size() == size);
+        settle(&mut b);
+        settle(&mut b);
+        assert_eq!(b.js("innerWidth+'x'+innerHeight"), before);
+        assert_eq!(b.js("sizes.join()"), "", "maximized {maximized}");
+        println!("restored {before}");
+    }
 }

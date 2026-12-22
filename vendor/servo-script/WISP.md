@@ -46,3 +46,11 @@ Remove this override when upstream has these three fixes and can replay a video 
 - htmlmediaelement.rs: `waiting` was fired in the wrong case, and a second update of the state paused a
   video that was playing.
 - dom/svg/svgsvgelement.rs: a copy made by `cloneNode` had lost its `viewBox` ratio and was cut off.
+
+## Playback and icons
+
+- dom/svg/svgsvgelement.rs, window/window.rs: the serialized copy of an SVG holds the computed colors and is
+  made again when they change. `wisp-svg-style` tells src/engine/svg_color.js.
+- event_loop/script_thread.rs: an earlier rendering update replaces a later one that is already scheduled, and
+  a page that waits for the renderer goes on after 17 ms without it.
+- media_elements/media_frame_renderer.rs: a hidden page keeps the last picture and sends it on return.

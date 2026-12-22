@@ -67,3 +67,5 @@ keep upstream behavior, and descendants are never masked.
 - fragment_tree/box_fragment.rs: a text field aligns by its text instead of its lower edge.
 - Lists (`select multiple`) and date fields still have no interface of their own, and a legend
   stands below the border of its fieldset.
+- traversal.rs names an inline SVG to script when the style of its root or of a child changed, so that its
+  serialized copy gets the new colors.

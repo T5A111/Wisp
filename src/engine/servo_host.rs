@@ -75,6 +75,9 @@ pub struct ServoHost {
     #[cfg(test)]
     direct_copy: bool,
     native: Option<super::drm_host::DrmHost>,
+    /// Native views of other tabs that go on playing, by tab.
+    resting: Vec<(u64, super::drm_host::DrmHost)>,
+    fine_timers: bool,
     mount_token: u64,
     secondary: Option<Secondary>,
     capture_side: bool,
@@ -125,6 +128,9 @@ pub struct ServoHost {
     pump_stats: std::cell::Cell<LoopStats>,
     #[cfg(test)]
     draw_stats: std::cell::Cell<LoopStats>,
+    /// When the page itself was painted, to find pictures that came late.
+    #[cfg(test)]
+    paint_times: Vec<Instant>,
     servo: Servo,
     // Keep exclusive ownership until Servo finishes flushing this profile.
     _profile_lock: Option<std::fs::File>,
@@ -412,6 +418,8 @@ impl ServoHost {
         {
             site_content.add_script(Rc::new(script.into()));
         }
+        #[cfg(windows)]
+        site_content.add_script(Rc::new(super::router::script().into()));
         if enabled("visibility") {
             site_content.add_script(Rc::new(include_str!("visibility.js").into()));
         }
@@ -477,6 +485,8 @@ impl ServoHost {
         window.request_redraw();
         Ok(Self {
             native: None,
+            resting: Vec::new(),
+            fine_timers: false,
             mount_token: 0,
             #[cfg(test)]
             gpu_probe: None,
@@ -529,6 +539,8 @@ impl ServoHost {
             pump_stats: Default::default(),
             #[cfg(test)]
             draw_stats: Default::default(),
+            #[cfg(test)]
+            paint_times: Vec::new(),
             servo,
             _profile_lock: profile_lock,
             context,
@@ -691,8 +703,10 @@ impl ServoHost {
         };
         #[cfg(not(windows))]
         let login_due: Option<Instant> = None;
-        let copy_due = copy_due.into_iter().chain(login_due).min();
+        let rest_due = self.keep_resting();
+        let copy_due = copy_due.into_iter().chain(login_due).chain(rest_due).min();
         if self.suspended {
+            self.set_fine_timers(false);
             self.animation_due = None;
             return copy_due.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         }
@@ -711,6 +725,7 @@ impl ServoHost {
         let active =
             (!self.tabs.current().native() && !self.tabs.current().home && self.view.animating())
                 || self.secondary.as_ref().is_some_and(|s| s.view.animating());
+        self.set_fine_timers(active || keep);
         if active {
             const GAP: std::time::Duration = std::time::Duration::from_millis(50);
             if *self.animation_due.get_or_insert(now + GAP) <= now {
@@ -745,6 +760,34 @@ impl ServoHost {
             .chain(copy_due)
             .min()
             .map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+    }
+
+    fn set_fine_timers(&mut self, on: bool) {
+        if std::mem::replace(&mut self.fine_timers, on) != on {
+            super::film::fine_timers(on);
+        }
+    }
+
+    /// Leave the native view of the current tab. Music goes on.
+    fn rest_native(&mut self) {
+        if let Some(mut host) = self.native.take()
+            && host.playing()
+        {
+            host.sync(self.viewport, false);
+            host.quiet = None;
+            self.resting.push((self.tabs.active, host));
+        }
+    }
+    /// Close native views whose tab is gone or that have been silent for long.
+    fn keep_resting(&mut self) -> Option<Instant> {
+        const QUIET: std::time::Duration = std::time::Duration::from_secs(300);
+        let tabs = &self.tabs;
+        self.resting.retain(|(id, host)| {
+            tabs.items.iter().any(|t| t.id == *id && t.native())
+                && host.quiet.is_none_or(|since| since.elapsed() < QUIET)
+        });
+        let quiet = self.resting.iter().filter_map(|(_, host)| host.quiet);
+        quiet.min().map(|since| since + QUIET)
     }
 
     fn sync_viewport(&mut self) {
@@ -907,6 +950,8 @@ impl ServoHost {
     }
     fn route(&mut self, url: Url) {
         self.delegate.prompts.borrow_mut().forget(self.view.id());
+        let active = self.tabs.active;
+        self.resting.retain(|(id, _)| *id != active);
         self.native = None;
         self.chrome.blur();
         if self.tabs.drm.get() && super::router::eligible(&url) {
@@ -914,6 +959,10 @@ impl ServoHost {
             self.delegate.ime.set(None);
             let i = self.tabs.index(self.tabs.active);
             self.tabs.items[i].enter_native(url);
+            // After a redirect Servo already shows the page, which must not go on unseen.
+            if self.view.url().is_some_and(|u| super::router::eligible(&u)) {
+                self.view.load(Url::parse("about:blank").unwrap());
+            }
             self.sync_native();
         } else {
             self.tabs.navigate(url);
@@ -934,6 +983,14 @@ impl ServoHost {
         if !self.tabs.drm.get() {
             self.route(self.tabs.current().url.clone());
             return;
+        }
+        if self.native.is_none()
+            && let Some(i) = self
+                .resting
+                .iter()
+                .position(|(id, _)| *id == self.tabs.active)
+        {
+            self.native = Some(self.resting.remove(i).1);
         }
         if self.native.is_none() {
             self.mount_token = self.mount_token.wrapping_add(1);
@@ -978,11 +1035,55 @@ impl ServoHost {
             Event::Native(token, url)
                 if self.native.as_ref().is_some_and(|host| host.token == token) =>
             {
-                if super::router::eligible(&url) && self.tabs.drm.get() {
+                if super::router::stays(&url) && self.tabs.drm.get() {
                     let i = self.tabs.index(self.tabs.active);
                     self.tabs.items[i].enter_native(url);
                 } else {
                     self.route(url);
+                }
+            }
+            Event::Native(token, url) => {
+                if super::router::stays(&url)
+                    && let Some((id, _)) = self.resting.iter().find(|(_, h)| h.token == token)
+                    && let Some(tab) = self.tabs.items.iter_mut().find(|t| t.id == *id)
+                {
+                    tab.enter_native(url);
+                }
+            }
+            Event::NativeOpen(token, url) => {
+                match self.native.as_ref().filter(|host| host.token == token) {
+                    Some(host) if super::router::stays(&url) => host.load(&url),
+                    Some(_) => {
+                        self.open_tab(url, false);
+                    }
+                    None => return false,
+                }
+            }
+            Event::NativeSound(token, on) => {
+                if let Some((_, host)) = self.resting.iter_mut().find(|(_, h)| h.token == token) {
+                    host.quiet = (!on).then(Instant::now);
+                }
+                return false;
+            }
+            Event::Protected(id) => {
+                if self.view.id() != id
+                    || self.tabs.current().native()
+                    || !self.tabs.drm.get()
+                    || crate::browser::private::on()
+                {
+                    return false;
+                }
+                let site = self
+                    .view
+                    .url()
+                    .filter(|url| url.scheme() == "https" && url.port().is_none());
+                let Some(site) = site.as_ref().and_then(crate::browser::permissions::origin) else {
+                    return false;
+                };
+                let feature = crate::browser::permissions::Feature::Protected;
+                if self.tabs.permissions.get(&site, feature).is_none() {
+                    let kind = super::prompts::Kind::Protected;
+                    self.delegate.prompts.borrow_mut().push(id, site, kind);
                 }
             }
             Event::NativeFullscreen(token, on)
@@ -1074,6 +1175,13 @@ impl ServoHost {
             Event::Submitted(id, login) => {
                 if self.view.id() == id {
                     self.logins.submitted(&self.view, login);
+                }
+                return false;
+            }
+            #[cfg(windows)]
+            Event::Named(id, user) => {
+                if self.view.id() == id {
+                    self.logins.named(&self.view, user);
                 }
                 return false;
             }
@@ -1223,16 +1331,6 @@ impl ServoHost {
                     return self.action(Action::Select(self.tabs.items[i].id));
                 }
             }
-            Event::Playing(id) => {
-                // A tab may have returned to the foreground since the callback.
-                if let Some(i) = self.tabs.find(id)
-                    && self.tabs.items[i].id != self.tabs.active
-                    && let Some(view) = self.tabs.items[i].live()
-                {
-                    crate::browser::media_policy::background(view);
-                }
-                return false;
-            }
             Event::Idle(id, g) => {
                 self.tabs
                     .idle(id, g, self.delegate.ime.get().map(|(owner, _, _)| owner));
@@ -1292,7 +1390,7 @@ impl ServoHost {
     }
     fn activate(&mut self, id: u64) {
         if id != self.tabs.active {
-            self.native = None;
+            self.rest_native();
             self.delegate.prompts.borrow_mut().leave(self.view.id());
         }
         self.end_pane();
@@ -1437,6 +1535,13 @@ impl ServoHost {
                         .permissions
                         .set(&self.tabs.db, &site, feature, Some(allow));
                     self.sync_grants();
+                    if allow
+                        && feature == crate::browser::permissions::Feature::Protected
+                        && let Some(url) = self.view.url()
+                        && super::router::eligible(&url)
+                    {
+                        self.route(url);
+                    }
                 }
             }
             #[cfg(windows)]
@@ -1856,6 +1961,7 @@ impl ServoHost {
             #[cfg(test)]
             {
                 self.page_paints += 1;
+                self.paint_times.push(Instant::now());
             }
             self.view.paint();
         }
@@ -1984,7 +2090,9 @@ impl ServoHost {
     fn resize(&mut self, size: PhysicalSize<u32>) {
         self.drawable = size.width != 0 && size.height != 0;
         self.update_visibility();
-        if self.drawable {
+        // A minimized window can report the size of its former title bar. Laying the
+        // page out for that would show when the window comes back.
+        if self.drawable && self.window.is_minimized() != Some(true) {
             self.context.resize(size);
             self.sync_viewport();
             self.window.request_redraw();

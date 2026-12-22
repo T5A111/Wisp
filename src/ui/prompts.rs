@@ -54,6 +54,7 @@ pub(super) fn show(
             134. + (lines as f32 * 19.).clamp(19., 110.) + if field { 44. } else { 0. }
         }
         Kind::Permission { .. } => 154.,
+        Kind::Protected => 184.,
         #[cfg(windows)]
         Kind::Save { .. } => 208.,
         _ => 274.,
@@ -135,7 +136,7 @@ pub(super) fn show(
                 Feature::Location => ("想要知道你的位置", "允許"),
                 Feature::Notifications => ("想要顯示通知", "允許"),
                 Feature::Clipboard => ("想要讀取你複製的內容", "貼上"),
-                Feature::Passwords => unreachable!("asked by Wisp"),
+                Feature::Passwords | Feature::Protected => unreachable!("asked by Wisp"),
             };
             body.label(question);
             body.add_space(14.);
@@ -163,6 +164,30 @@ pub(super) fn show(
                         reply = Some(Reply::Cancel);
                     }
                 });
+            });
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                reply = Some(Reply::Cancel);
+            }
+            return reply.map(Action::Answer);
+        }
+        Kind::Protected => {
+            body.heading("這個網站的影音受到保護");
+            body.add_space(6.);
+            body.add(egui::Label::new(&prompt.source).truncate())
+                .on_hover_text(&prompt.source);
+            body.add_space(8.);
+            body.label("需要用 Windows 內建的元件開啟才能播放，之後可能要重新登入一次。");
+            body.add_space(12.);
+            body.horizontal(|ui| {
+                if ui.button("用內建元件開啟").clicked() {
+                    reply = Some(Reply::Accept);
+                }
+                if ui.button("這次不要").clicked() {
+                    reply = Some(Reply::Cancel);
+                }
+                if ui.button("這個網站永不詢問").clicked() {
+                    reply = Some(Reply::Block);
+                }
             });
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 reply = Some(Reply::Cancel);

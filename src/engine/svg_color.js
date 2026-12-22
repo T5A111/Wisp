@@ -2,7 +2,6 @@
 // that otherwise depend on the surrounding HTML document.
 (() => {
     if (document.contentType !== 'text/html') return;
-    const paint = '[fill="currentColor" i],[stroke="currentColor" i]';
     const inlineMask = '[style*="mask-image" i]';
     const shapes = 'svg,g,path,rect,circle,ellipse,line,polyline,polygon,stop,use';
     const effects = 'clipPath,mask,linearGradient,radialGradient';
@@ -92,7 +91,6 @@
         image.src = match[2];
     }
     const pending = new Set();
-    const owned = new WeakMap();
     const mirrors = new WeakMap();
     const repaints = new WeakSet();
     const defaults = {
@@ -141,6 +139,7 @@
         let parentStyle;
         const previous = mirrors.get(node);
         const stop = node.localName === 'stop';
+        const root = node.localName === 'svg' && !node.parentElement?.closest?.('svg');
         for (const key of properties) {
             if (stop !== key.startsWith('stop-')) continue;
             // The root's opacity is applied by WebRender. Avoid baking it
@@ -158,7 +157,8 @@
             if (variable) {
                 next = resolve(original.trim(),style,key,node) ?? original;
             } else {
-                if (key === 'mask' || key === 'clip-path') continue;
+                // The engine copies the root's own values when it serializes it.
+                if (key === 'mask' || key === 'clip-path' || root) continue;
                 const value = style.getPropertyValue(key);
                 if (value && value !== defaults[key] && !/url\(/i.test(value)) {
                     // Let SVG inherit from its own parent. Copying a computed
@@ -215,21 +215,10 @@
             if (!node.isConnected) continue;
             if (repaints.delete(node)) markRoot(node,dirty);
             mirror(node,writes,styleFor);
-            if (node.localName !== 'svg') continue;
-            const svg = node;
-            if (!svg.matches(paint) && !svg.querySelector(paint)) continue;
-            const before = svg.getAttribute('color');
-            if (before !== null && owned.get(svg) !== before) continue;
-            const color = styleFor(svg).color;
-            if (before === null && color === 'rgb(0, 0, 0)') continue;
-            if (color && color !== before) writes.push([svg,'color',color,null]);
         }
         for (const [node,key,value,original] of writes) {
-            if (key === 'color') owned.set(node,value);
-            else {
-                if (!mirrors.has(node)) mirrors.set(node,new Map());
-                mirrors.get(node).set(key,{value,original});
-            }
+            if (!mirrors.has(node)) mirrors.set(node,new Map());
+            mirrors.get(node).set(key,{value,original});
             if (value === null) node.removeAttribute(key);
             else node.setAttribute(key,value);
             markRoot(node,dirty);
@@ -274,7 +263,6 @@
             }
         }
         pending.add(node);
-        if (node.matches(paint) && node.ownerSVGElement) pending.add(node.ownerSVGElement);
     }
     function scan(root, reset = false) {
         collect(root,reset);
@@ -356,6 +344,13 @@
         refreshAll = true;
         schedule();
     }
+    // The engine names an SVG whose colors changed for whatever reason, such as
+    // an attribute of a distant ancestor. Paths may have to follow.
+    function restyled(event) {
+        if (document.hidden || event.target.namespaceURI !== 'http://www.w3.org/2000/svg') return;
+        queueScan(event.target,true);
+        schedule();
+    }
     const theme = matchMedia('(prefers-color-scheme: dark)');
     // Limit class tracking to the usual theme roots, not every animated element.
     const themeChanges = new MutationObserver(refresh);
@@ -365,6 +360,7 @@
             if (root) themeChanges.observe(root,{attributeFilter:['class','data-theme','data-color-mode']});
         }
         document.addEventListener('visibilitychange',refresh);
+        document.addEventListener('wisp-svg-style',restyled,true);
         theme.addEventListener('change',refresh);
         refresh();
     }
@@ -374,6 +370,7 @@
         generation++;
         document.removeEventListener('DOMContentLoaded',start);
         document.removeEventListener('visibilitychange',refresh);
+        document.removeEventListener('wisp-svg-style',restyled,true);
         theme.removeEventListener('change',refresh);
         changes.disconnect();
         effectChanges.disconnect();

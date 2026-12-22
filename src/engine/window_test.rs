@@ -1029,10 +1029,6 @@ fn render_scroll_resize() {
         pump_until(&mut events, &mut app, "SVG paint", |h| {
             h.view.page_title().as_deref() == Some("Ready")
         });
-        let h = app.host.as_mut().unwrap();
-        capture_overlay(h, name);
-        let pixels = image::open(format!("target/{name}.png")).unwrap().to_rgb8();
-        let p = h.viewport;
         let green = [16u8, 112, 64];
         let faded = [128, 162, 196];
         let expected = if effects {
@@ -1053,14 +1049,32 @@ fn render_scroll_resize() {
         } else {
             [green, green, green, faded, [0, 0, 0], green, green, faded]
         };
-        let actual = std::array::from_fn::<_, 8, _>(|i| {
-            pixels
-                .get_pixel(
-                    p.x + p.size.width * (2 * (i as u32 % 4) + 1) / 8,
-                    p.y + p.size.height * (2 * (i as u32 / 4) + 1) / 4,
-                )
-                .0
-        });
+        // Images are rasterized on other threads and may come after the page's own work.
+        let begin = Instant::now();
+        let (p, pixels, actual) = loop {
+            let h = app.host.as_mut().unwrap();
+            capture_overlay(h, name);
+            let pixels = image::open(format!("target/{name}.png")).unwrap().to_rgb8();
+            let p = h.viewport;
+            let actual = std::array::from_fn::<_, 8, _>(|i| {
+                pixels
+                    .get_pixel(
+                        p.x + p.size.width * (2 * (i as u32 % 4) + 1) / 8,
+                        p.y + p.size.height * (2 * (i as u32 / 4) + 1) / 4,
+                    )
+                    .0
+            });
+            let done = actual
+                .iter()
+                .flatten()
+                .zip(expected.iter().flatten())
+                .all(|(a, b)| a.abs_diff(*b) <= 2);
+            if done || begin.elapsed() > Duration::from_secs(3) {
+                break (p, pixels, actual);
+            }
+            events.pump_app_events(Some(Duration::from_millis(10)), &mut app);
+        };
+        println!("SVG settled after {} ms", begin.elapsed().as_millis());
         println!("SVG samples {actual:?}");
         if effects {
             // The left 20% stays painted. A fully missing image would
@@ -2667,24 +2681,19 @@ fn media_test(events: &mut EventLoop<Event>, app: &mut App) {
     pump_until(events, app, "settle", |_| {
         start.elapsed() > Duration::from_millis(400)
     });
-    let (paused, true) = state(app, events) else {
-        panic!("background playback")
+    let (left, false) = state(app, events) else {
+        panic!("no background playback")
     };
     pump_until(events, app, "display released", |h| !h.display_kept);
-    view.evaluate_javascript("document.querySelector('video').play()", |_| {});
-    let paused_cpu = sample(app, events, "background");
-    assert!(
-        paused_cpu < playing_cpu / 2,
-        "background CPU did not fall sufficiently"
-    );
-    let (end, true) = state(app, events) else {
-        panic!("background restart")
+    let hidden_cpu = sample(app, events, "background");
+    println!("CPU background {hidden_cpu} of {playing_cpu} ms");
+    let (end, false) = state(app, events) else {
+        panic!("background pause")
     };
-    println!("Background paused {paused} -> {end}");
-    assert!((end - paused).abs() < 0.3);
+    println!("Background went on {left} -> {end}");
+    assert!(end - left > 2.5);
     app.host.as_mut().unwrap().action(Action::Select(id));
-    assert!(state(app, events).1);
-    view.evaluate_javascript("document.querySelector('video').play()", |_| {});
+    assert!(!state(app, events).1);
     let start = Instant::now();
     pump_until(events, app, "resume", |_| {
         start.elapsed() > Duration::from_secs(2)

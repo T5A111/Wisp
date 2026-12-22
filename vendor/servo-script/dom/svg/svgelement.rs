@@ -122,7 +122,8 @@ impl VirtualMethods for SVGElement {
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         matches!(
             attr.local_name(),
-            &local_name!("fill") |
+            &local_name!("color") |
+                &local_name!("fill") |
                 &local_name!("fill-opacity") |
                 &local_name!("fill-rule") |
                 &local_name!("stroke") |
@@ -327,6 +328,12 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             Default::default(),
         );
 
+        self.parse_svg_attribute(
+            &parser_context,
+            "color",
+            longhands::color::parse_declared,
+            push,
+        );
         self.parse_svg_attribute(
             &parser_context,
             "fill",

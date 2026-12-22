@@ -200,6 +200,10 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         dangerous_style_element.unset_dirty_descendants();
     };
 
+    if !element_damage.is_empty() {
+        queue_svg_with_changed_style(layout_context, node, is_display_none);
+    }
+
     if is_display_none {
         node.unset_all_boxes();
         return element_damage | damage_from_parent;
@@ -228,6 +232,26 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
     // and propagate resulting damage to ancestors.
     damage_set.apply_damage(layout_context, layout_roots)
+}
+
+/// Wisp: An inline SVG is drawn from a serialized copy, which holds the colors it had
+/// at that time. Script compares them again when the style of the root or of one of
+/// its children changed. Deeper descendants are not styled.
+#[expect(unsafe_code)]
+fn queue_svg_with_changed_style(
+    layout_context: &LayoutContext,
+    node: ServoLayoutNode<'_>,
+    is_display_none: bool,
+) {
+    let parent = unsafe { node.dangerous_flat_tree_parent() };
+    let root = match parent.filter(|parent| parent.svg_data().is_some()) {
+        Some(parent) => parent,
+        None if !is_display_none && node.svg_data().is_some() => node,
+        None => return,
+    };
+    layout_context
+        .image_resolver
+        .queue_svg_element_for_serialization(root);
 }
 
 enum BoxDamageAction<'a> {

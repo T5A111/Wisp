@@ -33,10 +33,21 @@ struct Attempt {
     look: Option<Instant>,
 }
 
+/// A name from a page that asks for the password on the next one.
+struct Name {
+    view: WebViewId,
+    site: Site,
+    user: String,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub struct Logins {
     /// The page whose password field had focus.
     pub typing: Option<WebViewId>,
+    /// The page where another field had focus, which may be the name.
+    naming: Option<WebViewId>,
+    name: Option<Name>,
     /// The page that can be filled, and the saved name.
     pub offer: Option<(WebViewId, String)>,
     attempt: Option<Attempt>,
@@ -59,6 +70,8 @@ impl Logins {
         let id = view.id();
         if secret {
             self.typing = Some(id);
+        } else {
+            self.naming = Some(id);
         }
         if self.offer.as_ref().is_some_and(|(owner, _)| *owner == id) {
             return;
@@ -73,7 +86,8 @@ impl Logins {
     }
     /// Read the form just before the input that may submit it.
     pub fn submitting(&self, view: &WebView, proxy: EventLoopProxy<Event>) {
-        if self.typing != Some(view.id()) || crate::browser::private::on() {
+        let id = Some(view.id());
+        if self.typing != id && self.naming != id || crate::browser::private::on() {
             return;
         }
         let Some(site) = site(view) else {
@@ -81,18 +95,46 @@ impl Logins {
         };
         let id = view.id();
         view.evaluate_javascript(call("read", &site), move |result| {
-            if let Ok(JSValue::Array(parts)) = result
-                && let Ok([JSValue::String(user), JSValue::String(password)]) =
-                    <[JSValue; 2]>::try_from(parts)
-            {
-                let password = Secret::new(password);
-                let _ = proxy.send_event(Event::Submitted(id, Login { user, password }));
+            let Ok(JSValue::Array(parts)) = result else {
+                return;
+            };
+            let mut parts = parts.into_iter();
+            match (parts.next(), parts.next()) {
+                (Some(JSValue::String(user)), Some(JSValue::String(password))) => {
+                    let password = Secret::new(password);
+                    let _ = proxy.send_event(Event::Submitted(id, Login { user, password }));
+                }
+                (Some(JSValue::String(user)), None) => {
+                    let _ = proxy.send_event(Event::Named(id, user));
+                }
+                _ => {}
             }
         });
     }
-    pub fn submitted(&mut self, view: &WebView, login: Login) {
+    pub fn named(&mut self, view: &WebView, user: String) {
+        self.name = site(view).map(|site| Name {
+            view: view.id(),
+            site,
+            user,
+            at: Instant::now(),
+        });
+    }
+    pub fn submitted(&mut self, view: &WebView, mut login: Login) {
         let now = Instant::now();
         self.attempt = None;
+        let same = |a: &Site, b: &Site| {
+            use crate::browser::site_registry::site;
+            site(a.label()) == site(b.label())
+        };
+        if login.user.trim().is_empty()
+            && let Some(site) = site(view)
+            && let Some(name) = &self.name
+            && name.view == view.id()
+            && name.at.elapsed() < LIFETIME * 5
+            && same(&name.site, &site)
+        {
+            login.user.clone_from(&name.user);
+        }
         if !login.password.is_empty()
             && let Some(site) = site(view)
         {
@@ -127,10 +169,14 @@ impl Logins {
         let Some(attempt) = &mut self.attempt else {
             return (None, None);
         };
-        if attempt.look.take_if(|look| *look <= now).is_some() {
-            return (Some(attempt.at + LIFETIME), Some(attempt.view));
+        // Slow sites replace the form late, so look again after longer and longer waits.
+        let due = attempt.look.is_some_and(|look| look <= now);
+        if due {
+            attempt.look = Some(now + (now - attempt.at));
         }
-        (attempt.look.or(Some(attempt.at + LIFETIME)), None)
+        let end = attempt.at + LIFETIME;
+        let next = attempt.look.map_or(end, |look| look.min(end));
+        (Some(next), due.then_some(attempt.view))
     }
     pub fn signed_in(&mut self, id: WebViewId) -> Option<(Site, Login, bool)> {
         let Attempt { site, login, .. } = self.attempt.take_if(|a| a.view == id)?;
@@ -161,6 +207,7 @@ impl Logins {
     }
     pub fn started(&mut self, id: WebViewId) {
         self.typing.take_if(|owner| *owner == id);
+        self.naming.take_if(|owner| *owner == id);
         self.offer.take_if(|(owner, _)| *owner == id);
     }
 }

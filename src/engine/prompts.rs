@@ -49,6 +49,8 @@ pub enum Kind {
         user: String,
         password: Secret,
     },
+    /// Offer the media component of Windows to a site that needs it.
+    Protected,
     #[cfg(windows)]
     Save {
         site: crate::browser::credentials::Site,
@@ -162,6 +164,13 @@ impl Prompts {
                 password,
             } if accept => request.authenticate(user, password.to_string()),
             Kind::Auth { .. } => {}
+            Kind::Protected => {
+                return matches!(reply, Reply::Accept | Reply::Block).then_some((
+                    prompt.source,
+                    Feature::Protected,
+                    accept,
+                ));
+            }
             #[cfg(windows)]
             Kind::Save {
                 site,
@@ -190,8 +199,9 @@ impl Prompts {
             .retain(|p| p.view != view || !matches!(p.kind, Kind::Select { .. }));
     }
     pub fn new_document(&mut self, view: WebViewId) {
-        self.queue
-            .retain(|p| p.view != view || !matches!(p.kind, Kind::Permission { .. }));
+        self.queue.retain(|p| {
+            p.view != view || !matches!(p.kind, Kind::Permission { .. } | Kind::Protected)
+        });
         self.dialogs.remove(&view);
     }
     pub fn forget(&mut self, view: WebViewId) {

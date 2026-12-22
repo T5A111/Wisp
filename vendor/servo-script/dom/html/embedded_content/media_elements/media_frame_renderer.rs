@@ -84,6 +84,11 @@ pub(crate) struct MediaFrameRenderer {
     poster_frame: Option<MediaFrame>,
     /// Wisp: Pictures shown since the player started.
     shown: u32,
+    /// Wisp: Nobody sees the page. Every picture sent to the renderer would make a new frame
+    /// that is never painted and never freed.
+    hidden: bool,
+    /// Wisp: The current picture came while hidden and was not sent.
+    waiting: bool,
 }
 
 impl MediaFrameRenderer {
@@ -104,7 +109,24 @@ impl MediaFrameRenderer {
             current_frame_holder: None,
             poster_frame: None,
             shown: 0,
+            hidden: false,
+            waiting: false,
         }
+    }
+
+    /// Wisp: Keep only the last picture while the page is hidden, and show it on return.
+    pub(crate) fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+        if hidden || !std::mem::take(&mut self.waiting) {
+            return;
+        }
+        let (Some(current), Some(holder)) = (&self.current_frame, &self.current_frame_holder)
+        else {
+            return;
+        };
+        let update = picture_update(current.image_key, &holder.1);
+        self.paint_api
+            .update_images(self.webview_id.into(), smallvec::smallvec![update]);
     }
 
     pub(crate) fn current_frame(&self) -> Option<MediaFrame> {
@@ -183,6 +205,7 @@ impl MediaFrameRenderer {
     pub(crate) fn reset(&mut self) {
         self.player_id = None;
         self.shown = 0;
+        self.waiting = false;
 
         if let Some(glplayer_id) = self.glplayer_id.write().unwrap().take() {
             self.player_context
@@ -223,6 +246,20 @@ impl MediaFrameRenderer {
     }
 }
 
+fn picture_update(image_key: ImageKey, frame: &VideoFrame) -> ImageUpdate {
+    ImageUpdate::UpdateImage(
+        image_key,
+        ImageDescriptor::new(
+            frame.get_width(),
+            frame.get_height(),
+            ImageFormat::BGRA8,
+            ImageDescriptorFlags::empty(),
+        ),
+        SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(frame.get_data())),
+        None,
+    )
+}
+
 impl Drop for MediaFrameRenderer {
     fn drop(&mut self) {
         self.reset();
@@ -259,14 +296,10 @@ impl VideoFrameRenderer for MediaFrameRenderer {
                     current_frame.height == frame.get_height() =>
             {
                 if !frame.is_gl_texture() {
-                    updates.push(ImageUpdate::UpdateImage(
-                        current_frame.image_key,
-                        descriptor,
-                        SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(
-                            frame.get_data(),
-                        )),
-                        None,
-                    ));
+                    self.waiting = self.hidden;
+                    if !self.hidden {
+                        updates.push(picture_update(current_frame.image_key, &frame));
+                    }
                 }
 
                 self.current_frame_holder
@@ -278,6 +311,7 @@ impl VideoFrameRenderer for MediaFrameRenderer {
                 }
             },
             Some(current_frame) => {
+                self.waiting = false;
                 self.old_frame = Some(current_frame.image_key);
 
                 let Some(new_image_key) =
@@ -373,7 +407,9 @@ impl VideoFrameRenderer for MediaFrameRenderer {
                 ));
             },
         }
-        self.paint_api
-            .update_images(self.webview_id.into(), updates);
+        if !updates.is_empty() {
+            self.paint_api
+                .update_images(self.webview_id.into(), updates);
+        }
     }
 }
