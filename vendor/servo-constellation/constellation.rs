@@ -947,6 +947,11 @@ where
         parent_pipeline_id: Option<PipelineId>,
         registered_domain_name: &Option<Host>,
     ) -> Option<Rc<EventLoop>> {
+        // The event loop of the site is the one that just ended.
+        if load_data.crash.is_some() {
+            return None;
+        }
+
         // Never reuse an existing EventLoop when requesting a sandboxed origin.
         if load_data
             .creation_sandboxing_flag_set
@@ -3453,7 +3458,8 @@ where
                     .map(|backtrace| format!("{reason}\n{backtrace}"))
                     .unwrap_or_else(|| reason.clone()),
             ),
-            creation_sandboxing_flag_set: SandboxingFlagSet::all(),
+            // Not a sandbox of its own: the page loaded from here would keep it, and run no
+            // scripts. The crash page is ours, and shows the reason as plain text.
             ..old_load_data.clone()
         };
 

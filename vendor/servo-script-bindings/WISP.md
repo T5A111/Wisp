@@ -11,3 +11,5 @@ New interfaces, implemented in [servo-script](../servo-script/WISP.md):
 `codegen/Bindings.conf` lists their methods that need a context. Remove this override when upstream has these interfaces.
 
 webidls/Selection.webidl has `modify`, which editors of web pages use. See vendor/servo-script/WISP.md.
+
+settings_stack.rs: a panic that waits below the script engine goes on when the outermost script ends. See "Pages that crash" in vendor/servo-script/WISP.md.

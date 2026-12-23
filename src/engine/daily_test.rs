@@ -495,3 +495,46 @@ fn paused_download() {
     };
     assert!(std::fs::read(path).unwrap() == content);
 }
+
+#[test]
+#[ignore = "requires a Windows desktop: a page that stops working"]
+fn crashed_page() {
+    // SAFETY: Set before other threads start.
+    unsafe { std::env::set_var("WISP_TEST_PANIC", "1") };
+    let port = serve(|_, _| page("Fragile", "<script>ran=1</script>"));
+    let mut b = Browser::open(&format!("http://localhost:{port}/"));
+    b.title("Fragile");
+    let first = b.host().tabs.active;
+    let other = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    b.host().open_tab(other, true);
+    b.title("Fragile");
+    let second = b.host().tabs.active;
+    b.host().action(Action::Select(first));
+    // From the page itself, from a timer and from an answer to the browser.
+    for script in [
+        "document.title='wisp-test-panic'",
+        "setTimeout(()=>{document.title='wisp-test-panic'})",
+        "Promise.resolve().then(()=>{document.title='wisp-test-panic'})",
+    ] {
+        b.title("Fragile");
+        let begin = Instant::now();
+        b.run(script);
+        b.title("網頁停止運作");
+        assert!(begin.elapsed() < Duration::from_secs(2), "{script}");
+        b.wait("the picture", |_| begin.elapsed() > Duration::from_millis(800));
+        capture_overlay(b.host(), "crashed-page");
+        b.run("window.$=id=>document.getElementById(id)");
+        b.click("again");
+        b.title("Fragile");
+        b.expect("window.ran", "1");
+    }
+    // The button of the browser.
+    b.run("document.title='wisp-test-panic'");
+    b.title("網頁停止運作");
+    b.host().action(Action::Reload);
+    b.title("Fragile");
+    b.expect("window.ran", "1");
+    // The page of another site has a thread of its own.
+    b.host().action(Action::Select(second));
+    b.expect("document.title", "Fragile");
+}

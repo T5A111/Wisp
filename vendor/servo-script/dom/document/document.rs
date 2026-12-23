@@ -6686,6 +6686,10 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://html.spec.whatwg.org/multipage/#document.title>
     fn SetTitle(&self, cx: &mut JSContext, title: DOMString) {
+        // Only tests set the variable: there is no other way to see what follows a panic.
+        if title == "wisp-test-panic" && std::env::var_os("WISP_TEST_PANIC").is_some() {
+            panic!("asked for by a test");
+        }
         let root = match self.GetDocumentElement() {
             Some(root) => root,
             None => return,

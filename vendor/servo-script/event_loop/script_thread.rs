@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::default::Default;
 use std::ops::ControlFlow;
 use std::option::Option;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::{Rc, Weak};
 use std::result::Result;
 use std::sync::{Arc, Mutex};
@@ -104,7 +105,7 @@ use servo_constellation_traits::{
     HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
 };
 use servo_constellation_traits::{
-    LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
+    LoadData, LogEntry, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
     ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
     ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
     WindowSizeType,
@@ -558,6 +559,7 @@ impl ScriptThreadFactory for ScriptThread {
                 PipelineNamespace::install(state.pipeline_namespace_id);
                 ScriptEventLoopId::install(state.id);
                 let memory_profiler_sender = state.memory_profiler_sender.clone();
+                let constellation = state.script_to_constellation_sender.clone();
                 let reporter_name = format!("script-reporter-{script_thread_id:?}");
                 let (script_thread, mut cx) = ScriptThread::new(
                     state,
@@ -576,12 +578,35 @@ impl ScriptThreadFactory for ScriptThread {
                 );
                 let mut failsafe = ScriptMemoryFailsafe::new(&script_thread);
 
-                memory_profiler_sender.run_with_memory_reporting(
-                    || script_thread.start(&mut cx),
-                    reporter_name,
-                    ScriptEventLoopSender::MainThread(script_thread.senders.self_sender.clone()),
-                    CommonScriptMsg::CollectReports,
-                );
+                let ended = catch_unwind(AssertUnwindSafe(|| {
+                    memory_profiler_sender.run_with_memory_reporting(
+                        || script_thread.start(&mut cx),
+                        reporter_name,
+                        ScriptEventLoopSender::MainThread(
+                            script_thread.senders.self_sender.clone(),
+                        ),
+                        CommonScriptMsg::CollectReports,
+                    )
+                }));
+                if let Err(panic) = ended {
+                    // Without this the constellation finds out when it next has something to
+                    // say to these pages, and they stay on the screen as if nothing happened.
+                    let reason = panic
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+                        .unwrap_or_default();
+                    let _ = constellation.send((
+                        servo_base::id::TEST_WEBVIEW_ID,
+                        servo_base::id::TEST_PIPELINE_ID,
+                        ScriptToConstellationMessage::LogEntry(
+                            Some(script_thread_id),
+                            None,
+                            LogEntry::Panic(reason, String::new()),
+                        ),
+                    ));
+                    resume_unwind(panic);
+                }
 
                 CONTEXTS.lock().unwrap().retain(|(id, _)| *id != script_thread_id);
 

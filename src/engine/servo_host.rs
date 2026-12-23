@@ -175,6 +175,8 @@ impl ServoHost {
                 .with_window_icon(icon(32).ok())
                 .with_taskbar_icon(icon(256).ok())
         };
+        #[cfg(test)]
+        let attrs = window_test::beside(events, attrs);
         let window = Rc::new(events.create_window(attrs)?);
         #[cfg(windows)]
         super::frame::fit(&window);
@@ -413,6 +415,8 @@ impl ServoHost {
             prefs
         };
         let mut opts = libservo::Opts::default();
+        // By default the program ends with the first page that fails, for automated tests.
+        opts.hard_fail = false;
         #[cfg(feature = "multiprocess")]
         {
             opts.multiprocess = true;

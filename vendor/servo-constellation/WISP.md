@@ -20,3 +20,6 @@ private pages stay in memory. Private windows set it before Servo starts.
 
 WISP_INTERRUPT_SCRIPT is called after a script thread got a message that closes or
 replaces a page. The function comes from servo-script, which this crate cannot name.
+
+A crash page gets a new event loop, since the one of its site is the one that ended. It is not sandboxed:
+the page that is loaded from it would inherit that and run no scripts.

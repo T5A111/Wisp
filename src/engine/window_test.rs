@@ -40,6 +40,24 @@ use winit::event_loop::EventLoop;
 use winit::platform::pump_events::EventLoopExtPumpEvents;
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
+/// Tests use another display than the main one, where the user works, if there is one.
+pub(super) fn beside(
+    events: &winit::event_loop::ActiveEventLoop,
+    attrs: winit::window::WindowAttributes,
+) -> winit::window::WindowAttributes {
+    let main = events.primary_monitor();
+    match events
+        .available_monitors()
+        .find(|m| Some(m) != main.as_ref())
+    {
+        Some(other) => {
+            let at = other.position();
+            attrs.with_position(winit::dpi::PhysicalPosition::new(at.x + 80, at.y + 60))
+        }
+        None => attrs,
+    }
+}
+
 #[path = "../../vendor/servo-media-gstreamer/input_blocks.rs"]
 mod input_blocks;
 

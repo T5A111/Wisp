@@ -6,6 +6,7 @@ use std::thread;
 
 use js::context::JSContext;
 use js::jsapi::{HideScriptedCaller, UnhideScriptedCaller};
+use js::panic::maybe_resume_unwind;
 use js::rust::Runtime;
 
 use crate::DomTypes;
@@ -57,6 +58,11 @@ where
         stack.is_empty()
     });
 
+    // A panic below the engine waits here. A script that failed because of it returned early.
+    if !thread::panicking() && stack_is_empty {
+        maybe_resume_unwind();
+    }
+
     // Step 5
     if !thread::panicking() && stack_is_empty {
         global.perform_a_microtask_checkpoint(cx.as_mut());
@@ -87,7 +93,7 @@ pub fn run_a_callback<D: DomTypes, R>(global: &D::GlobalScope, f: impl FnOnce() 
     });
     let result = f();
     // <https://html.spec.whatwg.org/multipage/#clean-up-after-running-a-callback>
-    settings_stack.with(|stack| {
+    let stack_is_empty = settings_stack.with(|stack| {
         // Step 4.
         let mut stack = stack.borrow_mut();
         let entry = stack.pop().unwrap();
@@ -102,10 +108,14 @@ pub fn run_a_callback<D: DomTypes, R>(global: &D::GlobalScope, f: impl FnOnce() 
             "Clean up after running a callback with {:p}",
             &*entry.global
         );
+        stack.is_empty()
     });
     unsafe {
         // Step 1-2.
         UnhideScriptedCaller(cx.as_ptr());
+    }
+    if !thread::panicking() && stack_is_empty {
+        maybe_resume_unwind();
     }
     result
 }

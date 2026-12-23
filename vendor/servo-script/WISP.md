@@ -105,6 +105,15 @@ dom/globalscope/globalscope.rs, dom/url/url.rs: a page or worker revokes its blo
 Before, the file manager kept their bytes for as long as the browser ran. A second URL for the same blob has
 a copy of its own, which now goes away when that URL is revoked.
 
+## Pages that crash
+
+event_loop/script_thread.rs: a script thread that ends with a panic tells the constellation, which shows
+the crash page. Before, the page stayed on the screen until something was sent to it. In
+dom/document/document.rs a title starts a panic if `WISP_TEST_PANIC` is set, for the test of this.
+vendor/servo-script-bindings/settings_stack.rs lets a panic from below the script engine go on when the
+outermost script ends, also if that script failed. A second one ended the whole program.
+vendor/servo-constellation gives the crash page a new event loop and no sandbox.
+
 ## Pages that never stop
 
 event_loop/script_thread.rs: messages of the constellation wait behind a running script, so a page with an
