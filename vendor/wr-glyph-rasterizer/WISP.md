@@ -14,3 +14,7 @@ for sizes with bitmap strikes. Glyphs without layers keep the coverage path, wit
 when the font has color tables.
 
 Version 1 `COLR` paint graphs, `SVG ` and bitmap color tables are not supported.
+
+src/rasterizer.rs, `request_glyphs`: a font may already be deleted while the last picture of its
+page is still shown. The assertion ended the whole browser. Now the glyphs stay pending and are not
+drawn.

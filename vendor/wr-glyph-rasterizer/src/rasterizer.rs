@@ -66,13 +66,15 @@ impl GlyphRasterizer {
     )
     where F: FnMut(&GlyphKey) -> bool
     {
-        assert!(self.has_font(font.font_key));
+        // A page that ends abruptly takes its fonts along while its last picture is still
+        // shown. Its glyphs stay pending, which draws nothing.
+        let known = self.has_font(font.font_key);
 
         let mut batch_size = 0;
 
         // select glyphs that have not been requested yet.
         for key in glyph_keys {
-            if !handle(key) {
+            if !handle(key) || !known {
                 continue;
             }
 

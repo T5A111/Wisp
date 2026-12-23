@@ -1,0 +1,39 @@
+[package]
+name = "servo-webgl"
+version = "0.9.0"
+authors = ["The Servo Project Developers"]
+license = "MPL-2.0"
+edition = "2024"
+publish = false
+rust-version = "1.88.0"
+repository = "https://github.com/servo/servo"
+description = "A component of the servo web-engine."
+
+[lib]
+name = "webgl"
+path = "lib.rs"
+
+[features]
+webgl_backtrace = ["servo-canvas-traits/webgl_backtrace"]
+webxr = ["dep:webxr", "dep:webxr-api"]
+
+[dependencies]
+bitflags = "2.11"
+byteorder = "1.5"
+crossbeam-channel = "0.5"
+euclid = "0.22"
+glow = "0.17.0"
+half = "2"
+itertools = "0.15"
+log = "0.4.32"
+num-traits = "0.2"
+parking_lot = { version = "0.12", features = ["serde"] }
+rustc-hash = "2.1.2"
+surfman = "0.14.0"
+webrender_api = "0.70"
+paint_api = { package = "servo-paint-api", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+pixels = { package = "servo-pixels", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-base = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-canvas-traits = { version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+webxr = { package = "servo-webxr", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", optional = true }
+webxr-api = { package = "servo-webxr-api", version = "=0.9.0", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", optional = true }

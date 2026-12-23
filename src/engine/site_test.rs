@@ -456,6 +456,11 @@ fn look(b: &mut Browser) -> Step {
             for key in keys.split(' ') {
                 stroke(b, key);
             }
+        } else if let Some(size) = line.strip_prefix("@size ") {
+            let (width, height) = size.split_once(' ').unwrap();
+            let size = LogicalSize::new(width.parse().unwrap(), height.parse::<u32>().unwrap());
+            let _ = b.host().window.request_inner_size(size);
+            pump(b, 700);
         } else if let Some(text) = line.strip_prefix("@ime ") {
             compose(b, text);
         } else if let Some((ms, script)) = line.split_once(' ') {

@@ -315,6 +315,7 @@ fn scroll(events: &mut EventLoop<Event>, app: &mut App, label: &str) {
 #[ignore = "Public page memory and pacing measurement"]
 fn footprint() {
     let sites = std::env::var("WISP_FP").unwrap_or_else(|_| "wiki,gamer,github".into());
+    super::login::end_with_program();
     let mut events = EventLoop::<Event>::with_user_event()
         .with_any_thread(true)
         .build()

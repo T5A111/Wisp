@@ -3,6 +3,8 @@ pub mod delegate;
 mod drm_host;
 pub mod files;
 pub mod film;
+#[cfg(windows)]
+mod frame;
 pub mod location;
 #[cfg(windows)]
 pub mod logins;

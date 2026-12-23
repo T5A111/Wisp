@@ -245,7 +245,10 @@ impl WebGLRenderingContext {
                 sender,
             ))
             .unwrap();
-        let result = receiver.recv().unwrap();
+        // The WebGL thread answers nothing if it fails.
+        let result = receiver
+            .recv()
+            .unwrap_or_else(|_| Err("WebGL initialization failed".into()));
         result.map(|ctx_data| {
             let max_combined_texture_image_units = ctx_data.limits.max_combined_texture_image_units;
             let max_vertex_attribs = ctx_data.limits.max_vertex_attribs as usize;
@@ -2551,7 +2554,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
                 };
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterString(param, sender));
-                receiver.recv().unwrap().to_jsval(cx, retval);
+                receiver.recv().unwrap_or_default().to_jsval(cx, retval);
                 return;
             },
             constants::SHADING_LANGUAGE_VERSION => {

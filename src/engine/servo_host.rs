@@ -175,6 +175,8 @@ impl ServoHost {
                 .with_taskbar_icon(icon(256).ok())
         };
         let window = Rc::new(events.create_window(attrs)?);
+        #[cfg(windows)]
+        super::frame::fit(&window);
         let size = window.inner_size();
         let context = Rc::new(
             WindowRenderingContext::new(
@@ -190,9 +192,17 @@ impl ServoHost {
         // The driver of NVIDIA runs OpenGL on a thread of its own. While it does, the
         // memory that it keeps for each other thread of the program, 73 KB, is not freed
         // when that thread ends, and every page has some. Messages that have to come in
-        // order stop that. There are none to come.
+        // order stop that. There are none to come. But then the thread with the window has to
+        // stay until the program ends, or the driver waits for itself. It is the main one,
+        // but not in tests, so they only do this if asked to.
         #[cfg(windows)]
-        if std::env::var_os("WISP_GL_THREAD").is_none() {
+        let in_order = if cfg!(test) {
+            std::env::var_os("WISP_TEST_GL_ORDER").is_some()
+        } else {
+            std::env::var_os("WISP_GL_THREAD").is_none()
+        };
+        #[cfg(windows)]
+        if in_order {
             use egui_glow::glow::*;
             let gl = context.glow_gl_api();
             // SAFETY: The context is current and knows the functions.

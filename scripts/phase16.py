@@ -32,6 +32,8 @@ def run(task, stage, folder, minutes):
         "PATH": GSTREAMER + r"\bin;" + env["PATH"],
         "GSTREAMER_1_0_ROOT_MSVC_X86_64": GSTREAMER,
         "WISP_TEST_FOCUS": "1",
+        "WISP_TEST_GL_ORDER": "1",
+        "WISP_TEST_EXIT": "1",
         "WISP_SITE": task,
         "WISP_SITE_STAGE": stage,
         "WISP_SITE_NOTE": str(folder / "note"),

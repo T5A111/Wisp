@@ -122,7 +122,7 @@ impl Job {
             Step::Ready(plan) => self.begin(plan, proxy),
             Step::Again => self.ask(proxy),
             Step::Asked(answer) => self.asked(&answer, proxy, runtime),
-            Step::Picture(image) => self.picture(image, proxy),
+            Step::Picture(image) => self.picture(image),
             Step::Sheet(_) if self.shot.is_some() => self.next(proxy),
             Step::Sheet(n) => self.text = format!("正在列印第 {n} 頁…"),
             Step::Done(_) => {}
@@ -215,7 +215,7 @@ impl Job {
             let _ = sender.send_event(Event::Print(id, Step::Picture(image.ok())));
         });
     }
-    fn picture(&mut self, image: Option<RgbaImage>, proxy: &EventLoopProxy<Event>) {
+    fn picture(&mut self, image: Option<RgbaImage>) {
         let Some(shot) = &mut self.shot else { return };
         let Some(image) = image else {
             return self.finish();

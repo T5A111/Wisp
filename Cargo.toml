@@ -93,5 +93,6 @@ servo-constellation = { path = "vendor/servo-constellation" }
 servo-script = { path = "vendor/servo-script" }
 servo-script-bindings = { path = "vendor/servo-script-bindings" }
 servo-paint = { path = "vendor/servo-paint" }
+servo-webgl = { path = "vendor/servo-webgl" }
 servo-pixels = { path = "vendor/servo-pixels" }
 servo-media-player = { path = "vendor/servo-media-player" }

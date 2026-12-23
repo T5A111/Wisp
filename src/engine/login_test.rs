@@ -6,6 +6,37 @@ use libservo::JSValue;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
+/// The window of a test is not on the main thread. With NVIDIA the driver may wait for
+/// itself forever when that thread ends before the program. With `WISP_TEST_EXIT`, which
+/// `scripts/desktop_tests.py` sets, both end together. Then only one test can run.
+pub(super) fn end_with_program() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let failed = FAILED.load(Ordering::SeqCst);
+            // SAFETY: The handle of the current process is always valid.
+            unsafe { TerminateProcess(GetCurrentProcess(), if failed { 101 } else { 0 }) };
+        }
+    }
+    thread_local!(static END: std::cell::Cell<Option<End>> = const { std::cell::Cell::new(None) });
+    if std::env::var_os("WISP_TEST_EXIT").is_none()
+        || END.replace(Some(End)).map(std::mem::forget).is_some()
+    {
+        return;
+    }
+    let test = std::thread::current().id();
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == test {
+            FAILED.store(true, Ordering::SeqCst);
+        }
+        report(info);
+    }));
+}
+
 pub(super) struct Browser {
     pub(super) events: EventLoop<Event>,
     pub(super) app: App,
@@ -13,6 +44,7 @@ pub(super) struct Browser {
 
 impl Browser {
     pub(super) fn open(url: &str) -> Self {
+        end_with_program();
         let events = EventLoop::<Event>::with_user_event()
             .with_any_thread(true)
             .build()
@@ -27,6 +59,19 @@ impl Browser {
     }
     pub(super) fn wait(&mut self, what: &str, ready: impl FnMut(&ServoHost) -> bool) {
         pump_until(&mut self.events, &mut self.app, what, ready);
+        // A picture larger than what the window shows of it would be scaled, so blurred.
+        if let Some(host) = &self.app.host
+            && let (Ok(inner), Ok(outer)) =
+                (host.window.inner_position(), host.window.outer_position())
+            && !host.window.is_maximized()
+            && host.window.is_minimized() != Some(true)
+        {
+            assert_eq!(
+                inner.y + host.window.inner_size().height as i32,
+                outer.y + host.window.outer_size().height as i32,
+                "the content ends where the window does"
+            );
+        }
     }
     pub(super) fn title(&mut self, title: &str) {
         self.wait(title, |h| h.view.page_title().as_deref() == Some(title));
@@ -38,6 +83,10 @@ impl Browser {
         self.host().view.evaluate_javascript(script, |_| {});
     }
     pub(super) fn js(&mut self, script: &str) -> String {
+        self.try_js(script)
+            .unwrap_or_else(|other| panic!("{script}: {other}"))
+    }
+    fn try_js(&mut self, script: &str) -> Result<String, String> {
         let out = Rc::new(std::cell::RefCell::new(None));
         let sink = out.clone();
         self.host()
@@ -47,16 +96,17 @@ impl Browser {
             });
         self.wait(script, |_| out.borrow().is_some());
         match out.take().unwrap() {
-            Ok(JSValue::String(s)) => s,
-            other => panic!("{script}: {other:?}"),
+            Ok(JSValue::String(s)) => Ok(s),
+            other => Err(format!("{other:?}")),
         }
     }
     /// Poll page state instead of sleeping for a guessed duration.
     pub(super) fn expect(&mut self, script: &str, value: &str) {
         let start = Instant::now();
         loop {
-            let now = self.js(script);
-            if now == value {
+            // While the page reloads there may be no answer.
+            let now = self.try_js(script);
+            if now.as_deref() == Ok(value) {
                 return;
             }
             assert!(

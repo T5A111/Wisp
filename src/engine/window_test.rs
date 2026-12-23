@@ -107,6 +107,7 @@ fn daily_site_11a() {
             .next()
             .unwrap()
     });
+    login::end_with_program();
     let mut events = EventLoop::<Event>::with_user_event()
         .with_any_thread(true)
         .build()
@@ -255,6 +256,7 @@ fn click(host: &mut ServoHost, pos: egui::Pos2) {
 #[test]
 #[ignore = "run scripts/video-interop.py to generate fixtures and select the staged plugins"]
 fn video_d3d11_wgl() {
+    login::end_with_program();
     let mut events = EventLoop::<Event>::with_user_event()
         .with_any_thread(true)
         .build()
@@ -329,6 +331,7 @@ fn render_scroll_resize() {
             assert!(size >= 256);
         }
     }
+    login::end_with_program();
     let mut events = EventLoop::<Event>::with_user_event()
         .with_any_thread(true)
         .build()
@@ -2827,6 +2830,7 @@ fn phase11b_hibernation_and_recovery() {
     };
 
     let base = std::env::var("WISP_TEST_BASE_11B").unwrap();
+    login::end_with_program();
     let mut events = EventLoop::<Event>::with_user_event()
         .with_any_thread(true)
         .build()
