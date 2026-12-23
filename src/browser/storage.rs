@@ -30,7 +30,7 @@ pub fn persistable_session_url(url: &Url) -> bool {
 const FILE: &str = "browser.sqlite3";
 
 /// Rows that describe this installation rather than what the user chose.
-const LOCAL: &str = "key NOT IN ('session_clean','seeded','download_folder')";
+const LOCAL: &str = "key NOT IN ('session_clean','seeded','download_folder','resume_once')";
 
 fn web(raw: &str) -> bool {
     Url::parse(raw).is_ok_and(|url| persistable_session_url(&url))
@@ -508,9 +508,13 @@ impl Storage {
         }
         self.session()
     }
+    /// The user wants the last tabs back, always or only after this restart.
+    fn continues(&self) -> bool {
+        self.option("startup") == Some(1) || self.option("resume_once") == Some(1)
+    }
     /// The tabs that were open when Wisp was closed, if the user wants them back.
     pub fn last_session(&self) -> Result<Vec<SessionTab>> {
-        if self.option("startup") != Some(1) || self.option("session_clean") != Some(1) {
+        if !self.continues() || self.option("session_clean") != Some(1) {
             return Ok(Vec::new());
         }
         self.session()
@@ -598,7 +602,7 @@ impl Storage {
     /// Atomically records a clean shutdown. The rows stay only for the next start.
     pub fn mark_session_clean(&self, keep: bool) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        if !keep || self.option("startup") != Some(1) {
+        if !keep || !self.continues() {
             tx.execute("DELETE FROM session_tabs", [])?;
         }
         tx.execute(

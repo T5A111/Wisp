@@ -5,6 +5,7 @@
 #![expect(unsafe_code)]
 #![deny(missing_docs)]
 
+use std::cell::Cell;
 use std::fmt;
 
 use atomic_refcell::AtomicRef;
@@ -21,13 +22,14 @@ use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_url::ServoUrl;
 use style;
 use style::context::SharedStyleContext;
-use style::dom::{LayoutIterator, NodeInfo};
+use style::dom::{LayoutIterator, NodeInfo, OpaqueNode};
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 
 use super::ServoLayoutElement;
-use crate::dom::bindings::root::LayoutDom;
+use crate::dom::bindings::root::{LayoutDom, ToLayout};
 use crate::dom::element::Element;
+use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::layout_dom::NodeTypeIdWrapper;
@@ -105,6 +107,62 @@ impl<'dom> ServoLayoutNode<'dom> {
     /// made public or exposed in the `LayoutNode` trait.
     pub(super) unsafe fn dangerous_previous_sibling(&self) -> Option<Self> {
         self.node.prev_sibling_ref().map(Into::into)
+    }
+}
+
+thread_local! {
+    /// Which characters of a text node the script asks for when it queries its boxes. Without
+    /// a range, the query is for the whole text.
+    pub static WANTED_CHARACTERS: Cell<Option<(Utf32CodeUnits, Utf32CodeUnits)>> =
+        const { Cell::new(None) };
+}
+
+/// Where to paint the caret of an editing host on a line that has no text.
+pub struct EmptyLineCaret {
+    /// The line break, or the block that holds nothing else.
+    pub node: OpaqueNode,
+    /// The node is the line break of the line, and not the block with this one line.
+    pub is_line_break: bool,
+}
+
+impl ServoLayoutNode<'_> {
+    /// Whether the caret is at the end of a line that breaks at its position.
+    pub fn caret_at_line_end(&self) -> bool {
+        self.node
+            .owner_doc_for_layout()
+            .visible_selection_for_layout()
+            .is_some_and(|selection| selection.caret_at_line_end_for_layout())
+    }
+
+    /// Text paints the caret itself. This is for the lines without any.
+    pub fn empty_line_caret(&self) -> Option<EmptyLineCaret> {
+        let selection = self
+            .node
+            .owner_doc_for_layout()
+            .visible_selection_for_layout()?;
+        if !selection.paints_caret_for_layout() {
+            return None;
+        }
+        let range = selection.range_for_layout()?;
+        // SAFETY: Script is not running, as for everything else that layout reads.
+        let container = unsafe { range.end.container.to_layout() };
+        if container.is_text_node_for_layout() {
+            return None;
+        }
+        let offset = range.end.offset as usize;
+        let children = std::iter::successors(container.first_child_ref(), |node| {
+            node.next_sibling_ref()
+        });
+        let node = match children.skip(offset).next() {
+            Some(child) if child.downcast::<HTMLBRElement>().is_none() => return None,
+            Some(child) if offset > 0 => child,
+            None if offset > 0 => return None,
+            _ => container,
+        };
+        Some(EmptyLineCaret {
+            is_line_break: offset > 0,
+            node: node.opaque(),
+        })
     }
 }
 

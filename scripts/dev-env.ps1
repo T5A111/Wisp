@@ -7,6 +7,7 @@ if (-not $env:CARGO_HOME -and (Test-Path 'C:\wisp\git\db\servo-e53a6e7b994a25fe'
 $gstRoot = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64
 if (-not $gstRoot) {
     $gstRoot = "$env:LOCALAPPDATA\Programs\gstreamer\1.0\msvc_x86_64"
+    if (-not (Test-Path $gstRoot)) { $gstRoot = "$env:ProgramFiles\gstreamer\1.0\msvc_x86_64" }
 }
 $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = $gstRoot
 $env:GST_PLUGIN_SCANNER = "$gstRoot\libexec\gstreamer-1.0\gst-plugin-scanner.exe"

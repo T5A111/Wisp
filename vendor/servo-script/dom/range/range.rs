@@ -36,6 +36,7 @@ use crate::dom::bindings::trace::JSTraceable;
 use crate::dom::bindings::weakref::{WeakRef, WeakRefVec};
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
+use crate::dom::document::host_editing::text_rects;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
 use crate::dom::domrectlist::DOMRectList;
@@ -378,8 +379,6 @@ impl Range {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
     fn client_rects(&self, cx: &mut JSContext) -> Vec<Rect<Au, CSSPixel>> {
-        // FIXME: For text nodes that are only partially selected, this should return the client
-        // rect of the selected part, not the whole text node.
         let start = self.start_container();
         let end = self.end_container();
         // > The getClientRects() method, when invoked, must return an empty DOMRectList
@@ -390,12 +389,11 @@ impl Range {
 
         // Per the spec, only Text nodes contribute rects when the range is collapsed
         // (including when the boundary points are identical).
+        let (from, to) = (self.start_offset(), self.end_offset());
         if self.collapsed() {
-            if start.is::<CharacterData>() {
-                return start.border_boxes(cx);
-            } else {
-                return vec![];
-            }
+            // At a soft line break, the caret is shown on the next line.
+            let rect = text_rects(cx, &start, from, from).pop();
+            return rect.iter().map(Rect::from_untyped).collect();
         }
 
         let document = start.owner_doc();
@@ -407,16 +405,38 @@ impl Range {
                     document.upcast::<Node>(),
                     ShadowIncluding::No,
                 )
-                .take_while(|node| *node != *end)
+                .take_while(|node| {
+                    *node != *end &&
+                        bp_position(cx.no_gc(), node, 0, &end, to) != Ordering::Greater
+                })
                 .chain(iter::once(unrooted_end))
                 .map(|node| node.as_rooted())
                 .collect()
         };
 
-        nodes
-            .iter()
-            .flat_map(move |node| node.border_boxes(cx))
-            .collect()
+        // > For each element selected by the range, whose parent is not selected by the range,
+        // > include the list of DOMRect objects that invoking getClientRects() on the element
+        // > would result in [and] for each Text node selected or partially selected by the
+        // > range, include a DOMRect object (for the part that is selected).
+        let mut rects = vec![];
+        for node in nodes {
+            if node.is::<Text>() {
+                let from = if node == start { from } else { 0 };
+                let to = if node == end { to } else { node.len() };
+                if from < to {
+                    rects.extend(text_rects(cx, &node, from, to).iter().map(Rect::from_untyped));
+                }
+                continue;
+            }
+            let no_gc = cx.no_gc();
+            let is_selected = self.contains(no_gc, &node) &&
+                node.GetParentNode()
+                    .is_none_or(|parent| !self.contains(no_gc, &parent));
+            if is_selected {
+                rects.extend(node.border_boxes(cx));
+            }
+        }
+        rects
     }
 
     /// <https://dom.spec.whatwg.org/#concept-range-bp-set>
@@ -1426,8 +1446,16 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all
         // of the rectangles in list of which the height or width is not zero.
         let bounding_rect = list
-            .into_iter()
-            .fold(euclid::Rect::zero(), |acc, rect| acc.union(&rect));
+            .iter()
+            .filter(|rect| rect.size.width != Au(0) || rect.size.height != Au(0))
+            .copied()
+            .reduce(|all, rect| {
+                let min = all.min().min(rect.min());
+                let max = all.max().max(rect.max());
+                Rect::new(min, (max - min).to_size())
+            })
+            .or_else(|| list.first().copied())
+            .unwrap_or_default();
 
         DOMRect::new(
             cx,

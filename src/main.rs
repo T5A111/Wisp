@@ -117,6 +117,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         libservo::run_content_process(token.clone());
         return Ok(());
     }
+    #[cfg(all(windows, not(test)))]
+    {
+        if args == ["--erase-data"] {
+            return browser::users::erase_everything().map_err(Into::into);
+        }
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(name: *const u16) -> i32;
+        }
+        // The task bar joins the window with the shortcut of the same name.
+        let name: Vec<u16> = "Wisp.Browser\0".encode_utf16().collect();
+        // SAFETY: The text is terminated.
+        unsafe {
+            SetCurrentProcessExplicitAppUserModelID(name.as_ptr());
+        }
+    }
     browser::private::sweep();
     let wanted = args.iter().position(|arg| arg == "--private");
     let private = wanted.map(|at| {

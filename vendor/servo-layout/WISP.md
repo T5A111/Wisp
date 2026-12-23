@@ -69,3 +69,6 @@ keep upstream behavior, and descendants are never masked.
   stands below the border of its fieldset.
 - traversal.rs names an inline SVG to script when the style of its root or of a child changed, so that its
   serialized copy gets the new colors.
+- display_list/mod.rs `build_empty_line_caret`: the caret of an editing host on a line without text.
+  A caret where a line breaks inside of a text was painted on both lines.
+- query.rs `text_areas`: the boxes of a text node, or of some of its characters.

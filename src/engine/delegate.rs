@@ -30,6 +30,12 @@ pub enum Event {
     Library(super::servo_host::library::Outcome),
     /// A page began or ended to play something with sound.
     Sound(WebViewId, bool),
+    /// Something changed about a new version of Wisp.
+    Updated,
+    /// The ad rules were fetched, or why not.
+    Rules(Result<(), String>),
+    /// This version has run for a while.
+    Proven,
     /// Another start of Wisp brings an address, or only looks for this window.
     Open(Option<url::Url>, tokio::sync::oneshot::Sender<()>),
     Native(u64, url::Url),

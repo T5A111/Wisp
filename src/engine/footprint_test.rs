@@ -73,7 +73,10 @@ pub(super) fn threads() -> std::collections::HashMap<u32, (String, f64)> {
     out
 }
 
-fn busiest(before: &std::collections::HashMap<u32, (String, f64)>, seconds: f64) -> String {
+pub(super) fn busiest(
+    before: &std::collections::HashMap<u32, (String, f64)>,
+    seconds: f64,
+) -> String {
     let mut rows = std::collections::BTreeMap::<String, f64>::new();
     for (id, (name, ms)) in threads() {
         *rows.entry(name).or_default() += ms - before.get(&id).map_or(0., |b| b.1);

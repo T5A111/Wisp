@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use app_units::Au;
 use embedder_traits::{
     ClipboardAction, EditingAction, EditingDirection, EditingMotion, EmbedderMsg, InputEventResult,
     ModifySelection, MouseButton,
@@ -26,7 +27,6 @@ use servo_base::generic_channel::GenericCallback;
 
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
-use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionRange};
 use crate::dom::text_control::TextControlElement;
@@ -88,6 +88,10 @@ impl MouseButtonSelectionAction {
     }
 }
 
+/// What a page has last copied: the plain text, and its other forms with their types.
+type CopiedForms = Option<(String, Vec<(String, String)>)>;
+static COPIED_FORMS: std::sync::Mutex<CopiedForms> = std::sync::Mutex::new(None);
+
 impl Document {
     pub(crate) fn editing_context(&self, no_gc: &NoGC, node: &Node) -> EditingContext {
         if let Ok(editing_context) = EditingContext::try_from(node) {
@@ -144,6 +148,7 @@ impl Document {
                     // Implementations should create alternate text/html and text/plain
                     // clipboard formats when content in a web page is selected.
                     if let Some(selection) = editing_context.selection_content(cx) {
+                        COPIED_FORMS.lock().unwrap().take();
                         self.send_to_embedder(EmbedderMsg::SetClipboardText(
                             self.webview_id(),
                             selection,
@@ -303,9 +308,18 @@ impl Document {
                     // Step 7.1.2.1 For each clipboard-part on the OS clipboard:
 
                     // Step 7.1.2.1.1 If clipboard-part contains plain text, then
+                    let forms = COPIED_FORMS.lock().unwrap().clone().filter(|(plain, _)| {
+                        !plain.is_empty() && *plain == text_contents.replace("\r\n", "\n")
+                    });
                     let data = DOMString::from(text_contents);
                     let type_ = DOMString::from_static("text/plain");
                     let _ = drag_data_store.add(Kind::Text { data, type_ });
+                    for (kind, text) in forms.into_iter().flat_map(|(_, forms)| forms) {
+                        let _ = drag_data_store.add(Kind::Text {
+                            data: DOMString::from(text),
+                            type_: DOMString::from(kind),
+                        });
+                    }
 
                     // Step 7.1.2.1.2 TODO If clipboard-part represents file references, then for each file reference
                     // Step 7.1.2.1.3 TODO If clipboard-part contains HTML- or XHTML-formatted text then
@@ -346,9 +360,25 @@ impl Document {
         if drag_data_store.list_len() > 0 {
             // Step 1.1 Clear the clipboard.
             self.send_to_embedder(EmbedderMsg::ClearClipboard(self.webview_id()));
+            // Wisp: the clipboard of the system gets the plain text. The other forms of it are
+            // kept for pages here.
+            let forms: Vec<_> = drag_data_store
+                .iter_item_list()
+                .filter(|item| !item.is_file())
+                .filter_map(|item| Some((item.type_().to_string(), item.as_string()?)))
+                .collect();
+            let is_plain = |kind: &str| kind == "text/plain";
+            let plain = forms.iter().find(|(kind, _)| is_plain(kind));
+            let plain = plain.map(|(_, text)| text.replace("\r\n", "\n"));
+            let has_plain = plain.is_some();
+            COPIED_FORMS.lock().unwrap().replace((
+                plain.unwrap_or_default(),
+                forms.into_iter().filter(|(kind, _)| !is_plain(kind)).collect(),
+            ));
             // Step 1.2
             for item in drag_data_store.iter_item_list() {
                 match item {
+                    Kind::Text { type_, .. } if has_plain && !is_plain(&type_.to_string()) => {},
                     Kind::Text { data, .. } => {
                         // Step 1.2.1.1 Ensure encoding is correct per OS and locale conventions
                         // Step 1.2.1.2 Normalize line endings according to platform conventions
@@ -376,76 +406,6 @@ impl Document {
         }
     }
 
-    /// <https://w3c.github.io/editing/docs/execCommand/#additional-requirements>
-    ///
-    /// This function does not do any checks for whether or not we are actually inside an
-    /// editing host, since those checks are performed by exec_command_for_command_id
-    /// either way.
-    pub(crate) fn perform_editing_action(
-        &self,
-        cx: &mut JSContext,
-        editing_action: &EditingAction,
-    ) -> bool {
-        if !servo_config::pref!(dom_exec_command_enabled) {
-            return false;
-        }
-
-        // This function does not do any checks for whether or not we are actually inside an
-        // editing host, since those checks are performed by exec_command_for_command_id either way.
-        let (command, argument) = match editing_action {
-            // TODO: composition should be supported once editing hosts have selection support
-            EditingAction::MoveCursor(..) |
-            EditingAction::StartComposition |
-            EditingAction::EndComposition |
-            EditingAction::SetCompositionCursor(..) |
-            EditingAction::DeleteSurroundingBefore(..) |
-            EditingAction::DeleteSurroundingAfter(..) => return false,
-            EditingAction::SelectAll | EditingAction::Clipboard(_) => {
-                unreachable!("Should have been handled before this point.")
-            },
-            EditingAction::InsertNewline => {
-                // > When the user instructs the user agent to insert a line break inside an
-                // > editing host without breaking out of the current block, such as by
-                // > pressing Shift-Enter or Option-Enter while the cursor is in an editable
-                // > node, the user agent must call execCommand("insertlinebreak") on the
-                // > relevant document.
-                (DOMString::from_static("insertlinebreak"), DOMString::new())
-            },
-            EditingAction::InsertParagraph => {
-                // > When the user instructs the user agent to insert a line break inside an
-                // > editing host, such as by pressing the Enter key while the cursor is in an
-                // > editable node, the user agent must call execCommand("insertparagraph") on
-                // > the relevant document.
-                (DOMString::from_static("insertparagraph"), DOMString::new())
-            },
-            // > When the user instructs the user agent to delete the previous character inside an
-            // > editing host, such as by pressing the Backspace key while the cursor is in an
-            // > editable node, the user agent must call execCommand("delete") on the relevant
-            // > document.
-            //
-            // TODO: Handle other types of motions here.
-            EditingAction::Backspace(..) => (DOMString::from_static("delete"), DOMString::new()),
-            // > When the user instructs the user agent to delete the next character inside an
-            // > editing host, such as by pressing the Delete key while the cursor is in an
-            // > editable node, the user agent must call execCommand("forwarddelete") on the
-            // > relevant document
-            EditingAction::Delete => (DOMString::from_static("forwarddelete"), DOMString::new()),
-            // > When the user instructs the user agent to insert text inside an editing host, such
-            // > as by typing on the keyboard while the cursor is in an editable node, the user
-            // > agent must call execCommand("inserttext", false, value) on the relevant document,
-            // > with value equal to the text the user provided. If the user inserts multiple
-            // > characters at once or in quick succession, this specification does not define
-            // > whether it is treated as one insertion or several consecutive insertions.
-            // TODO: composition should be supported once editing hosts have selection support
-            EditingAction::InsertText(text) | EditingAction::InsertCompositionText(text) => (
-                DOMString::from_static("inserttext"),
-                DOMString::from(text.as_str()),
-            ),
-        };
-
-        self.exec_command_for_command_id(cx, command, argument)
-    }
-
     fn handle_mousedown_event(
         &self,
         cx: &mut JSContext,
@@ -454,6 +414,7 @@ impl Document {
     ) {
         assert_eq!(mouse_event.upcast::<Event>().type_(), atom!("mousedown"));
 
+        self.end_composition(cx);
         let Some(selection) = self.GetSelection(cx) else {
             return;
         };
@@ -478,6 +439,14 @@ impl Document {
         let boundary = hit_test_result
             .dom_position_for_selection
             .clone()
+            .or_else(|| {
+                let point = hit_test_result.point_in_frame.map(Au::from_f32_px);
+                let node = &hit_test_result.node;
+                let (node, offset) = self.position_for_click(cx, node, point.to_untyped())?;
+                let mut boundary = RootedSelectionBoundary::start_of(&node);
+                boundary.offset = offset;
+                Some(boundary)
+            })
             .unwrap_or_else(|| RootedSelectionBoundary::start_of(&hit_test_result.node));
         let Some((boundary, user_select_contain_node)) =
             adjust_anchor_for_user_select(cx, boundary)
@@ -488,6 +457,7 @@ impl Document {
         let segment_data = match action {
             MouseButtonSelectionAction::MoveCursor => {
                 selection.collapse_to_dom_position(cx, &boundary);
+                self.show_caret_at(cx, Au::from_f32_px(hit_test_result.point_in_frame.y));
                 None
             },
             MouseButtonSelectionAction::SelectRange(granularity) => self
@@ -601,10 +571,7 @@ impl EditingContext {
                 .text_control_element()
                 .text_input()
                 .selection_content(),
-            EditingContext::Document(document) => document
-                .selection()
-                .map(|selection| selection.Stringifier(cx).to_string())
-                .filter(|selection| !selection.is_empty()),
+            EditingContext::Document(document) => document.copied_text(cx),
         }
     }
 
@@ -642,7 +609,9 @@ impl EditingContext {
             EditingContext::TextControl(element) => {
                 element.text_control_element().has_active_composition()
             },
-            EditingContext::Document(..) => false,
+            EditingContext::Document(document) => document
+                .selection()
+                .is_some_and(|selection| selection.composition().is_some()),
         }
     }
 
@@ -666,10 +635,7 @@ impl EditingContext {
             EditingContext::TextControl(element) => {
                 !element.text_control_element().is_read_only_or_disabled()
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
-                false
-            },
+            EditingContext::Document(document) => document.selection_is_editable(),
         }
     }
 
@@ -680,9 +646,7 @@ impl EditingContext {
                     .text_control_element()
                     .remove_the_contents_of_the_selection(cx);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
-            },
+            EditingContext::Document(document) => document.cut_from_host(cx),
         }
     }
 
@@ -724,9 +688,7 @@ impl EditingContext {
                     .text_control_element()
                     .insert_content(cx, text_content);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
-            },
+            EditingContext::Document(document) => document.paste_into_host(cx, text_content),
         }
     }
 
@@ -746,6 +708,9 @@ impl EditingContext {
         match self {
             EditingContext::TextControl(element) => element.text_control_element().select_all(),
             EditingContext::Document(document) => {
+                if document.select_all_in_host(cx) {
+                    return;
+                }
                 let Some(selection) = document.GetSelection(cx) else {
                     return;
                 };
@@ -906,6 +871,30 @@ pub(crate) fn editing_action_from_keyboard_event(
                 update_selection,
             ))
         })
+        .optional_shortcut(
+            cfg!(not(target_os = "macos")),
+            Modifiers::CONTROL,
+            Key::Named(NamedKey::Home),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Backward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
+        .optional_shortcut(
+            cfg!(not(target_os = "macos")),
+            Modifiers::CONTROL,
+            Key::Named(NamedKey::End),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Forward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
         .shortcut(Modifiers::empty(), Key::Named(NamedKey::Home), || {
             Some(EditingAction::MoveCursor(
                 EditingDirection::Backward,

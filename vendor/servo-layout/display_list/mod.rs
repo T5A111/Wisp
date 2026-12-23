@@ -43,10 +43,12 @@ use style::values::computed::{
 use style::values::generics::NonNegative;
 use style::values::generics::color::ColorOrAuto;
 use style::values::generics::rect::Rect as StyleRect;
-use style::values::specified::text::TextDecorationLine;
+use script::layout_dom::EmptyLineCaret;
+use style::values::computed::font::LineHeight;
+use style::values::specified::text::{TextAlignKeyword, TextDecorationLine};
 use style_traits::{CSSPixel as StyloCSSPixel, DevicePixel as StyloDevicePixel};
 use webrender_api::units::{
-    DeviceIntSize, DevicePixel, LayoutPixel, LayoutRect, LayoutSideOffsets, LayoutSize,
+    DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize,
 };
 use webrender_api::{
     self as wr, BorderDetails, BorderRadius, BorderSide, BoxShadowClipMode, BuiltDisplayList,
@@ -208,6 +210,11 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// and is the focused frame in the frame tree.
     frame_focused: bool,
 
+    /// The caret is at the end of a line that breaks at its position.
+    caret_at_line_end: bool,
+    /// Where the caret is, if its line has no text.
+    empty_line_caret: Option<EmptyLineCaret>,
+
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
@@ -263,6 +270,8 @@ impl DisplayListBuilder<'_> {
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
+        empty_line_caret: Option<EmptyLineCaret>,
+        caret_at_line_end: bool,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -309,6 +318,8 @@ impl DisplayListBuilder<'_> {
             container_timing_enabled: pref!(container_timing_enabled),
             shell_background_color,
             frame_focused,
+            empty_line_caret,
+            caret_at_line_end,
             glyph_buffer: Vec::new(),
         };
 
@@ -338,6 +349,30 @@ impl DisplayListBuilder<'_> {
         builder.paint_dom_inspector_highlight();
 
         webrender_display_list_builder.end().1
+    }
+
+    fn push_caret(&mut self, state: &TraversalState, caret_rect: LayoutRect, style: &ComputedValues) {
+        let caret_color = match style.get_caret_color().0 {
+            ColorOrAuto::Color(ref caret_color) => style.resolve_color(caret_color),
+            ColorOrAuto::Auto => *style.get_color(),
+        };
+        let common = self.common_properties(state, caret_rect, style);
+
+        let caret_color = rgba(caret_color);
+        let property_binding = if prefs::get().editing_caret_blink_time().is_some() {
+            // It's okay to always use the same property binding key for this pipeline, as
+            // there is currently only a single thing that animates in this way (the caret).
+            // This code should be updated if we ever add more paint-side animations.
+            let pipeline_id: PipelineId = self.paint_info.pipeline_id.into();
+            let property_binding_key = PropertyBindingKey::new(pipeline_id.into());
+            self.paint_info.caret_property_binding = Some((property_binding_key, caret_color));
+            PropertyBinding::Binding(property_binding_key, caret_color)
+        } else {
+            PropertyBinding::Value(caret_color)
+        };
+
+        self.wr()
+            .push_rect_with_animation(&common, caret_rect, property_binding);
     }
 
     fn wr(&mut self) -> &mut wr::DisplayListBuilder {
@@ -1811,6 +1846,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             self.build_border(builder, state);
         }
         self.build_form_control(builder, state);
+        self.build_empty_line_caret(builder, state);
 
         let style = &self.fragment.style;
         if style.participates_in_hit_testing(self.fragment.box_fragment.base.flags) {
@@ -1829,6 +1865,42 @@ impl<'a> BuilderForBoxFragment<'a> {
                 self.border_rect,
             );
         }
+    }
+
+    /// The caret of an editing host is part of its text. An empty line has no text.
+    fn build_empty_line_caret(&self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+        let Some(caret) = &builder.empty_line_caret else {
+            return;
+        };
+        let tag = self.fragment.base.tag;
+        if !builder.frame_focused || tag.is_none_or(|tag| tag.node != caret.node) {
+            return;
+        }
+        let style = self.fragment.style();
+        let content = *self.content_rect();
+        let font_size = style.get_font().font_size.computed_size().px();
+        let height = 1.2 * font_size;
+        let top = if caret.is_line_break {
+            content.min.y
+        } else {
+            let line = match style.get_font().line_height {
+                LineHeight::Normal => height,
+                LineHeight::Number(number) => number.0 * font_size,
+                LineHeight::Length(length) => length.0.px(),
+            };
+            content.min.y + (line - height) / 2.
+        };
+        let left = match style.get_inherited_text().text_align {
+            _ if caret.is_line_break => content.min.x,
+            TextAlignKeyword::Center | TextAlignKeyword::MozCenter => {
+                (content.min.x + content.max.x) / 2.
+            },
+            TextAlignKeyword::Right | TextAlignKeyword::MozRight => content.max.x - 1.,
+            _ => content.min.x,
+        };
+        let size = LayoutSize::new(INSERTION_POINT_LOGICAL_WIDTH.to_f32_px(), height);
+        let rect = LayoutRect::from_origin_and_size(LayoutPoint::new(left, top), size);
+        builder.push_caret(state, rect, style);
     }
 
     /// Text fields and buttons with the border of the user agent sheet. Pages see the traditional
@@ -3259,6 +3331,27 @@ impl TextFragment {
             return;
         }
 
+        // Two pieces of a text meet at this position. The caret belongs to one of them, which
+        // matters if they are on different lines.
+        let range = &self.character_range_in_dom_node;
+        let run = &self.run_data.character_range_in_ifc_text;
+        let continues = |offset: Utf32CodeUnits| {
+            let text = self.run_data.text_content.get();
+            let next = text.and_then(|text| text.chars().nth((run.start.0 + offset.0) as usize));
+            offset < run.end - run.start && next.is_some_and(|character| character != '\n')
+        };
+        let elsewhere = if builder.caret_at_line_end {
+            selection_offset == range.start &&
+                range.start < range.end &&
+                range.start.0 > 0 &&
+                continues(range.start - Utf32CodeUnits(1))
+        } else {
+            selection_offset == range.end && range.start < range.end && continues(range.end)
+        };
+        if elsewhere {
+            return;
+        }
+
         let fragment_rect = self.base.rect().translate(state.origin.to_vector());
         let inline_offset = self.inline_advance_of_selection_offset(selection_offset);
         let caret_rect = self.text_selection_rectangle(
@@ -3268,29 +3361,7 @@ impl TextFragment {
             &fragment_rect,
         );
 
-        let style = &self.style();
-        let caret_color = match style.get_caret_color().0 {
-            ColorOrAuto::Color(ref caret_color) => style.resolve_color(caret_color),
-            ColorOrAuto::Auto => *style.get_color(),
-        };
-        let common = builder.common_properties(state, caret_rect, style);
-
-        let caret_color = rgba(caret_color);
-        let property_binding = if prefs::get().editing_caret_blink_time().is_some() {
-            // It's okay to always use the same property binding key for this pipeline, as
-            // there is currently only a single thing that animates in this way (the caret).
-            // This code should be updated if we ever add more paint-side animations.
-            let pipeline_id: PipelineId = builder.paint_info.pipeline_id.into();
-            let property_binding_key = PropertyBindingKey::new(pipeline_id.into());
-            builder.paint_info.caret_property_binding = Some((property_binding_key, caret_color));
-            PropertyBinding::Binding(property_binding_key, caret_color)
-        } else {
-            PropertyBinding::Value(caret_color)
-        };
-
-        builder
-            .wr()
-            .push_rect_with_animation(&common, caret_rect, property_binding);
+        builder.push_caret(state, caret_rect, &self.style());
     }
 
     fn build_text_decoration_line(

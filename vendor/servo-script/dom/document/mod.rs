@@ -17,6 +17,7 @@ pub(crate) mod domparser;
 pub(crate) mod editing;
 pub(crate) mod favicon;
 pub(crate) mod focus;
+pub(crate) mod host_editing;
 mod iframe_collection;
 mod interactive_element_command;
 mod tree_ordered_index_map;

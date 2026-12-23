@@ -33,8 +33,15 @@ pub fn forget(user: &str) -> io::Result<()> {
     if user == super::users::FIRST {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    for (site, name) in saved_by(user)? {
-        site.delete_for(user, &name)?;
+    forget_all(&[user.to_owned()])
+}
+
+/// Delete what all these users saved, before Wisp is removed.
+pub fn forget_all(users: &[String]) -> io::Result<()> {
+    for user in users {
+        for (site, name) in saved_by(user)? {
+            site.delete_for(user, &name)?;
+        }
     }
     Ok(())
 }
@@ -465,5 +472,9 @@ fn users_do_not_share_passwords() {
     assert_eq!(saved_by(a).unwrap().len(), 5);
     forget(a).unwrap();
     assert!(read(a).is_none() && read(b).is_some());
+    assert!(saved_by(a).unwrap().is_empty());
+    site.save_for(a, "me", "one").unwrap();
+    forget_all(&users.0).unwrap();
+    assert!(read(a).is_none() && read(b).is_none());
     assert!(forget(super::users::FIRST).is_err());
 }

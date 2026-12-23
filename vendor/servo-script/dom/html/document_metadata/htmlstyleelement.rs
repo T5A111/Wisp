@@ -31,6 +31,7 @@ use crate::dom::css::stylesheet::StyleSheet as DOMStyleSheet;
 use crate::dom::css::stylesheetcontentscache::{
     StylesheetContentsCache, StylesheetContentsCacheKey,
 };
+use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::document::Document;
 use crate::dom::documentorshadowroot::StylesheetSource;
 use crate::dom::domtokenlist::DOMTokenList;
@@ -313,8 +314,11 @@ impl HTMLStyleElement {
     fn remove_stylesheet(&self, no_gc: &NoGC) {
         self.clean_stylesheet_ownership(no_gc);
         if let Some(s) = self.stylesheet.safe_borrow_mut(no_gc).take() {
-            self.stylesheet_list_owner()
-                .remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
+            let owner = self.stylesheet_list_owner();
+            owner.remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
+            if let StyleSheetListOwner::ShadowRoot(shadow_root) = &owner {
+                shadow_root.invalidate_stylesheets(no_gc);
+            }
             let _ = self
                 .stylesheetcontents_cache_key
                 .safe_borrow_mut(no_gc)
@@ -404,7 +408,8 @@ impl VirtualMethods for HTMLStyleElement {
                 AttributeMutation::Set(_) => *media = self.create_media_list(&attr.value()),
                 AttributeMutation::Removed => *media = StyleMediaList::empty(),
             };
-            self.owner_document().invalidate_stylesheets(cx.no_gc());
+            self.stylesheet_list_owner()
+                .invalidate_stylesheets(cx.no_gc());
         }
     }
 }

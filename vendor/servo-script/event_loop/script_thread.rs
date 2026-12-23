@@ -24,7 +24,7 @@ use std::ops::ControlFlow;
 use std::option::Option;
 use std::rc::{Rc, Weak};
 use std::result::Result;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -57,6 +57,7 @@ use js::context::{JSContext, NoGC};
 use js::glue::GetWindowProxyClass;
 use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
 use js::jsval::UndefinedValue;
+use js::realm::CurrentRealm;
 use js::rust::ParentRuntime;
 use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
 use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
@@ -290,6 +291,9 @@ pub struct ScriptThread {
 
     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
     last_render_opportunity_time: Cell<Option<Instant>>,
+
+    /// When this thread took up the message or the rendering that it works on.
+    turn_started: Cell<Option<Instant>>,
     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
     /// management when `WebView`s are closed.
@@ -458,12 +462,36 @@ impl BackgroundHangMonitorExitSignal for BHMExitSignal {
 }
 
 #[expect(unsafe_code)]
-unsafe extern "C" fn interrupt_callback(_cx: *mut UnsafeJSContext) -> bool {
+unsafe extern "C" fn interrupt_callback(cx: *mut UnsafeJSContext) -> bool {
     let res = ScriptThread::can_continue_running();
     if !res {
         ScriptThread::prepare_for_shutdown();
+        return res;
     }
-    res
+    // SAFETY: The engine calls this hook with its own context, while a script runs.
+    let mut cx = unsafe { JSContext::from_ptr(std::ptr::NonNull::new(cx).unwrap()) };
+    let mut realm = CurrentRealm::assert(&mut cx);
+    let global = GlobalScope::from_current_realm(&mut realm);
+    with_script_thread(|script_thread| {
+        let stops = script_thread.page_was_left(&global);
+        if stops {
+            // The next script of this page stops too, until its exit is handled.
+            script_thread.js_runtime.thread_safe_js_context().request_interrupt_callback();
+        }
+        !stops
+    })
+}
+
+/// The JavaScript context of every script thread in this process.
+static CONTEXTS: Mutex<Vec<(ScriptEventLoopId, ThreadSafeJSContext)>> = Mutex::new(Vec::new());
+
+/// Let the running script of an event loop look for a message that ends it. Such a
+/// message would otherwise wait behind a script that never returns.
+pub fn interrupt_script(id: ScriptEventLoopId) {
+    let contexts = CONTEXTS.lock().unwrap();
+    if let Some((_, context)) = contexts.iter().find(|(other, _)| *other == id) {
+        context.request_interrupt_callback();
+    }
 }
 
 /// In the event of thread panic, all data on the stack runs its destructor. However, there
@@ -540,6 +568,8 @@ impl ScriptThreadFactory for ScriptThread {
                 SCRIPT_THREAD_ROOT.with(|root| {
                     root.set(Some(Rc::as_ptr(&script_thread)));
                 });
+                let context = script_thread.js_runtime.thread_safe_js_context();
+                CONTEXTS.lock().unwrap().push((script_thread_id, context));
                 servo_base::threadboost::boost_thread(
                     ThreadPriority::Critical,
                     BoostAffinity::Boost,
@@ -552,6 +582,8 @@ impl ScriptThreadFactory for ScriptThread {
                     ScriptEventLoopSender::MainThread(script_thread.senders.self_sender.clone()),
                     CommonScriptMsg::CollectReports,
                 );
+
+                CONTEXTS.lock().unwrap().retain(|(id, _)| *id != script_thread_id);
 
                 // This must always be the very last operation performed before the thread completes
                 failsafe.neuter();
@@ -927,6 +959,7 @@ impl ScriptThread {
 
         let receivers = ScriptThreadReceivers {
             constellation_receiver,
+            early_messages: Default::default(),
             image_cache_receiver,
             #[cfg(feature = "devtools")]
             devtools_server_receiver,
@@ -997,6 +1030,7 @@ impl ScriptThread {
                     webview_states: Default::default(),
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
+                    turn_started: Default::default(),
                     window_proxies: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
@@ -1055,6 +1089,29 @@ impl ScriptThread {
             return false;
         }
         true
+    }
+
+    /// Whether the user has closed the page of this script, or loads another page in its
+    /// place after the script has kept it from reacting for a while.
+    fn page_was_left(&self, global: &GlobalScope) -> bool {
+        let Some(window) = global.downcast::<Window>() else {
+            return false;
+        };
+        let hangs = self
+            .turn_started
+            .get()
+            .is_some_and(|start| start.elapsed() > Duration::from_secs(3));
+        self.receivers.any_waiting(|message| match message {
+            ScriptThreadMessage::ExitPipeline(_, id, _) => *id == window.pipeline_id(),
+            ScriptThreadMessage::ExitScriptThread => true,
+            ScriptThreadMessage::Reload(id) => hangs && *id == window.pipeline_id(),
+            ScriptThreadMessage::SpawnPipeline(info) => {
+                hangs &&
+                    info.parent_info.is_none() &&
+                    info.webview_state.id == window.webview_id()
+            },
+            _ => false,
+        })
     }
 
     /// We are closing, ensure no script can run and potentially hang.
@@ -1468,6 +1525,7 @@ impl ScriptThread {
 
         debug!("Processing {} messages", sequential.len());
         for message in sequential.drain(..) {
+            self.turn_started.set(Some(Instant::now()));
             let result = match message
                 .pipeline_id()
                 .and_then(|id| self.documents.borrow().find_global(id))
@@ -1493,6 +1551,7 @@ impl ScriptThread {
                 .perform_a_dom_garbage_collection_checkpoint();
         }
 
+        self.turn_started.set(Some(Instant::now()));
         let built_any_display_lists =
             self.needs_rendering_update.load(Ordering::Relaxed) && self.update_the_rendering(cx);
 

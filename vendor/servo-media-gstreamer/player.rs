@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, Once, Weak};
-use std::time;
+use std::time::{self, Duration, Instant};
 
 use byte_slice_cast::AsSliceOf;
 use glib;
@@ -132,6 +132,8 @@ type Observer = Mutex<GenericCallback<PlayerEvent>>;
 /// which it goes on.
 const STARVED_BELOW: f64 = 0.1;
 const PLAYABLE_FROM: f64 = 0.3;
+/// How long a seek may take before the pipeline is looked at.
+const STUCK_SEEK: Duration = Duration::from_millis(250);
 
 struct MediaSourceWatcher {
     inner: Weak<Mutex<PlayerInner>>,
@@ -158,8 +160,7 @@ impl Watcher for MediaSourceWatcher {
             return false;
         };
         inner.leave_end();
-        inner.seeking.set(true);
-        inner.player.seek(position);
+        inner.seek_player(position);
         true
     }
 }
@@ -214,6 +215,9 @@ struct PlayerInner {
     starved: Cell<bool>,
     /// The position means nothing until a seek is done.
     seeking: Cell<bool>,
+    /// When and where to, until the seek had enough time.
+    #[ignore_malloc_size_of = "External Type"]
+    asked_seek: Cell<Option<(Instant, gstreamer::ClockTime)>>,
 }
 
 impl PlayerInner {
@@ -297,8 +301,7 @@ impl PlayerInner {
             let Some(position) = self.player.position()
         {
             self.leave_end();
-            self.seeking.set(true);
-            self.player.seek(position);
+            self.seek_player(position);
         }
         self.ended.store(false, Ordering::Release);
         self.starved.set(false);
@@ -369,6 +372,42 @@ impl PlayerInner {
         }
     }
 
+    fn seek_player(&self, position: gstreamer::ClockTime) {
+        self.seeking.set(true);
+        self.asked_seek.set(Some((Instant::now(), position)));
+        self.player.seek(position);
+    }
+
+    /// GstPlay waits until the pipeline is paused before it seeks, for which each sink needs
+    /// something to show from the old position. A page may have removed that from its
+    /// `MediaSource`, and then nothing goes on. Seeking the pipeline itself gives the sinks data
+    /// from the new position, and GstPlay continues.
+    fn push_seek(&self) {
+        let Some((since, position)) = self.asked_seek.get() else {
+            return;
+        };
+        if since.elapsed() < STUCK_SEEK {
+            return;
+        }
+        self.asked_seek.set(None);
+        let pipeline = self.player.pipeline();
+        if pipeline.state(gstreamer::ClockTime::ZERO).0 != Ok(gstreamer::StateChangeSuccess::Async) {
+            return;
+        }
+        gstreamer::debug!(self.cat, obj = &self.player, "Pushing a seek to {position}");
+        let rate = self.playback_rate.get();
+        pipeline.call_async(move |pipeline| {
+            let _ = pipeline.seek(
+                if rate > 0. { rate } else { DEFAULT_PLAYBACK_RATE },
+                gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::ACCURATE,
+                gstreamer::SeekType::Set,
+                position,
+                gstreamer::SeekType::None,
+                gstreamer::ClockTime::NONE,
+            );
+        });
+    }
+
     pub fn seek(&mut self, time: f64) -> Result<(), PlayerError> {
         if self.stream_type == StreamType::Stream {
             return Err(PlayerError::NonSeekableStream);
@@ -384,13 +423,11 @@ impl PlayerInner {
 
         self.leave_end();
 
-        self.seeking.set(true);
         if self.starved.take() && !self.paused.get() {
             self.player.play();
         }
         let time = time * 1_000_000_000.;
-        self.player
-            .seek(gstreamer::ClockTime::from_nseconds(time as u64));
+        self.seek_player(gstreamer::ClockTime::from_nseconds(time as u64));
         Ok(())
     }
 
@@ -427,11 +464,12 @@ impl PlayerInner {
         let Some(data) = &self.media_source else {
             return false;
         };
+        if self.seeking.get() {
+            self.push_seek();
+            return true;
+        }
         if self.paused.get() || self.ended.load(Ordering::Acquire) {
             return false;
-        }
-        if self.seeking.get() {
-            return true;
         }
         let Some(position) = self.player.position() else {
             return true;
@@ -848,6 +886,7 @@ impl GStreamerPlayer {
                 .map(|(data, _)| data.clone()),
             starved: Cell::new(false),
             seeking: Cell::new(false),
+            asked_seek: Cell::new(None),
         })));
 
         let inner = self.inner.borrow();

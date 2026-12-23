@@ -108,6 +108,25 @@ pub fn active() -> bool {
     !cfg!(test) && chosen("http") && chosen("https")
 }
 
+/// Wisp was installed after it had been registered from another folder.
+pub fn follow() {
+    let test = cfg!(test) || std::env::var_os("WISP_SETUP_TEST").is_some();
+    if test || super::install::place().is_none() {
+        return;
+    }
+    let command = format!(r"Software\Classes\{CLASS}\shell\open\command");
+    let Some(old) = get(&command, "") else {
+        return;
+    };
+    if let Ok(program) = super::install::starter()
+        && let Some(program) = program.to_str()
+        && !old.contains(program)
+        && let Err(e) = register("", program)
+    {
+        eprintln!("Registration: {e}");
+    }
+}
+
 /// Offer Wisp to Windows and show the place where the user can choose it.
 pub fn choose() -> io::Result<()> {
     #[link(name = "shell32")]
@@ -118,7 +137,7 @@ pub fn choose() -> io::Result<()> {
     if cfg!(test) {
         return Ok(());
     }
-    let program = std::env::current_exe()?;
+    let program = super::install::starter()?;
     let program = program.to_str().ok_or(io::ErrorKind::InvalidData)?;
     register("", program)?;
     // SAFETY: This event takes no items.

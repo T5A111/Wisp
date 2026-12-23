@@ -57,7 +57,9 @@ impl StyleSheetListOwner {
                 doc.add_owned_stylesheet(no_gc, owner_node, sheet)
             },
             StyleSheetListOwner::ShadowRoot(ref shadow_root) => {
-                shadow_root.add_owned_stylesheet(no_gc, owner_node, sheet)
+                shadow_root.add_owned_stylesheet(no_gc, owner_node, sheet);
+                // A document notices its own changes; a shadow root has to be told.
+                shadow_root.invalidate_stylesheets(no_gc);
             },
         }
     }

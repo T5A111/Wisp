@@ -1,0 +1,22 @@
+wiki-search	search	https://zh.wikipedia.org/	[...document.querySelectorAll('input[name=search]')].find(e=>e.getBoundingClientRect().width>40)	location.href.includes('Rust')
+ddg-search	search	https://duckduckgo.com/	document.querySelector('input[name=q],textarea[name=q]')	location.search.includes('q=Rust')&&document.querySelectorAll('article,[data-testid=result]').length>2
+google-search	search	https://www.google.com/	document.querySelector('textarea[name=q],input[name=q]')	document.querySelectorAll('h3').length>3
+youtube-search	search	https://www.youtube.com/	document.querySelector('input[name=search_query]')	location.pathname==='/results'&&document.querySelectorAll('ytd-video-renderer').length>2
+github-search	search	https://github.com/search/advanced	[...document.querySelectorAll('input[type=text]')].find(e=>e.getBoundingClientRect().width>300)	location.search.includes('q=Rust')&&document.querySelectorAll('[data-testid=results-list] a').length>4
+login	login	https://the-internet.herokuapp.com/login
+typing	typing	file
+shadow	shadow	file
+editor	editor	https://prosemirror.net/
+upload	upload	https://the-internet.herokuapp.com/upload
+download	download	https://example.com/
+youtube	play	https://www.youtube.com/watch?v=aqz-KE-bpKQ	document.querySelector('.ytp-large-play-button')
+vimeo	play	https://vimeo.com/1084537	[...document.querySelectorAll('button')].find(e=>{const r=e.getBoundingClientRect();return r.x<70&&r.y>500&&r.width>40&&r.width<70})
+bilibili	play	https://www.bilibili.com/video/BV1X4SwzKEKT	document.querySelector('.bili-mini-close-icon')||document.querySelector('video')
+archive	play	https://archive.org/embed/BigBuckBunny_124	document.querySelector('.jw-icon-display')||document.querySelector('video,play-av')
+commons	play	https://upload.wikimedia.org/wikipedia/commons/transcoded/c/c0/Big_Buck_Bunny_4K.webm/Big_Buck_Bunny_4K.webm.480p.vp9.webm	document.querySelector('video')
+mdn-sleep	sleep	https://developer.mozilla.org/en-US/docs/Web/CSS/flex
+wiki-sleep	sleep	https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3
+github-sleep	sleep	https://github.com/rust-lang/rust
+restart	restart	https://github.com/rust-lang/rust
+endless	endless	https://example.com/
+soak	soak	https://example.com/

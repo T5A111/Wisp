@@ -1691,6 +1691,8 @@ impl LayoutThread {
             paint_timing_handler,
             reflow_statistics,
             reflow_request.frame_focused,
+            unsafe { ServoLayoutNode::new(&reflow_request.document) }.empty_line_caret(),
+            unsafe { ServoLayoutNode::new(&reflow_request.document) }.caret_at_line_end(),
         );
 
         if self.track_rasters {

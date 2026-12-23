@@ -27,6 +27,8 @@ readonly attribute Node? anchorNode;
   [Throws]
   undefined setBaseAndExtent(Node anchorNode, unsigned long anchorOffset, Node focusNode, unsigned long focusOffset);
   [Throws] undefined selectAllChildren(Node node);
+  // Wisp: editors of web pages move the caret with this.
+  undefined modify(optional DOMString alter = "", optional DOMString direction = "", optional DOMString granularity = "");
   [CEReactions, Throws]
   undefined deleteFromDocument();
   boolean containsNode(Node node, optional boolean allowPartialContainment = false);

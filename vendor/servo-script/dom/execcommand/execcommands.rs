@@ -36,7 +36,7 @@ fn is_command_listed_in_miscellaneous_section(command_name: CommandName) -> bool
     )
 }
 
-fn bump_selection_out_of_invalid_node(cx: &mut JSContext, selection: &Selection) -> Result<(), ()> {
+pub(crate) fn bump_selection_out_of_invalid_node(cx: &mut JSContext, selection: &Selection) -> Result<(), ()> {
     // Note: Here we make sure that if the selection range starts or ends inside of an HTML
     //       comment or PI, we get it out of there before trying to edit things. Trying to
     //       perform text editing inside of these nodes doesn't make any sense anyways and
@@ -106,7 +106,7 @@ impl Node {
 
 impl Document {
     /// <https://w3c.github.io/editing/docs/execCommand/#enabled>
-    fn selection_if_command_is_enabled(
+    pub(crate) fn selection_if_command_is_enabled(
         &self,
         cx: &mut JSContext,
         command_name: CommandName,

@@ -499,6 +499,8 @@ impl ClosestFragment {
 
 #[derive(Default)]
 pub(crate) struct ClosestFragmentSearch {
+    /// Look at the text of this node only.
+    pub(crate) only: Option<OpaqueNode>,
     closest: Option<ClosestFragment>,
 }
 
@@ -521,6 +523,7 @@ impl ClosestFragmentSearch {
 
         if let Some(tag) = text_fragment.base.tag.as_ref()
             && tag.pseudo_element_chain.is_empty()
+            && self.only.is_none_or(|only| only == tag.node)
             && self.closest.as_ref().is_none_or(|closest_fragment| {
                 closest_fragment.should_replace(distance, point_in_vertical_bounds)
             })

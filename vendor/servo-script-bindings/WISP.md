@@ -9,3 +9,5 @@ New interfaces, implemented in [servo-script](../servo-script/WISP.md):
 - `VideoPlaybackQuality.webidl` with `getVideoPlaybackQuality`.
 
 `codegen/Bindings.conf` lists their methods that need a context. Remove this override when upstream has these interfaces.
+
+webidls/Selection.webidl has `modify`, which editors of web pages use. See vendor/servo-script/WISP.md.

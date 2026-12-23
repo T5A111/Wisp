@@ -94,6 +94,10 @@ enum Key {
     Icons,
     Font(bool),
     Everywhere,
+    Rules,
+    Update,
+    Automatic,
+    Licenses,
     Block,
     Allowed,
     Permissions,
@@ -164,6 +168,10 @@ pub(crate) struct Settings {
     pub users: Vec<User>,
     form: Form,
     pub library: Library,
+    /// Why the ad rules could not be fetched.
+    pub rules: Option<String>,
+    #[cfg(windows)]
+    pub updates: Option<crate::browser::updates::Updates>,
 }
 
 impl Settings {
@@ -464,11 +472,11 @@ impl Settings {
                         "廣告",
                         vec![
                             Row {
-                                enabled: filter.easylist,
+                                enabled: filter.easylist.get(),
                                 ..row(
                                     Key::Block,
                                     "攔截廣告",
-                                    if filter.easylist {
+                                    if filter.easylist.get() {
                                         "使用 EasyList 規則"
                                     } else {
                                         "尚未安裝 EasyList 規則"
@@ -476,6 +484,7 @@ impl Settings {
                                     Control::Switch(filter.enabled.get()),
                                 )
                             },
+                            self.rules_row(),
                             row(
                                 Key::Allowed,
                                 "允許清單",
@@ -590,8 +599,19 @@ impl Settings {
                         Key::Nothing,
                         "版本",
                         "",
-                        Control::Text(env!("CARGO_PKG_VERSION").into()),
+                        Control::Text(crate::browser::install::version().into()),
                     ),
+                    self.update_row(),
+                    self.automatic_row(),
+                    Row {
+                        enabled: crate::browser::install::licenses().is_some(),
+                        ..row(
+                            Key::Licenses,
+                            "授權條款",
+                            "Wisp 使用的開放原始碼元件",
+                            button("開啟"),
+                        )
+                    },
                     row(Key::Nothing, "網頁引擎", "", Control::Text("Servo".into())),
                     row(
                         Key::Nothing,
@@ -604,8 +624,109 @@ impl Settings {
         }
     }
 
+    #[cfg(not(windows))]
+    fn rules_row(&self) -> Row {
+        row(Key::Nothing, "廣告規則", "", Control::Text(String::new()))
+    }
+    #[cfg(not(windows))]
+    fn update_row(&self) -> Row {
+        row(Key::Nothing, "更新", "", Control::Text(String::new()))
+    }
+    #[cfg(not(windows))]
+    fn automatic_row(&self) -> Row {
+        row(Key::Nothing, "自動更新", "", Control::Text(String::new()))
+    }
+    #[cfg(windows)]
+    fn rules_row(&self) -> Row {
+        let busy = self
+            .updates
+            .as_ref()
+            .is_some_and(|u| u.rules.load(std::sync::atomic::Ordering::Relaxed));
+        let age = crate::engine::net_interceptor::rules_age();
+        let days = age
+            .filter(|age| *age != std::time::Duration::MAX)
+            .map(|age| age.as_secs() / 86400);
+        let detail = match (&self.rules, days) {
+            (Some(problem), _) => problem.clone(),
+            (None, None) => "尚未下載".into(),
+            (None, Some(0)) => "今天已更新，之後每 4 天更新一次".into(),
+            (None, Some(days)) => format!("{days} 天前更新，每 4 天更新一次"),
+        };
+        let control = if busy {
+            Control::Text("正在下載…".into())
+        } else {
+            button("立即更新")
+        };
+        row(Key::Rules, "廣告規則", &detail, control)
+    }
+    #[cfg(windows)]
+    fn update_row(&self) -> Row {
+        use crate::browser::updates::Status;
+        if crate::browser::install::place().is_none() && !cfg!(test) {
+            let detail = "這份 Wisp 不是由安裝程式安裝，不會自動更新";
+            return row(Key::Nothing, "更新", detail, Control::Text(String::new()));
+        }
+        let status = self
+            .updates
+            .as_ref()
+            .map_or(Status::Idle, |updates| updates.status());
+        let detail = match &status {
+            Status::Idle => "".into(),
+            Status::Checking => "正在檢查…".into(),
+            Status::Newest => "已是最新版本".into(),
+            Status::Loading(percent) => format!("正在下載　{percent}%"),
+            Status::Installing => "正在安裝…".into(),
+            Status::Ready(version) => format!("{version} 已準備好，重新啟動後使用"),
+            Status::Broken(version) => {
+                format!("{version} 無法在這台電腦啟動，已回到目前版本，等待下一版")
+            }
+            Status::Failed(reason) => reason.clone(),
+        };
+        let control = match &status {
+            status if status.busy() => Control::Text("請稍候".into()),
+            Status::Ready(_) => button("重新啟動"),
+            _ => button("檢查更新"),
+        };
+        row(Key::Update, "更新", &detail, control)
+    }
+    #[cfg(windows)]
+    fn automatic_row(&self) -> Row {
+        let on = self
+            .updates
+            .as_ref()
+            .is_some_and(|u| u.automatic.load(std::sync::atomic::Ordering::Relaxed));
+        Row {
+            enabled: crate::browser::install::place().is_some() || cfg!(test),
+            ..row(
+                Key::Automatic,
+                "自動更新",
+                "在背景下載並檢查簽章，重新啟動後使用",
+                Control::Switch(on),
+            )
+        }
+    }
+
     fn apply(&mut self, key: Key, value: usize, layout: &mut Layout) -> Option<Action> {
         match key {
+            Key::Licenses => return Some(Action::Licenses),
+            #[cfg(windows)]
+            Key::Rules => return Some(Action::RenewRules),
+            #[cfg(windows)]
+            Key::Update => {
+                use crate::browser::updates::Status;
+                let status = self.updates.as_ref()?.status();
+                return Some(if matches!(status, Status::Ready(_)) {
+                    Action::Restart
+                } else {
+                    Action::CheckUpdate
+                });
+            }
+            #[cfg(windows)]
+            Key::Automatic => {
+                let on = &self.updates.as_ref()?.automatic;
+                let on = on.load(std::sync::atomic::Ordering::Relaxed);
+                return Some(Action::AutoUpdate(!on));
+            }
             Key::Startup => return Some(Action::Startup(value == 1)),
             Key::Folder => return Some(Action::DownloadFolder(value)),
             Key::Section(section) => return Some(Action::Section(section)),

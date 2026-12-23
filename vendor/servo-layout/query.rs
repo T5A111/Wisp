@@ -19,7 +19,7 @@ use layout_api::{
     ScrollContainerResponse,
 };
 use paint_api::display_list::ScrollTree;
-use script::layout_dom::ServoLayoutNode;
+use script::layout_dom::{ServoLayoutNode, WANTED_CHARACTERS};
 use servo_arc::Arc as ServoArc;
 use servo_base::text::Utf32CodeUnits;
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
@@ -136,6 +136,9 @@ pub(crate) fn process_box_areas_request(
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
 ) -> CSSPixelRectVec {
+    if node.type_id() == Some(LayoutNodeType::Text) {
+        return text_areas(layout_thread, stacking_context_tree, node);
+    }
     node.with_fragments(|fragments| {
         let transform =
             root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments);
@@ -152,6 +155,83 @@ pub(crate) fn process_box_areas_request(
 
         rects
             .filter_map(move |rect| transform_au_rectangle(rect, transform))
+            .collect()
+    })
+}
+
+/// The node with the nearest boxes around a text node. The text is on the lines of these boxes.
+#[expect(unsafe_code)]
+fn node_around_text(text: ServoLayoutNode<'_>) -> Option<ServoLayoutNode<'_>> {
+    let mut node = text;
+    loop {
+        node = unsafe { node.dangerous_flat_tree_parent() }?;
+        if node.with_fragments(|fragments| {
+            fragments
+                .iter()
+                .any(|fragment| fragment.retrieve_box_fragment().is_some())
+        }) {
+            return Some(node);
+        }
+    }
+}
+
+/// Every piece of a text node, or of the characters in [`WANTED_CHARACTERS`]. For a position
+/// between two characters, the pieces have no width.
+fn text_areas(
+    layout_thread: &LayoutThread,
+    stacking_context_tree: &StackingContextTree,
+    text: ServoLayoutNode<'_>,
+) -> CSSPixelRectVec {
+    fn collect(
+        fragment: &Fragment,
+        origin: Point2D<Au, CSSPixel>,
+        (text, around): (OpaqueNode, OpaqueNode),
+        out: &mut CSSPixelRectVec,
+    ) {
+        if let Fragment::Text(fragment) = fragment {
+            if fragment.base.tag.as_ref().is_some_and(|tag| {
+                tag.node == text && tag.pseudo_element_chain.is_empty()
+            }) &&
+                let Some(rect) = fragment.area_of_characters(WANTED_CHARACTERS.get())
+            {
+                out.push(rect.translate(origin.to_vector()));
+            }
+            return;
+        }
+        let Some(children) = fragment.children() else {
+            return;
+        };
+        for child in children.iter() {
+            let Some(base) = child.base() else {
+                continue;
+            };
+            // The boxes of other nodes cannot have this text.
+            if matches!(child, Fragment::Text(_)) {
+                collect(child, origin, (text, around), out);
+            } else if base.tag.as_ref().is_none_or(|tag| tag.node == around) {
+                let origin = origin + base.rect().origin.to_vector();
+                collect(child, origin, (text, around), out);
+            }
+        }
+    }
+
+    let Some(around) = node_around_text(text) else {
+        return Default::default();
+    };
+    around.with_fragments(|fragments| {
+        let transform =
+            root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments);
+        let mut areas = CSSPixelRectVec::default();
+        for fragment in fragments {
+            let area = fragment.cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into());
+            if let Some(area) = area {
+                let nodes = (text.opaque(), around.opaque());
+                collect(fragment, area.origin, nodes, &mut areas);
+            }
+        }
+        areas
+            .into_iter()
+            .filter_map(|rect| transform_au_rectangle(rect, transform?))
             .collect()
     })
 }
@@ -1409,6 +1489,11 @@ pub fn find_character_offset_in_fragment_descendants(
     point_in_viewport: Point2D<Au, CSSPixel>,
 ) -> Option<(OpaqueNode, Utf32CodeUnits)> {
     let mut search = ClosestFragmentSearch::default();
+    let mut node = *node;
+    if node.type_id() == Some(LayoutNodeType::Text) {
+        search.only = Some(node.opaque());
+        node = node_around_text(node)?;
+    }
     for fragment in &node.fragments_for_pseudo(None) {
         if let Some(point_in_fragment) =
             stacking_context_tree.offset_in_fragment(fragment, point_in_viewport)

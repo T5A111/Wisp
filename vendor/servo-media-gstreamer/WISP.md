@@ -16,4 +16,6 @@ Run `cargo test --release --locked --bin wisp phase13 -- --ignored --nocapture` 
 
 `lib.rs` prefers the Direct3D 11 decoders. The Direct3D 12 decoders of GStreamer 1.28.9 deadlock at times when a video starts: the decoding thread and the thread that shows pictures wait for each other, and stopping the player then blocks the page. Check this again before removing it.
 
+GstPlay seeks after the pipeline is paused, for which every sink needs a picture or sound from the old position. A page that removes this data at once left the seek waiting for good. `push_seek` in `player.rs` seeks the pipeline itself after 250 ms.
+
 Run `cargo test --release --locked --bin wisp streaming -- --ignored --nocapture --skip streaming_site`.

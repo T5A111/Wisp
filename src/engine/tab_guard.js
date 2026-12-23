@@ -63,6 +63,13 @@
         return false;
     }
 
+    // Pages set their own switches and lists, for example to show a saved preference. Such a
+    // choice only counts after an event says that it was made here.
+    function chosenByPage(el) {
+        const type = (el.type || '').toLowerCase();
+        return (el.localName === 'select' || type === 'checkbox' || type === 'radio') && !el[DIRTY];
+    }
+
     function markTarget(target) {
         if (!target || target.nodeType !== 1) return;
         const tag = target.localName;
@@ -224,7 +231,7 @@
                 for (const el of doc.querySelectorAll('input,textarea,select,[contenteditable]')) {
                     const tag = el.localName;
                     if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-                        if (isDirtyControl(el)) {
+                        if (isDirtyControl(el) && !(depth === 0 && chosenByPage(el))) {
                             reasons.add(tag === 'input' && (el.type || '').toLowerCase() === 'file' ? 'upload' : 'input');
                             break;
                         }

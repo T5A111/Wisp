@@ -424,6 +424,44 @@ fn show(window: isize) {
     }
 }
 
+/// Start again once this process has ended, with a new version if there is one.
+pub fn restart() {
+    if cfg!(test) {
+        return;
+    }
+    let start = || {
+        std::process::Command::new(super::install::starter()?)
+            .arg(format!("--after={}", std::process::id()))
+            .arg(format!("--user={}", current()))
+            .spawn()
+    };
+    if let Err(e) = start() {
+        eprintln!("Restart: {e}");
+    }
+}
+
+/// Delete everything that Wisp keeps on this computer. The installer asked the user.
+#[cfg(windows)]
+pub fn erase_everything() -> io::Result<()> {
+    // Another place may hold more than Wisp put there.
+    if std::env::var_os("WISP_DATA").is_some() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let root = root().ok_or(io::ErrorKind::NotFound)?;
+    if !root.exists() {
+        return Ok(());
+    }
+    let users: Vec<String> = list_in(&root).into_iter().map(|u| u.id).collect();
+    let mut locks = vec![];
+    for id in &users {
+        let folder = folder_in(&root, id);
+        locks.push(lock(&folder)?.ok_or(io::ErrorKind::ResourceBusy)?);
+    }
+    super::credentials::forget_all(&users)?;
+    drop(locks);
+    fs::remove_dir_all(root)
+}
+
 /// Open the window of a user, in a process of its own.
 pub fn open(id: &str) -> io::Result<()> {
     if cfg!(test) {

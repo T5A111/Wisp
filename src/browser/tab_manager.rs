@@ -161,6 +161,9 @@ impl Tabs {
         if resume {
             recovery = db.last_session().unwrap_or_default();
         }
+        if db.option("resume_once") == Some(1) {
+            db.set_option("resume_once", 0);
+        }
         let persist_enabled = recovery.is_empty();
         if let Err(e) = db.mark_session_active() {
             eprintln!("Session: {e}");

@@ -60,6 +60,15 @@ pub enum Action {
     Section(usize),
     Library(super::library::Change),
     Mute(u64),
+    #[cfg(windows)]
+    CheckUpdate,
+    #[cfg(windows)]
+    RenewRules,
+    /// Install new versions in the background, or not.
+    #[cfg(windows)]
+    AutoUpdate(bool),
+    Licenses,
+    Restart,
     /// Continue with the last tabs at the next start, or not.
     Startup(bool),
     /// Choose, open or reset it.
@@ -509,7 +518,10 @@ impl Chrome {
             #[cfg(windows)]
             Action::Accounts(at) => self.dialog = Some(Dialog::Accounts(at)),
             #[cfg(windows)]
-            Action::DefaultBrowser => unreachable!("host settings"),
+            Action::DefaultBrowser
+            | Action::CheckUpdate
+            | Action::RenewRules
+            | Action::AutoUpdate(_) => unreachable!("host settings"),
             Action::Match(_)
             | Action::Clear
             | Action::Center
@@ -517,6 +529,8 @@ impl Chrome {
             | Action::Library(_)
             | Action::Mute(_)
             | Action::Startup(_)
+            | Action::Licenses
+            | Action::Restart
             | Action::DownloadFolder(_)
             | Action::Drm
             | Action::Filter

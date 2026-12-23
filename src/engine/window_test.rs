@@ -25,6 +25,8 @@ mod print;
 mod security;
 #[path = "settings_test.rs"]
 mod settings;
+#[path = "site_test.rs"]
+mod site;
 #[path = "stream_test.rs"]
 mod stream;
 #[path = "stress_test.rs"]

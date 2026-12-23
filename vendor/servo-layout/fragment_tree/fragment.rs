@@ -529,6 +529,61 @@ impl TextFragment {
         Au::from_f64_px(dx.to_f64_px().hypot(dy.to_f64_px()))
     }
 
+    /// The area of these characters of the DOM node, relative to the parent of this fragment.
+    /// `None` if this [`TextFragment`] has none of them.
+    pub(crate) fn area_of_characters(
+        &self,
+        wanted: Option<(Utf32CodeUnits, Utf32CodeUnits)>,
+    ) -> Option<PhysicalRect<Au>> {
+        let rect = self.base.rect();
+        let Some((start, end)) = wanted else {
+            return Some(rect);
+        };
+        let own = &self.character_range_in_dom_node;
+        let to_dom = |offset| self.run_data.map_transformed_offset_to_dom_offset(offset);
+        let (first, last) = (to_dom(own.start), to_dom(own.end));
+        let (from, to) = (start.max(first), end.min(last));
+        if from > to || (from == to && start != end) {
+            return None;
+        }
+        let Some(slice) = self.shaped_text_slice.as_ref() else {
+            return Some(rect);
+        };
+
+        let is_rtl = slice.is_rtl();
+        let edge_before = |wanted: Utf32CodeUnits| {
+            let mut offset = Au::zero();
+            let mut found = None;
+            for (characters, advance) in
+                slice.glyph_character_range_and_offsets(own.start, self.justification_adjustment)
+            {
+                let (begin, end) = (to_dom(characters.start), to_dom(characters.end));
+                if begin <= wanted && wanted <= end {
+                    let part = (wanted.0 - begin.0) as f32 / (end.0 - begin.0).max(1) as f32;
+                    let part = if is_rtl { 1. - part } else { part };
+                    found = Some(offset + advance.scale_by(part));
+                    if wanted < end {
+                        break;
+                    }
+                }
+                offset += advance;
+            }
+            // A space at the end of the line has no glyph.
+            found.unwrap_or(if is_rtl { Au::zero() } else { offset })
+        };
+        let (from, to) = (edge_before(from), edge_before(to));
+        let (from, to) = (from.min(to), from.max(to));
+        let mut area = rect;
+        if self.style().writing_mode.is_horizontal() {
+            area.origin.x += from;
+            area.size.width = to - from;
+        } else {
+            area.origin.y += from;
+            area.size.height = to - from;
+        }
+        Some(area)
+    }
+
     /// Given a point relative to this [`TextFragment`], find the most appropriate
     /// character offset.
     ///

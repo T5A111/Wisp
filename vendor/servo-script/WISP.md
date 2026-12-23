@@ -60,3 +60,48 @@ Remove this override when upstream has these three fixes and can replay a video 
 - htmlmediaelement.rs, dom/audio/audiocontext.rs: every player is a `Source` of
   servo-media-player/sound.rs, which reports pages with sound and silences them for the embedder.
   The `muted` attribute goes through it too, so that a page cannot undo the choice of the user.
+
+## Typing in editing hosts
+
+Servo has the commands of `execCommand` behind `dom_exec_command_enabled`, which Wisp turns on. What the
+user does in a `contenteditable` element is in dom/document/host_editing.rs:
+
+- `beforeinput` and `input` carry the text, the files of a paste and the target ranges (inputevent.rs). An
+  editor that cancels the event has handled the key, so that Space does not scroll the page.
+- The caret moves by character, word, line, page and document, also over empty lines and elements that
+  cannot be edited. Lines are found by asking layout for the boxes of the text and for the text at a point.
+- Input methods. The text being composed is found again before the caret after each change, because editors
+  build their nodes anew.
+- Cut, paste of plain text and select all stay inside the editing host.
+- execcommand/contenteditable/range.rs restored a font size of 7 after a selection was replaced.
+- layout_dom/servo_layout_node.rs names the empty line with the caret, which servo-layout paints.
+
+- `Selection.modify`, which Lexical and others use to delete and to move the caret.
+- `dom_composition_event_enabled` is on. React only passes composition events on if `CompositionEvent`
+  exists, so its editors lost everything written with an input method.
+- A focus change decides again whether the caret is shown. It is set before the element gets the focus.
+- Where a line breaks inside of a text, the selection knows on which of the two lines the caret is.
+
+Not there: undo for a plain `contenteditable` (editors have their own), and HTML when a page or a plain
+`contenteditable` is copied or pasted. What an editor writes to the clipboard as HTML or in a form of its
+own stays available to pages in the same Wisp window, while the system gets the plain text.
+
+## Boxes and text of a selection
+
+- dom/range/range.rs: the rectangles of a range contain its text, also of a part of a text node, and only
+  the elements that are selected. Text had none before. `WANTED_CHARACTERS` tells layout which part.
+- dom/selection.rs: the text of a selection has a line for each block, a blank line between paragraphs and
+  tabs between table cells. It was one long line.
+
+## Styles in a shadow root
+
+css/stylesheetlist.rs, html/document_metadata/htmlstyleelement.rs and htmllinkelement.rs: a style element or
+link that a script adds to a shadow root, removes from it or changes there marks the shadow root as changed.
+Before, its elements kept the old styles until something else restyled them.
+
+## Pages that never stop
+
+event_loop/script_thread.rs: messages of the constellation wait behind a running script, so a page with an
+endless loop kept its thread and memory for good after its tab was closed. `interrupt_script` lets the
+running script look for such a message. The script ends if its page is closed, or if the user loads another
+page in its place or reloads it after more than three seconds. Messages read early are handled first and in order.

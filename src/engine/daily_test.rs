@@ -275,7 +275,9 @@ fn last_tabs() {
     let page = |name: &str| format!("http://{name}.localhost:9/");
     let Ok(stage) = std::env::var("WISP_TEST_STAGE") else {
         let dir = tempfile::tempdir().unwrap();
-        for stage in ["fill", "resume", "link", "closed", "empty"] {
+        for stage in [
+            "fill", "resume", "link", "once", "again", "not", "closed", "empty",
+        ] {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["last_tabs", "--ignored", "--nocapture"])
                 .env("WISP_TEST_STAGE", stage)
@@ -324,6 +326,28 @@ fn last_tabs() {
             let h = b.host();
             assert_eq!(h.tabs.items.len(), 4);
             assert_eq!(h.tabs.current().url.scheme(), "data");
+        }
+        // Without the setting, the tabs only come back after a restart from Wisp.
+        "once" => {
+            let h = b.host();
+            assert_eq!(urls(h).len(), 3);
+            h.action(Action::Startup(false));
+            assert!(h.action(Action::Restart));
+            println!("{stage} ok");
+            return;
+        }
+        "again" => {
+            let h = b.host();
+            assert_eq!(urls(h).len(), 3);
+            assert!(!h.chrome.modal());
+        }
+        "not" => {
+            let h = b.host();
+            assert!(urls(h).is_empty() && !h.chrome.modal());
+            for url in &all {
+                h.open_tab(Url::parse(url).unwrap(), false);
+            }
+            h.action(Action::Startup(true));
         }
         "closed" => {
             // Closing the last tab means that nothing is left to continue with.

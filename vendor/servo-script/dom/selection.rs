@@ -5,6 +5,7 @@
 use std::cell::{Cell, LazyCell};
 use std::cmp::Ordering;
 
+use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bitflags::bitflags;
 use dom_struct::dom_struct;
@@ -18,6 +19,9 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::text::{
     AssumeUnder4GB, RangeAny, Utf16CodeUnits, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset,
 };
+
+use style::values::computed::Display;
+use style::values::specified::box_::DisplayOutside;
 
 use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
@@ -40,7 +44,7 @@ use crate::dom::range::Range;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionBoundary, SelectionRange};
 use crate::dom::staticrange::StaticRange;
 use crate::dom::traversal::FlatTreeForSelectionNoGcTraversal;
-use crate::dom::types::{HTMLInputElement, HTMLTextAreaElement, ShadowRoot};
+use crate::dom::types::{HTMLInputElement, HTMLParagraphElement, HTMLTextAreaElement, ShadowRoot};
 use crate::dom::{
     CharacterData, Element, FlatTreeParent, Node, NodeDamage, NodeFlags, NodeTraits, StartOrEnd,
 };
@@ -89,6 +93,14 @@ pub(crate) struct Selection {
     /// Whether or not this [`Selection`] needs to remark DOM nodes with selection flags
     /// after a change to its underlying [`Range`].
     visible_selection_dirty: Cell<bool>,
+    /// The text that an input method is composing in an editing host.
+    composition: DomRefCell<Option<String>>,
+    /// The caret is shown at the end of a line that breaks at its position, and not at the
+    /// start of the next line.
+    caret_at_line_end: Cell<bool>,
+    /// Where the caret was before it moved up or down, so that it can return there.
+    #[no_trace]
+    caret_column: Cell<Option<Au>>,
 }
 
 impl Selection {
@@ -103,6 +115,9 @@ impl Selection {
             direction: Cell::new(Direction::Directionless),
             has_scheduled_selectionchange_event: Cell::new(false),
             visible_selection_dirty: Cell::new(false),
+            composition: Default::default(),
+            caret_at_line_end: Cell::new(false),
+            caret_column: Cell::new(None),
         }
     }
 
@@ -112,6 +127,32 @@ impl Selection {
             Box::new(Selection::new_inherited(document)),
             &*document.global(),
         )
+    }
+
+    pub(crate) fn composition(&self) -> Option<String> {
+        self.composition.borrow().clone()
+    }
+
+    pub(crate) fn set_composition(&self, text: Option<String>) {
+        *self.composition.borrow_mut() = text;
+    }
+
+    pub(crate) fn caret_at_line_end(&self) -> bool {
+        self.caret_at_line_end.get()
+    }
+
+    pub(crate) fn set_caret_at_line_end(&self, at_end: bool) {
+        if self.caret_at_line_end.replace(at_end) != at_end {
+            self.document.window().layout().set_needs_new_display_list();
+        }
+    }
+
+    pub(crate) fn caret_column(&self) -> Option<Au> {
+        self.caret_column.get()
+    }
+
+    pub(crate) fn set_caret_column(&self, column: Option<Au>) {
+        self.caret_column.set(column);
     }
 
     pub(crate) fn visible_selection_dirty(&self) -> bool {
@@ -284,6 +325,8 @@ impl Selection {
     }
 
     fn selection_boundaries_changed(&self) {
+        self.caret_at_line_end.set(false);
+        self.caret_column.set(None);
         self.set_visible_selection_dirty();
         self.queue_selectionchange_task();
 
@@ -343,6 +386,7 @@ impl Selection {
             return;
         }
 
+        let painted_caret = self.paints_caret.get();
         self.paints_caret.set(
             self.range
                 .borrow()
@@ -362,6 +406,11 @@ impl Selection {
             self.paints_caret.get(),
         );
         self.set_visible_range(no_gc, flat_tree_selection);
+
+        // The caret on a line without text does not belong to any text run.
+        if painted_caret || self.paints_caret.get() {
+            self.document.window().layout().set_needs_new_display_list();
+        }
     }
 
     fn should_paint_caret(&self, range: &SelectionRange, no_gc: &NoGC) -> bool {
@@ -1449,8 +1498,32 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         )
     }
 
+    /// <https://w3c.github.io/selection-api/#dom-selection-modify>
+    fn Modify(
+        &self,
+        cx: &mut JSContext,
+        alter: DOMString,
+        direction: DOMString,
+        granularity: DOMString,
+    ) {
+        self.document.modify_selection(
+            cx,
+            self,
+            &alter.to_string().to_ascii_lowercase(),
+            &direction.to_string().to_ascii_lowercase(),
+            &granularity.to_string().to_ascii_lowercase(),
+        );
+    }
+
     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
     fn Stringifier(&self, cx: &mut JSContext) -> DOMString {
+        self.text(cx, true)
+    }
+}
+
+impl Selection {
+    /// The selected text. Paragraphs have a blank line between them if wanted.
+    pub(crate) fn text(&self, cx: &mut JSContext, blank_lines: bool) -> DOMString {
         // Flush all layout before stringifying so that rendered text is up-to-date.
         self.document
             .window()
@@ -1472,8 +1545,14 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
 
         let mut user_select_cache = Default::default();
         let mut string = DOMString::new();
+        let mut blocks = SelectedBlocks::new(cx.no_gc(), &visible_selection, blank_lines);
         for node in visible_selection.traversal() {
-            visible_selection.append_rendered_node_text(&node, &mut user_select_cache, &mut string);
+            visible_selection.append_rendered_node_text(
+                &node,
+                &mut user_select_cache,
+                &mut blocks,
+                &mut string,
+            );
         }
 
         string
@@ -1487,6 +1566,10 @@ impl<'dom> LayoutDom<'dom, Selection> {
 
     pub(crate) fn paints_caret_for_layout(&self) -> bool {
         self.unsafe_get().paints_caret.get()
+    }
+
+    pub(crate) fn caret_at_line_end_for_layout(&self) -> bool {
+        self.unsafe_get().caret_at_line_end.get()
     }
 }
 
@@ -1717,6 +1800,7 @@ impl<'no_gc> FlatTreeSelection<'no_gc> {
         &self,
         node: &Node,
         user_select_cache: &mut FxHashMap<UnrootedDom<'no_gc, Node>, UsedUserSelect>,
+        blocks: &mut SelectedBlocks<'no_gc>,
         output: &mut DOMString,
     ) {
         if node.used_user_select(self.no_gc, user_select_cache) == UsedUserSelect::None {
@@ -1727,13 +1811,20 @@ impl<'no_gc> FlatTreeSelection<'no_gc> {
                 let character_data = node
                     .downcast::<CharacterData>()
                     .expect("NodeTypeId::CharacterData should downcast to CharacterData");
-                self.append_character_data_text(character_data, output);
+                let mut text = DOMString::new();
+                self.append_character_data_text(character_data, &mut text);
+                if !text.is_empty() {
+                    blocks.separate(node, output);
+                    output.push_str(&text.str());
+                }
             },
             NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLBRElement))
                 if node.is_being_rendered(None) =>
             {
+                blocks.separate(node, output);
                 output.push_str("\n")
             },
+            NodeTypeId::Element(_) => blocks.enter(node, output),
             _ => {},
         }
     }
@@ -1769,6 +1860,103 @@ impl<'no_gc> FlatTreeSelection<'no_gc> {
             end: end_position,
             finished: false,
             skip_subtree: false,
+        }
+    }
+}
+
+/// Wisp: the blocks that a selection crosses, which break the lines of its text.
+struct SelectedBlocks<'no_gc> {
+    no_gc: &'no_gc NoGC,
+    last: Option<UnrootedDom<'no_gc, Node>>,
+    /// The parent of the table cell that the selection has reached.
+    row: Option<UnrootedDom<'no_gc, Node>>,
+    blank_lines: bool,
+}
+
+impl<'no_gc> SelectedBlocks<'no_gc> {
+    fn new(
+        no_gc: &'no_gc NoGC,
+        selection: &FlatTreeSelection<'no_gc>,
+        blank_lines: bool,
+    ) -> Self {
+        let row = selection
+            .start
+            .container
+            .ancestors_in_flat_tree_unrooted(no_gc)
+            .find(|node| Self::display(node) == Some(Display::TableRow));
+        Self {
+            no_gc,
+            last: None,
+            row,
+            blank_lines,
+        }
+    }
+
+    fn display(node: &Node) -> Option<Display> {
+        let style = node.downcast::<Element>()?.style_without_reflow()?;
+        Some(style.get_box().display)
+    }
+
+    /// Cells of a row are separated by tabs, also if they have no text.
+    fn enter(&mut self, node: &Node, output: &mut DOMString) {
+        if Self::display(node) != Some(Display::TableCell) {
+            return;
+        }
+        let row = node.ancestors_in_flat_tree_unrooted(self.no_gc).next();
+        if row.is_some() && row == self.row {
+            output.push_str("\t");
+        } else {
+            self.row = row;
+        }
+    }
+
+    /// Begin a new line if there is the edge of a block between the last text and this node.
+    fn separate(&mut self, node: &Node, output: &mut DOMString) {
+        let ancestors = |node: &Node| -> Vec<_> {
+            node.ancestors_in_flat_tree_unrooted(self.no_gc).collect()
+        };
+        let last = self
+            .last
+            .replace(DomRoot::from_ref(node).as_unrooted(self.no_gc));
+        let Some(last) = last else {
+            return;
+        };
+        let (before, after) = (ancestors(&last), ancestors(node));
+        if before.first() == after.first() {
+            return;
+        }
+        let mut lines = 0;
+        let mut only_cells = false;
+        let crossed = before
+            .iter()
+            .filter(|node| !after.contains(node))
+            .chain(after.iter().filter(|node| !before.contains(node)));
+        for block in crossed {
+            let Some(display) = Self::display(block) else {
+                continue;
+            };
+            if display == Display::TableCell {
+                only_cells = true;
+            } else if display == Display::TableRow {
+                only_cells = false;
+                lines = lines.max(1);
+                break;
+            } else if display.outside() == DisplayOutside::Block {
+                let blank_line = self.blank_lines && block.is::<HTMLParagraphElement>();
+                lines = lines.max(if blank_line { 2 } else { 1 });
+            }
+        }
+        if only_cells {
+            return;
+        }
+        let present = output
+            .str()
+            .chars()
+            .rev()
+            .take_while(|character| *character == '\n')
+            .count();
+        for _ in present..lines {
+            output.push_str("\n");
         }
     }
 }

@@ -4,6 +4,8 @@ use resvg::{
 };
 use std::{env, fs, path::PathBuf};
 
+include!("resource.rs");
+
 fn main() {
     #[cfg(feature = "video-interop-test")]
     if env::var("TARGET").unwrap().ends_with("-windows-msvc") {
@@ -41,6 +43,8 @@ fn main() {
     if env::var("TARGET").unwrap().ends_with("-windows-msvc") {
         let manifest =
             PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("assets/wisp.manifest");
+        println!("cargo:rerun-if-changed=resource.rs");
+        resources(&manifest.with_file_name("app.svg"), "Wisp");
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
     }

@@ -17,3 +17,6 @@ for the embedder to request it per WebView.
 WISP_PRIVATE makes every new page private, which Servo supports internally but
 does not expose. Local storage, session storage, cookies and the HTTP cache of
 private pages stay in memory. Private windows set it before Servo starts.
+
+WISP_INTERRUPT_SCRIPT is called after a script thread got a message that closes or
+replaces a page. The function comes from servo-script, which this crate cannot name.

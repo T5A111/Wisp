@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>editing</title>
+<style>
+  div[contenteditable] { width: 320px; min-height: 160px; border: 1px solid; font: 16px/20px sans-serif }
+  #narrow { width: 150px }
+</style>
+<div id="a" contenteditable><p>first line of text</p><p>second</p><p><br></p><p>last <b>bold</b> end</p></div>
+<div id="narrow" contenteditable><p>one two three four five six seven eight nine</p></div>
+<table id="t"><tr><td>a<td><td>c<tr><td>d<td>e<td>f</table>
+<div id="d"><div>x<br></div><div><br></div><div>y</div></div>
+<script>
+  // The caret as paragraph:offset.
+  const at = (node, offset) => {
+    const lines = [...a.children];
+    const line = lines.findIndex(p => p.contains(node));
+    if (line < 0) return (node?.id || node?.nodeName) + ':' + offset;
+    const range = document.createRange();
+    range.setStart(lines[line], 0);
+    range.setEnd(node, offset);
+    return line + ':' + range.toString().length;
+  };
+  const caret = () => {
+    const s = getSelection();
+    return at(s.anchorNode, s.anchorOffset) + (s.isCollapsed ? '' : '..' + at(s.focusNode, s.focusOffset));
+  };
+  const text = () => [...a.childNodes].map(p => p.innerHTML ?? p.data).join('|');
+  const copied = element => {
+    const s = getSelection();
+    s.selectAllChildren(element);
+    const text = s.toString();
+    s.removeAllRanges();
+    return text;
+  };
+  // The line of the caret in the narrow box.
+  const line = () => Math.floor((getSelection().getRangeAt(0).getBoundingClientRect().y + 1 - narrow.children[0].getBoundingClientRect().y) / 20);
+  const events = [];
+  for (const type of ['beforeinput', 'input'])
+    a.addEventListener(type, e => events.push(type + ':' + e.inputType + ':' + e.data));
+  let refuse = false;
+  a.addEventListener('beforeinput', e => refuse && e.preventDefault());
+</script>

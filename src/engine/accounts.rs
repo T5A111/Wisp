@@ -216,7 +216,7 @@ impl ServoHost {
         self.tabs.drm.set(db.option("drm").unwrap_or(1) != 0);
         let filter = &self.tabs.filter;
         let block = db.option("block").unwrap_or(1) != 0;
-        filter.enabled.set(filter.easylist && block);
+        filter.enabled.set(filter.easylist.get() && block);
         filter.set_sites(&db.text_option("allow-ads").unwrap_or_default());
         self.tabs.permissions.reload(db);
         let delay = db.option("delay").unwrap_or(300).clamp(1, 86400);

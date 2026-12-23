@@ -3,8 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use core::fmt;
-#[cfg(feature = "webgpu")]
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::option::Option;
 use std::result::Result;
 use std::time::Instant;
@@ -448,6 +448,10 @@ pub(crate) struct ScriptThreadReceivers {
     #[no_trace]
     pub(crate) constellation_receiver: RoutedReceiver<ScriptThreadMessage>,
 
+    /// Messages from the constellation that were taken while a script was running.
+    #[no_trace]
+    pub(crate) early_messages: RefCell<VecDeque<ScriptThreadMessage>>,
+
     /// The [`Receiver`] which receives incoming messages from the `ImageCache`.
     #[no_trace]
     pub(crate) image_cache_receiver: Receiver<ImageCacheResponseMessage>,
@@ -466,6 +470,16 @@ pub(crate) struct ScriptThreadReceivers {
 }
 
 impl ScriptThreadReceivers {
+    /// Whether the constellation has sent a message like this one, which the event loop
+    /// cannot handle before the running script ends.
+    pub(crate) fn any_waiting(&self, like: impl Fn(&ScriptThreadMessage) -> bool) -> bool {
+        let mut early = self.early_messages.borrow_mut();
+        while let Ok(Ok(message)) = self.constellation_receiver.try_recv() {
+            early.push_back(message);
+        }
+        early.iter().any(like)
+    }
+
     /// Block until a message is received by any of the receivers of this [`ScriptThreadReceivers`]
     /// or the given [`TaskQueue`] or [`TimerScheduler`]. Return the first message received.
     pub(crate) fn recv(
@@ -474,6 +488,9 @@ impl ScriptThreadReceivers {
         timer_scheduler: &TimerScheduler,
         fully_active: &FxHashSet<PipelineId>,
     ) -> MixedMessage {
+        if let Some(message) = self.early_messages.borrow_mut().pop_front() {
+            return MixedMessage::FromConstellation(message);
+        }
         let mut select = Select::new();
 
         let task_recv = task_queue.select();
@@ -546,6 +563,9 @@ impl ScriptThreadReceivers {
         task_queue: &TaskQueue<MainThreadScriptMsg>,
         fully_active: &FxHashSet<PipelineId>,
     ) -> Option<MixedMessage> {
+        if let Some(message) = self.early_messages.borrow_mut().pop_front() {
+            return MixedMessage::FromConstellation(message).into();
+        }
         if let Ok(message) = self.constellation_receiver.try_recv() {
             let message = message
                 .inspect_err(|e| {

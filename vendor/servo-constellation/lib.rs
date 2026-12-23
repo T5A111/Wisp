@@ -31,6 +31,10 @@ mod sharedworker;
 pub static WISP_PRIVATE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// How to interrupt the script of an event loop in this process. The script crate has it.
+pub static WISP_INTERRUPT_SCRIPT: std::sync::OnceLock<fn(servo_base::id::ScriptEventLoopId)> =
+    std::sync::OnceLock::new();
+
 pub use crate::constellation::{Constellation, InitialConstellationState};
 pub use crate::embedder::ConstellationToEmbedderMsg;
 pub use crate::event_loop::EventLoop;

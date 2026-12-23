@@ -52,7 +52,7 @@ mod url;
 mod window_named_properties;
 mod xpath;
 
-pub use event_loop::script_thread::ScriptThread;
+pub use event_loop::script_thread::{ScriptThread, interrupt_script};
 pub(crate) use script_bindings::DomTypes;
 pub(crate) use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
 

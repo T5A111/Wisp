@@ -50,6 +50,7 @@ impl Drop for EventLoop {
         if let Err(error) = self.script_chan.send(ScriptThreadMessage::ExitScriptThread) {
             error!("Did not successfully request EventLoop exit: {error}");
         }
+        self.interrupt_script();
     }
 }
 
@@ -199,7 +200,24 @@ impl EventLoop {
 
     /// Send a message to the event loop.
     pub fn send(&self, msg: ScriptThreadMessage) -> Result<(), SendError> {
-        self.script_chan.send(msg)
+        let interrupts = matches!(
+            msg,
+            ScriptThreadMessage::ExitPipeline(..) |
+                ScriptThreadMessage::SpawnPipeline(..) |
+                ScriptThreadMessage::Reload(..)
+        );
+        self.script_chan.send(msg)?;
+        if interrupts {
+            self.interrupt_script();
+        }
+        Ok(())
+    }
+
+    /// A script that never returns must still notice that its page is closed.
+    fn interrupt_script(&self) {
+        if let Some(interrupt) = crate::WISP_INTERRUPT_SCRIPT.get() {
+            interrupt(self.id);
+        }
     }
 
     /// If this is [`EventLoop`] is in another process, send a message to its `BackgroundHangMonitor`,

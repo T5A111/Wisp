@@ -310,6 +310,11 @@ impl DocumentFocusHandler {
         );
 
         *self.focused_area.borrow_mut() = new_focusable_area;
+
+        // The caret is only shown in the editing host that has the focus.
+        if let Some(selection) = self.window.Document().selection() {
+            selection.set_visible_selection_dirty();
+        }
     }
 
     /// Get the last sequence number sent to the constellation.
@@ -602,6 +607,17 @@ impl DocumentFocusHandler {
                 _ => None,
             };
 
+            if let FocusableArea::Node { node, .. } = entry &&
+                let Some(element) = node.downcast::<HTMLElement>() &&
+                element.is_editing_host()
+            {
+                let document = element.owner_document();
+                document.end_composition(cx);
+                document
+                    .embedder_controls()
+                    .hide_embedder_control_for_element(element.upcast());
+            }
+
             // Step 2.4: If blur event target is not null, fire a focus event named blur at
             // blur event target, with related blur target as the related target.
             //
@@ -655,6 +671,13 @@ impl DocumentFocusHandler {
                 // Step 4.1.2: Designate entry as the focused area of the document.
                 if !for_system_focus_change {
                     self.set_focused_area(cx.no_gc(), entry.clone());
+                }
+                if let Some(element) = entry.element() &&
+                    let Some(element) = element.downcast::<HTMLElement>() &&
+                    element.is_editing_host()
+                {
+                    let document = element.owner_document();
+                    document.offer_input_method(cx, element.upcast(), None);
                 }
             }
 

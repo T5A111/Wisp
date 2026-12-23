@@ -103,6 +103,10 @@ pub struct ServoHost {
     tabs: Tabs,
     pending: Rc<RefCell<Vec<(WebView, libservo::WebViewId)>>>,
     exiting: bool,
+    /// Start again after this window has closed.
+    restart: bool,
+    #[cfg(windows)]
+    pub updates: crate::browser::updates::Updates,
     content: Rc<OffscreenRenderingContext>,
     viewport: Viewport,
     repaint: Option<Instant>,
@@ -141,6 +145,12 @@ pub struct ServoHost {
     pub modifiers: ModifiersState,
 }
 
+/// Whether the keyboard belongs to the window. Tests may have to do without it while somebody
+/// uses the computer.
+fn in_front(window: &Window) -> bool {
+    window.has_focus() || (cfg!(test) && std::env::var_os("WISP_TEST_FOCUS").is_some())
+}
+
 impl ServoHost {
     pub fn new(events: &ActiveEventLoop, waker: Waker, url: Url) -> Result<Self, Box<dyn Error>> {
         let attrs = Window::default_attributes()
@@ -155,6 +165,15 @@ impl ServoHost {
                 .with_undecorated_shadow(true)
                 .with_corner_preference(CornerPreference::Round)
         };
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            let icon =
+                |side| winit::window::Icon::from_resource(1, Some(PhysicalSize::new(side, side)));
+            attrs
+                .with_window_icon(icon(32).ok())
+                .with_taskbar_icon(icon(256).ok())
+        };
         let window = Rc::new(events.create_window(attrs)?);
         let size = window.inner_size();
         let context = Rc::new(
@@ -168,6 +187,24 @@ impl ServoHost {
         context
             .make_current()
             .map_err(|e| format!("Cannot activate GL context: {e:?}"))?;
+        // The driver of NVIDIA runs OpenGL on a thread of its own. While it does, the
+        // memory that it keeps for each other thread of the program, 73 KB, is not freed
+        // when that thread ends, and every page has some. Messages that have to come in
+        // order stop that. There are none to come.
+        #[cfg(windows)]
+        if std::env::var_os("WISP_GL_THREAD").is_none() {
+            use egui_glow::glow::*;
+            let gl = context.glow_gl_api();
+            // SAFETY: The context is current and knows the functions.
+            unsafe {
+                if gl.supports_debug() {
+                    gl.debug_message_control(DONT_CARE, DONT_CARE, DONT_CARE, &[], false);
+                    gl.enable(DEBUG_OUTPUT);
+                    gl.enable(DEBUG_OUTPUT_SYNCHRONOUS);
+                    gl.get_error();
+                }
+            }
+        }
         #[cfg(test)]
         if std::env::var_os("WISP_TEST_GPU46").is_some() {
             use egui_glow::glow::{HasContext, RENDERER, VENDOR, VERSION};
@@ -199,6 +236,21 @@ impl ServoHost {
         let content = Rc::new(context.offscreen_context(viewport.size));
         let pending = Rc::new(RefCell::new(vec![]));
         let mut tabs = Tabs::new(waker.proxy.clone())?;
+        #[cfg(windows)]
+        let updates = crate::browser::updates::Updates::new(tabs.db.option("updates") != Some(0));
+        #[cfg(all(windows, not(test)))]
+        {
+            let proxy = waker.proxy.clone();
+            if !crate::browser::private::on() {
+                let block = tabs.db.option("block") != Some(0);
+                updates.watch(&tabs.runtime, proxy.clone(), block);
+                crate::browser::default_app::follow();
+            }
+            tabs.runtime.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ = proxy.send_event(Event::Proven);
+            });
+        }
         #[cfg(all(windows, not(test)))]
         if !crate::browser::private::on() {
             if let Err(e) = crate::browser::inbox::listen(&tabs.runtime, waker.proxy.clone()) {
@@ -235,6 +287,10 @@ impl ServoHost {
         chrome.engine = tabs.db.option("engine").unwrap_or(0).min(2) as usize;
         chrome.bookmarks = tabs.db.bookmarks()?;
         chrome.settings.load_users();
+        #[cfg(windows)]
+        {
+            chrome.settings.updates = Some(updates.clone());
+        }
         let delegate = Rc::new_cyclic(|owner| Delegate {
             prompts: Default::default(),
             files: Default::default(),
@@ -306,6 +362,11 @@ impl ServoHost {
             dom_geolocation_enabled: true,
             dom_notification_enabled: true,
             dom_permissions_enabled: true,
+            // Typing in the editors of web pages.
+            dom_exec_command_enabled: true,
+            dom_composition_event_enabled: true,
+            // Many sites style their components this way.
+            dom_adoptedstylesheet_enabled: true,
             // Prefer Servo's geometry and observer lifecycle in every realm.
             // Keep the previous script implementation for comparison tests.
             dom_intersection_observer_enabled: !fallback,
@@ -370,6 +431,7 @@ impl ServoHost {
             }
             opts.storage_directory = Some(dir.clone());
         }
+        let _ = servo_constellation::WISP_INTERRUPT_SCRIPT.set(script::interrupt_script);
         let builder = ServoBuilder::default().opts(opts).preferences(prefs);
         #[cfg(windows)]
         let builder = {
@@ -492,7 +554,7 @@ impl ServoHost {
             chrome.open_recovery();
         }
         delegate.active.set(Some(view.id()));
-        view.set_focused(!native && !chrome.modal() && window.has_focus());
+        view.set_focused(!native && !chrome.modal() && in_front(&window));
         servo.spin_event_loop();
         window.request_redraw();
         let mut host = Self {
@@ -525,6 +587,9 @@ impl ServoHost {
             tabs,
             pending,
             exiting: false,
+            restart: false,
+            #[cfg(windows)]
+            updates,
             viewport,
             content,
             repaint: None,
@@ -603,13 +668,13 @@ impl ServoHost {
         } else {
             return;
         }
-        self.sync_focus(self.window.has_focus());
+        self.sync_focus(in_front(&self.window));
         self.pump();
     }
 
     fn page_input_ready(&self) -> bool {
         !self.tabs.current().native()
-            && self.window.has_focus()
+            && in_front(&self.window)
             && !self.chrome.editing
             && !self.chrome.modal()
             && !self.tabs.current().home
@@ -876,7 +941,7 @@ impl ServoHost {
                 .set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
         }
         self.sync_viewport();
-        self.sync_focus(self.window.has_focus());
+        self.sync_focus(in_front(&self.window));
         self.window.request_redraw();
     }
     /// Give the window back. The page may be the one that left already.
@@ -992,7 +1057,7 @@ impl ServoHost {
                 self.view.hide();
             }
             self.delegate.main_dirty.set(true);
-            self.sync_focus(self.window.has_focus());
+            self.sync_focus(in_front(&self.window));
         }
         self.window.request_redraw();
     }
@@ -1356,9 +1421,23 @@ impl ServoHost {
             #[cfg(windows)]
             Event::Backup(outcome) => self.backup(outcome),
             Event::Library(outcome) => self.arrived(outcome),
+            // Only the settings show it.
+            Event::Updated if !self.tabs.current().settings => return false,
+            Event::Updated => {}
+            Event::Proven => {
+                crate::browser::install::proven();
+                return false;
+            }
+            Event::Rules(result) => {
+                if result.is_ok() {
+                    let block = self.tabs.db.option("block") != Some(0);
+                    self.tabs.filter.reload(block);
+                }
+                self.chrome.settings.rules = result.err();
+            }
             Event::Picked(token, paths) => {
                 self.delegate.files.picked(token, paths);
-                self.sync_focus(self.window.has_focus());
+                self.sync_focus(in_front(&self.window));
                 self.pump();
             }
             Event::Download(download) => {
@@ -1474,7 +1553,7 @@ impl ServoHost {
         self.view
             .set_hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32));
         self.sync_native();
-        self.sync_focus(self.window.has_focus());
+        self.sync_focus(in_front(&self.window));
 
         use crate::browser::users;
         self.window.set_title(
@@ -1569,12 +1648,16 @@ impl ServoHost {
                 return false;
             }
         }
+        if matches!(action, Action::Dismiss) {
+            // The user stays, for example because of a download.
+            self.restart = false;
+        }
         let closing = matches!(action, Action::Close)
             || (matches!(action, Action::CloseTab(_)) && self.tabs.items.len() == 1);
         if closing && self.tabs.downloads.active_count() > 0 {
             self.chrome.act(Action::ConfirmExit, &self.view);
             self.sync_native();
-            self.sync_focus(self.window.has_focus());
+            self.sync_focus(in_front(&self.window));
             self.window.request_redraw();
             return false;
         }
@@ -1609,7 +1692,7 @@ impl ServoHost {
             Action::Fill(name) => {
                 self.chrome.blur();
                 self.logins.fill(&self.view, &name);
-                self.sync_focus(self.window.has_focus());
+                self.sync_focus(in_front(&self.window));
             }
             Action::Private => {
                 if let Err(e) = crate::browser::private::open() {
@@ -1867,7 +1950,40 @@ impl ServoHost {
             Action::DiscardSession => {
                 self.tabs.discard_recovery();
             }
+            #[cfg(windows)]
+            Action::CheckUpdate => {
+                let proxy = self.delegate.waker.proxy.clone();
+                self.updates.ask(&self.tabs.runtime, proxy);
+            }
+            #[cfg(windows)]
+            Action::RenewRules => {
+                self.chrome.settings.rules = None;
+                let proxy = self.delegate.waker.proxy.clone();
+                self.updates.ask_rules(&self.tabs.runtime, proxy);
+            }
+            #[cfg(windows)]
+            Action::AutoUpdate(on) => {
+                self.tabs.db.set_option("updates", u64::from(on));
+                self.updates
+                    .automatic
+                    .store(on, std::sync::atomic::Ordering::Relaxed);
+            }
+            Action::Licenses => {
+                if let Some(folder) = crate::browser::install::licenses() {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(folder)
+                        .spawn();
+                }
+            }
+            Action::Restart => {
+                self.restart = true;
+                return self.action(Action::Close);
+            }
             Action::Close | Action::ExitNow => {
+                if self.restart {
+                    self.tabs.db.set_option("resume_once", 1);
+                    crate::browser::users::restart();
+                }
                 self.native = None;
                 self.tabs.clean_shutdown(true);
                 return true;
@@ -1975,7 +2091,7 @@ impl ServoHost {
             other => self.chrome.act(other, &self.view),
         }
         self.sync_viewport();
-        self.sync_focus(self.window.has_focus());
+        self.sync_focus(in_front(&self.window));
         self.pump();
         self.window.request_redraw();
         false
@@ -2034,7 +2150,7 @@ impl ServoHost {
                 .run(&self.window, &self.view, full, &self.tabs, pane, prompt)
         };
         if editing != self.chrome.editing {
-            self.sync_focus(self.window.has_focus());
+            self.sync_focus(in_front(&self.window));
             self.pump();
         }
         #[cfg(test)]

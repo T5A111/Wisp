@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Styles in a shadow root</title>
+<style id="shared">.x { color: rgb(255, 0, 0) }</style>
+<body>
+<script>
+// Each case changes the styles of a shadow root that is already shown.
+const RED = "rgb(255, 0, 0)";
+const failed = [];
+const wait = () => new Promise(done => setTimeout(done, 50));
+const style = text => {
+  const element = document.createElement("style");
+  element.append(text);
+  return element;
+};
+
+async function check(name, change, expected = true, before = () => {}) {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = host.attachShadow({ mode: "open" });
+  root.innerHTML = "<p class=x>text</p>";
+  const text = root.firstChild;
+  before(root);
+  await wait();
+  getComputedStyle(text).color;
+  await change(root);
+  const now = (getComputedStyle(text).color == RED) == expected;
+  await wait();
+  const later = (getComputedStyle(text).color == RED) == expected;
+  if (!now || !later) failed.push(`${name} (${now}, ${later})`);
+}
+
+onload = async () => {
+  const red = ".x { color: rgb(255, 0, 0) }";
+  const withRed = root => root.append(style(red));
+  await check("copy", root => root.append(shared.cloneNode(true)));
+  await check("new", withRed);
+  await check("text added later", root => {
+    const element = style("");
+    root.append(element);
+    element.textContent = red;
+  });
+  await check("same text in the page", root => {
+    const element = style(".m {}" + red);
+    document.head.append(element);
+    root.append(element.cloneNode(true));
+  });
+  await check("removed", root => root.querySelector("style").remove(), false, withRed);
+  await check("text changed", root => root.querySelector("style").textContent = ".y {}", false, withRed);
+  await check("media", root => root.querySelector("style").media = "print", false, withRed);
+  await check("rule added", root => root.querySelector("style").sheet.insertRule(red, 0), true,
+    root => root.append(style(".y { color: blue }")));
+  await check("link", root => new Promise(done => {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.onload = done;
+    link.href = "data:text/css," + encodeURIComponent(red);
+    root.append(link);
+  }));
+  await check("adopted", root => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(red);
+    root.adoptedStyleSheets = [sheet];
+  });
+  document.title = "SHADOW " + (failed.length ? "failed: " + failed.join("; ") : "ok");
+};
+</script>

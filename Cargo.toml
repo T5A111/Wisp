@@ -29,6 +29,7 @@ http = "1"
 servo-url = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
 net = { package = "servo-net", path = "vendor/servo-net" }
 servo-constellation = { path = "vendor/servo-constellation" }
+servo-script = { path = "vendor/servo-script", default-features = false }
 servo-media-player = { path = "vendor/servo-media-player" }
 fonts = { package = "servo-fonts", path = "vendor/servo-fonts" }
 percent-encoding = "2"

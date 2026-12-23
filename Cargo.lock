@@ -10994,6 +10994,7 @@ dependencies = [
  "servo-media-player",
  "servo-net",
  "servo-paint-api",
+ "servo-script",
  "servo-url",
  "surfman",
  "tempfile",
