@@ -99,6 +99,8 @@ enum Key {
     Automatic,
     Licenses,
     Block,
+    Isolate,
+    IsolateNow,
     Allowed,
     Permissions,
     Data,
@@ -111,6 +113,7 @@ enum Key {
     NewUser,
     Export,
     Import,
+    Sync,
     Nothing,
 }
 
@@ -151,6 +154,29 @@ fn button(name: &str) -> Control {
     Control::Button(name.into())
 }
 
+#[cfg(windows)]
+fn isolation(tabs: &Tabs) -> Vec<Row> {
+    let wanted = tabs.db.option("isolate") == Some(1);
+    let mut rows = vec![Row {
+        enabled: !crate::browser::private::on(),
+        ..row(
+            Key::Isolate,
+            "在沙箱中執行網頁（實驗）",
+            "惡意網頁較難接觸你的檔案，但會使用較多記憶體",
+            Control::Switch(wanted),
+        )
+    }];
+    if wanted != crate::engine::sandbox::on() {
+        rows.push(row(
+            Key::IsolateNow,
+            "重新啟動後生效",
+            "目前的分頁會重新開啟",
+            button("立即重新啟動"),
+        ));
+    }
+    rows
+}
+
 #[derive(Default)]
 pub(crate) struct Settings {
     section: usize,
@@ -172,6 +198,8 @@ pub(crate) struct Settings {
     pub rules: Option<String>,
     #[cfg(windows)]
     pub updates: Option<crate::browser::updates::Updates>,
+    #[cfg(windows)]
+    pub sync: crate::browser::sync::Status,
 }
 
 impl Settings {
@@ -217,6 +245,45 @@ impl Settings {
             self.form.chosen(name, content);
         }
     }
+    #[cfg(windows)]
+    pub fn synced_folder(&mut self, folder: std::path::PathBuf, used: bool) {
+        self.form.busy = false;
+        if self.sub == Some(Sub::User(Page::Sync)) {
+            self.form.place(folder, used);
+        }
+    }
+    /// The answer to something the user asked for. The page stays.
+    #[cfg(windows)]
+    pub fn synced(&mut self, ctx: &egui::Context, done: Result<(), String>) {
+        if self.sub != Some(Sub::User(Page::Sync)) {
+            return;
+        }
+        match done {
+            Ok(()) => {
+                Form::forget(ctx);
+                self.form = Form::new(Page::Sync, &[]);
+            }
+            Err(e) => {
+                self.form.busy = false;
+                self.form.notice = e;
+            }
+        }
+    }
+    #[cfg(windows)]
+    fn sync_row(&self) -> Row {
+        let (detail, label) = match &self.sync {
+            s if s.folder.is_none() => (
+                "用你自己的雲端硬碟，讓多台電腦的設定與書籤保持一致".into(),
+                "設定…",
+            ),
+            s => match (&s.error, s.last) {
+                (Some(e), _) => (e.clone(), "管理…"),
+                (None, Some(at)) => (format!("上次同步：{}", super::users::moment(at)), "管理…"),
+                (None, None) => ("已開啟".into(), "管理…"),
+            },
+        };
+        row(Key::Sync, "雲端資料夾同步", &detail, button(label))
+    }
     fn people(&self) -> Vec<Group> {
         let group = |title, rows| Group {
             title,
@@ -248,6 +315,8 @@ impl Settings {
         vec![
             group("目前的使用者", own),
             group("其他使用者", others),
+            #[cfg(windows)]
+            group("同步", vec![self.sync_row()]),
             group(
                 "備份",
                 vec![
@@ -510,6 +579,8 @@ impl Settings {
                             ),
                         ],
                     ),
+                    #[cfg(windows)]
+                    group("網頁隔離", isolation(tabs)),
                     group(
                         "瀏覽紀錄",
                         vec![
@@ -780,6 +851,8 @@ impl Settings {
                     .map(|(site, _)| Action::Passwords(site.clone()));
             }
             Key::Sleep => return Some(Action::Delay(SLEEP[value] * 60)),
+            Key::Isolate => return Some(Action::Isolate),
+            Key::IsolateNow => return Some(Action::Restart),
             Key::Drm => return Some(Action::Drm),
             Key::User(i) => {
                 let user = self.users.get(i)?;
@@ -791,6 +864,7 @@ impl Settings {
             Key::NewUser => return self.enter(Page::Edit(None)),
             Key::Export => return self.enter(Page::Export),
             Key::Import => return self.enter(Page::Import),
+            Key::Sync => return self.enter(Page::Sync),
             _ => {}
         }
         None
@@ -1079,6 +1153,7 @@ impl Settings {
             Sub::User(Page::Edit(_)) => "編輯使用者",
             Sub::User(Page::Export) => "匯出備份",
             Sub::User(Page::Import) => "從備份還原",
+            Sub::User(Page::Sync) => "雲端資料夾同步",
         };
         let head = Rect::from_min_size(area.min + vec2(0., 28.), vec2(width, 32.));
         if pal.button(
@@ -1110,6 +1185,8 @@ impl Settings {
         match sub {
             Sub::Font(monospace) => self.fonts.show(ui, monospace),
             Sub::Data => self.site_data.show(ui),
+            #[cfg(windows)]
+            Sub::User(Page::Sync) => self.form.sync(ui, pal, &self.sync),
             Sub::User(page) => self.form.show(ui, pal, page, &self.users),
             Sub::Permissions => tools::permissions(ui, tabs),
             Sub::Allowed => {

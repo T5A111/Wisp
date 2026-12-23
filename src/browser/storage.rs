@@ -30,7 +30,7 @@ pub fn persistable_session_url(url: &Url) -> bool {
 const FILE: &str = "browser.sqlite3";
 
 /// Rows that describe this installation rather than what the user chose.
-const LOCAL: &str = "key NOT IN ('session_clean','seeded','download_folder','resume_once')";
+const LOCAL: &str = "key NOT IN ('session_clean','seeded','download_folder','resume_once','history_cleared','isolate') AND substr(key,1,5)<>'sync_'";
 
 fn web(raw: &str) -> bool {
     Url::parse(raw).is_ok_and(|url| persistable_session_url(&url))
@@ -55,6 +55,22 @@ pub struct Visit {
 
 pub struct Storage(Connection);
 impl Storage {
+    pub(super) fn connection(&self) -> &Connection {
+        &self.0
+    }
+    /// The same rule as `LOCAL`.
+    #[cfg(windows)]
+    pub(super) fn shared(key: &str) -> bool {
+        const OWN: [&str; 6] = [
+            "session_clean",
+            "seeded",
+            "download_folder",
+            "resume_once",
+            "history_cleared",
+            "isolate",
+        ];
+        !OWN.contains(&key) && !key.starts_with("sync_")
+    }
     /// The database of a user whose window is not open.
     pub fn at(folder: &std::path::Path) -> Result<Self> {
         Self::init(Connection::open(folder.join(FILE))?)
@@ -307,6 +323,11 @@ impl Storage {
         }
     }
     pub fn clear_history(&self) -> Result<usize> {
+        // Other devices of this user have to forget the same.
+        self.0.execute(
+            "INSERT OR REPLACE INTO preferences VALUES('history_cleared',CAST(unixepoch() AS TEXT))",
+            [],
+        )?;
         self.0.execute("DELETE FROM history", [])
     }
     pub fn sites(&self) -> Result<Vec<Site>> {

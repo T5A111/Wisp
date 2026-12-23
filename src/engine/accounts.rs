@@ -4,6 +4,7 @@ use super::*;
 use crate::browser::{
     backup::{self, Data, Outcome},
     storage::Storage,
+    sync::{self, Report},
     users,
 };
 use crate::ui::layout::Layout;
@@ -158,6 +159,33 @@ impl ServoHost {
                     }
                 });
             }
+            Action::PickSync => {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_parent(&*self.window)
+                    .set_title("選擇雲端硬碟的資料夾");
+                if let Some(place) = sync::likely() {
+                    dialog = dialog.set_directory(place);
+                }
+                let own = sync::own_file(&self.tabs.db);
+                let proxy = self.delegate.waker.proxy.clone();
+                let started = std::thread::Builder::new()
+                    .name("Folder".into())
+                    .spawn(move || {
+                        let report = match dialog.pick_folder() {
+                            Some(chosen) => {
+                                let folder = sync::place(&chosen);
+                                let used = sync::in_use(&folder, &own);
+                                Report::Folder(folder, used)
+                            }
+                            None => Report::Cancelled,
+                        };
+                        let _ = proxy.send_event(Event::Sync(report));
+                    });
+                if let Err(e) = started {
+                    self.report(false, format!("無法開始：{e}"));
+                }
+            }
+            Action::Sync(command) => self.sync.tell(command),
             Action::Import(content, password, new) => {
                 self.background(move || match backup::open(&content, &password) {
                     Ok(data) => Outcome::Read(Box::new(data), new),
@@ -166,6 +194,38 @@ impl ServoHost {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn synced(&mut self, report: Report) {
+        match report {
+            Report::Folder(folder, used) => self.chrome.settings.synced_folder(folder, used),
+            Report::Cancelled => self.report(false, String::new()),
+            Report::Asked(status, done) => {
+                self.chrome.settings.sync = status;
+                let ctx = self.chrome.gui.egui_ctx.clone();
+                self.chrome.settings.synced(&ctx, done);
+            }
+            Report::Changed(status, look) => {
+                self.chrome.settings.sync = status;
+                // The width of the sidebar belongs to this screen.
+                let look = look.map(|look| Layout {
+                    width: self.chrome.layout.width,
+                    ..Layout::parse(&look)
+                });
+                self.adopt(look.map(Layout::text).as_deref());
+                self.chrome.settings.library.refresh();
+            }
+            Report::Status(status) => {
+                self.chrome.settings.sync = status;
+                // Only the settings show it.
+                if !self.tabs.current().settings {
+                    return;
+                }
+            }
+        }
+        self.sync_viewport();
+        self.sync_focus(self.window.has_focus());
+        self.window.request_redraw();
     }
 
     /// Continue when a background step has ended.
@@ -185,7 +245,8 @@ impl ServoHost {
             Outcome::Read(data, false) => {
                 match backup::restore(&data, &self.tabs.db, users::current(), false) {
                     Ok(missing) => {
-                        self.adopt(&data);
+                        let look = Some(data.appearance.as_str()).filter(|a| !a.is_empty());
+                        self.adopt(look);
                         let text = format!("已還原到目前的使用者。{}", remark(missing));
                         self.report(true, text);
                     }
@@ -198,11 +259,12 @@ impl ServoHost {
         self.window.request_redraw();
     }
 
-    /// Use restored data in the running window.
-    fn adopt(&mut self, data: &Data) {
-        if !data.appearance.is_empty() {
-            self.chrome.layout = Layout::parse(&data.appearance);
-            self.chrome.dirty = true;
+    /// Use restored or synchronized data in the running window.
+    fn adopt(&mut self, look: Option<&str>) {
+        if let Some(look) = look {
+            self.chrome.layout = Layout::parse(look);
+            // Now, because a hidden window does not draw.
+            self.chrome.layout.save();
         }
         self.reload_bookmarks();
         let db = &self.tabs.db;
@@ -212,7 +274,7 @@ impl ServoHost {
         if let Err(e) = self.chrome.home.load(&self.chrome.gui.egui_ctx, db, color) {
             eprintln!("Shortcuts: {e}");
         }
-        fonts::set_user_fonts(db.fonts());
+        crate::engine::sandbox::set_fonts(db.fonts());
         self.tabs.drm.set(db.option("drm").unwrap_or(1) != 0);
         let filter = &self.tabs.filter;
         let block = db.option("block").unwrap_or(1) != 0;

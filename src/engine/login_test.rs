@@ -80,7 +80,12 @@ impl Browser {
         self.app.host.as_mut().unwrap()
     }
     pub(super) fn run(&mut self, script: &str) {
-        self.host().view.evaluate_javascript(script, |_| {});
+        let text = script.to_owned();
+        self.host().view.evaluate_javascript(script, move |result| {
+            if let Err(error) = result {
+                eprintln!("{text}: {error:?}");
+            }
+        });
     }
     pub(super) fn js(&mut self, script: &str) -> String {
         self.try_js(script)

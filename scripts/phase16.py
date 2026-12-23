@@ -1,6 +1,6 @@
 """Run the tasks of tests/phase16.tsv, each in a process of its own with an empty profile.
 
-    python scripts/phase16.py [task ...] [--minutes N]
+    python scripts/phase16.py [task ...] [--minutes N] [--sandbox]
 
 Build the test program first: cargo test --release --bin wisp --no-run
 Four tasks run at the same time. The long test "soak" only runs when it is named.
@@ -19,6 +19,9 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GSTREAMER = r"C:\Program Files\gstreamer\1.0\msvc_x86_64"
+
+
+SANDBOX = False
 
 
 def program():
@@ -44,6 +47,8 @@ def run(task, stage, folder, minutes):
     }
     if stage:
         env["WISP_TEST_PROFILE_7B"] = str(folder / "profile")
+    if SANDBOX:
+        env |= {"WISP_SANDBOX": "1", "WISP_TEST_PROGRAM": str(ROOT / "target/release/wisp.exe")}
     limit = minutes * 60 + 300 if task == "soak" else 100
     command = [program(), "phase16_site", "--ignored", "--nocapture"]
     start = time.time()
@@ -77,7 +82,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("tasks", nargs="*")
     parser.add_argument("--minutes", type=float, default=20)
+    parser.add_argument("--sandbox", action="store_true", help="with sandboxed pages; build wisp.exe too")
     given = parser.parse_args()
+    global SANDBOX
+    SANDBOX = given.sandbox
     lines = (ROOT / "tests/phase16.tsv").read_text("utf8").splitlines()
     names = [line.split("\t")[0] for line in lines]
     tasks = given.tasks or [name for name in names if name != "soak"]

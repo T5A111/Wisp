@@ -322,6 +322,29 @@ pub fn has_exception(host: &str) -> bool {
     WISP_EXCEPTIONS.lock().iter().any(|known| known == host)
 }
 
+/// The certificates that a warning page was made for, with their hosts and secrets.
+static WISP_WARNINGS: Mutex<Vec<(String, Vec<u8>, usize)>> = Mutex::new(Vec::new());
+
+/// What the warning page gets: the certificate, followed by a secret that only that page
+/// knows. The page may be in a process that shares no secret with this one.
+pub(crate) fn warn_about(host: &str, certificate: &[u8]) -> Vec<u8> {
+    let mut token = certificate.to_vec();
+    token.extend(rand::random::<[u8; 16]>());
+    let mut warnings = WISP_WARNINGS.lock();
+    if warnings.len() == 64 {
+        warnings.remove(0);
+    }
+    warnings.push((host.to_owned(), token.clone(), certificate.len()));
+    token
+}
+/// The host and the certificate of the warning, once.
+pub(crate) fn warned_about(token: &[u8]) -> Option<(String, CertificateDer<'static>)> {
+    let mut warnings = WISP_WARNINGS.lock();
+    let at = warnings.iter().position(|(_, known, _)| known == token)?;
+    let (host, token, length) = warnings.remove(at);
+    Some((host, CertificateDer::from(token[..length].to_vec())))
+}
+
 /// This data structure is used to track certificate verification errors and overrides.
 /// It tracks:
 ///  - A list of [Certificate]s with verification errors mapped by their [ServerName]

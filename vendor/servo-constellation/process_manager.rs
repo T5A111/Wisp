@@ -12,6 +12,8 @@ use servo_base::generic_channel::SendError;
 pub enum Process {
     Unsandboxed(Child),
     Sandboxed(u32),
+    #[cfg(target_os = "windows")]
+    Contained(ipc_channel::sandbox::Child),
 }
 
 impl Process {
@@ -19,6 +21,8 @@ impl Process {
         match self {
             Self::Unsandboxed(child) => child.id(),
             Self::Sandboxed(pid) => *pid,
+            #[cfg(target_os = "windows")]
+            Self::Contained(child) => child.id(),
         }
     }
 
@@ -27,6 +31,8 @@ impl Process {
             Self::Unsandboxed(child) => {
                 let _ = child.wait();
             },
+            #[cfg(target_os = "windows")]
+            Self::Contained(child) => child.wait(),
             Self::Sandboxed(_pid) => {
                 // TODO: use nix::waitpid() on supported platforms.
                 warn!("wait() is not yet implemented for sandboxed processes.");

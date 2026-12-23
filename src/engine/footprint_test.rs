@@ -41,9 +41,10 @@ fn cpu_ms() -> f64 {
     (t[2] + t[3]) as f64 / 10_000.
 }
 
-/// CPU milliseconds by thread, keyed by id.
+/// CPU milliseconds by thread, keyed by id. With those of sandboxed pages.
 pub(super) fn threads() -> std::collections::HashMap<u32, (String, f64)> {
     let mut out = std::collections::HashMap::new();
+    let pages = ipc_channel::sandbox::pages();
     // SAFETY: Handles come from the calls above their use and are closed once.
     // THREADENTRY32 is seven u32 fields and starts with its own size.
     unsafe {
@@ -51,7 +52,7 @@ pub(super) fn threads() -> std::collections::HashMap<u32, (String, f64)> {
         let mut entry = [28u32, 0, 0, 0, 0, 0, 0];
         let mut more = Thread32First(snapshot, &mut entry);
         while more != 0 {
-            if entry[3] == std::process::id() {
+            if entry[3] == std::process::id() || pages.contains(&entry[3]) {
                 let handle = OpenThread(0x0800, 0, entry[2]);
                 let mut t = [0u64; 4];
                 let [a, b, k, u] = &mut t;

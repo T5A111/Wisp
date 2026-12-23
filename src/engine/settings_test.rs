@@ -375,3 +375,39 @@ fn settings_page() {
     let tab = b.host().tabs.current();
     assert!(!tab.settings && !tab.home);
 }
+
+/// The page of the synchronization, with a real worker and folder.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows desktop: synchronization"]
+fn sync_page() {
+    use crate::browser::sync::Report;
+    let root = tempfile::tempdir().unwrap();
+    let cloud = tempfile::tempdir().unwrap();
+    // SAFETY: This test has a process of its own, and no other thread runs yet.
+    unsafe {
+        std::env::set_var("WISP_TEST_USERS", root.path());
+        std::env::set_var("WISP_TEST_DB_11B", root.path().join("browser.sqlite3"));
+    }
+    let mut b = Browser::open("data:text/html,<title>first</title>first");
+    b.title("first");
+    let h = b.host();
+    h.action(Action::ManageUsers);
+    press(h, setting("雲端資料夾同步"));
+    capture_overlay(h, "sync-off");
+    let folder = crate::browser::sync::place(cloud.path());
+    h.synced(Report::Folder(folder.clone(), false));
+    write(h, "backup-password", "long enough");
+    write(h, "backup-again", "long enough");
+    push(h, "sync-start");
+    b.wait("joined", |h| {
+        h.chrome.settings.sync.last.is_some() && !h.chrome.settings.busy()
+    });
+    let h = b.host();
+    capture_overlay(h, "sync-on");
+    assert_eq!(folder.read_dir().unwrap().count(), 1);
+    push(h, "sync-stop");
+    b.wait("left", |h| h.chrome.settings.sync.folder.is_none());
+    capture_overlay(b.host(), "sync-left");
+    assert_eq!(folder.read_dir().unwrap().count(), 1);
+}

@@ -160,6 +160,34 @@ pub fn spawn_multiprocess(
     content: UnprivilegedContent,
 ) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
     use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
+
+    #[cfg(target_os = "windows")]
+    if ipc_channel::sandbox::keeping() {
+        // Without its restrictions the page must not run at all, and one that does not start
+        // must not end the browser.
+        let start = || -> Result<_, String> {
+            let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
+                .map_err(|error| error.to_string())?;
+            let child = ipc_channel::sandbox::spawn(&token).map_err(|error| error.to_string())?;
+            let (_receiver, sender) = server.accept().map_err(|error| error.to_string())?;
+            Ok((child, sender))
+        };
+        let mut attempt = 1;
+        let (child, sender) = loop {
+            match start() {
+                Ok(started) => break started,
+                Err(error) => log::error!("Failed to start a sandboxed page: {error}"),
+            }
+            if attempt == 4 {
+                return Err(ipc_channel::IpcError::Disconnected);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+            attempt += 1;
+        };
+        sender.send(content)?;
+        return Ok(crate::process_manager::Process::Contained(child));
+    }
+
     // Note that this function can panic, due to process creation,
     // avoiding this panic would require a mechanism for dealing
     // with low-resource scenarios.

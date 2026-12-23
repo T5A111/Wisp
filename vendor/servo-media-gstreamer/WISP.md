@@ -19,3 +19,6 @@ Run `cargo test --release --locked --bin wisp phase13 -- --ignored --nocapture` 
 GstPlay seeks after the pipeline is paused, for which every sink needs a picture or sound from the old position. A page that removes this data at once left the seek waiting for good. `push_seek` in `player.rs` seeks the pipeline itself after 250 ms.
 
 Run `cargo test --release --locked --bin wisp streaming -- --ignored --nocapture --skip streaming_site`.
+
+Sandboxed pages only read the list of plugins (`GST_REGISTRY_UPDATE=no`). `lib.rs` waits up to 20 seconds
+for the browser to write it the first time.

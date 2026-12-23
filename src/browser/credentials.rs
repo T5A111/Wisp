@@ -14,6 +14,16 @@ use zeroize::{Zeroize, Zeroizing};
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Site(String);
 
+/// Listing while another thread writes can miss records, so only one works at a time.
+static STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn store() -> std::sync::MutexGuard<'static, ()> {
+    STORE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
 /// Each user has their own entries. The first one keeps the names used before.
 fn prefix(user: &str) -> String {
     if user == super::users::FIRST {
@@ -42,15 +52,77 @@ pub fn forget_all(users: &[String]) -> io::Result<()> {
         for (site, name) in saved_by(user)? {
             site.delete_for(user, &name)?;
         }
+        forget_sync(user)?;
     }
     Ok(())
 }
 
+/// The password of the synchronization has a place of its own. No user has this name.
+fn sync_owner(user: &str) -> String {
+    if cfg!(test) {
+        format!("sync:test:{}:{user}", std::process::id())
+    } else {
+        format!("sync:{user}")
+    }
+}
+const SYNC: &str = "sync";
+pub fn sync(user: &str) -> io::Result<Option<Zeroizing<String>>> {
+    read_target(&sync_target(user), |_, blob| {
+        let text = std::str::from_utf8(blob).map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok(Zeroizing::new(text.to_owned()))
+    })
+}
+pub fn keep_sync(user: &str, secret: &str) -> io::Result<()> {
+    write_target(sync_target(user), SYNC, secret)
+}
+pub fn forget_sync(user: &str) -> io::Result<()> {
+    absent(delete_target(&sync_target(user)))
+}
+fn sync_target(user: &str) -> Vec<u16> {
+    wide(&format!("{}{SYNC}", prefix(&sync_owner(user))))
+}
+fn absent(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// Save or replace a password that came from another device.
+pub fn put(user: &str, origin: &str, name: &str, password: &str) -> io::Result<()> {
+    let url = url::Url::parse(origin).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let site = Site::from_url(&url).ok_or(io::ErrorKind::InvalidInput)?;
+    site.save_for(user, name, password)
+}
+/// True only if Windows says that there is no such password. A list is no proof.
+pub fn gone(user: &str, origin: &str, name: &str) -> bool {
+    let base = format!("{}{origin}", prefix(user));
+    let own = format!("{base}#{}", encoded(name));
+    [base, own].iter().all(|target| {
+        let same = |found: &[u16], _: &[u8]| Ok(found.iter().copied().eq(name.encode_utf16()));
+        matches!(read_target(&wide(target), same), Ok(None | Some(false)))
+    })
+}
+fn encoded(name: &str) -> String {
+    percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+pub fn take(user: &str, origin: &str, name: &str) -> io::Result<()> {
+    absent(Site(origin.into()).delete_for(user, name))
+}
+
 /// Site, account name and password of everything the current user saved.
 pub fn export() -> io::Result<Vec<(String, String, String)>> {
+    export_of(super::users::current())
+}
+pub fn export_of(owner: &str) -> io::Result<Vec<(String, String, String)>> {
     let mut all = vec![];
-    for (site, name) in saved()? {
-        let entry = site.read(&name, |user, blob| {
+    for (site, name) in saved_by(owner)? {
+        let entry = site.read_for(owner, &name, |user, blob| {
             let text = |_| io::Error::from(io::ErrorKind::InvalidData);
             Ok((
                 String::from_utf16(user).map_err(|_| io::ErrorKind::InvalidData)?,
@@ -103,6 +175,7 @@ fn saved_by(user: &str) -> io::Result<Vec<(Site, String)>> {
 fn records(prefix: &str) -> io::Result<Vec<(String, String)>> {
     let filter: Vec<u16> = format!("{prefix}*").encode_utf16().chain([0]).collect();
     let (mut count, mut list) = (0, ptr::null_mut());
+    let _alone = store();
     // SAFETY: filter is a live NUL-terminated buffer and both results are writable.
     if unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut list) } == 0 {
         let e = io::Error::last_os_error();
@@ -150,6 +223,86 @@ fn records(prefix: &str) -> io::Result<Vec<(String, String)>> {
     Ok(found)
 }
 
+fn write_target(mut target: Vec<u16>, user: &str, password: &str) -> io::Result<()> {
+    let _alone = store();
+    let mut name: Vec<_> = user.encode_utf16().chain([0]).collect();
+    let mut secret = Zeroizing::new(password.as_bytes().to_vec());
+    let record = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: target.as_mut_ptr(),
+        UserName: name.as_mut_ptr(),
+        CredentialBlobSize: secret.len() as u32,
+        CredentialBlob: secret.as_mut_ptr(),
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        ..Default::default()
+    };
+    // SAFETY: both UTF-16 buffers are NUL terminated and all three buffers
+    // live through this synchronous call. The blob length is in bytes.
+    if unsafe { CredWriteW(&record, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+fn delete_target(target: &[u16]) -> io::Result<()> {
+    let _alone = store();
+    // SAFETY: target is a live NUL-terminated UTF-16 buffer for this call.
+    if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+fn read_target<T>(
+    target: &[u16],
+    consume: impl FnOnce(&[u16], &[u8]) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let _alone = store();
+    let mut raw = ptr::null_mut();
+    // SAFETY: target remains valid, raw is a writable out parameter.
+    if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) } == 0 {
+        let e = io::Error::last_os_error();
+        return if e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+            Ok(None)
+        } else {
+            Err(e)
+        };
+    }
+    struct Record(*mut CREDENTIALW);
+    impl Drop for Record {
+        fn drop(&mut self) {
+            // SAFETY: unique allocation returned by CredReadW, freed once
+            // after the borrowed fields are no longer used.
+            unsafe { CredFree(self.0.cast()) }
+        }
+    }
+    let owned = Record(raw);
+    // SAFETY: on success Windows supplies one live record with a terminated
+    // username and a sized blob. No borrow escapes the callback.
+    unsafe {
+        let record = owned.0.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+        if record.UserName.is_null()
+            || record.CredentialBlob.is_null()
+            || record.CredentialBlobSize > CRED_MAX_CREDENTIAL_BLOB_SIZE
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut n = 0;
+        while n <= CRED_MAX_USERNAME_LENGTH as usize && *record.UserName.add(n) != 0 {
+            n += 1;
+        }
+        if n > CRED_MAX_USERNAME_LENGTH as usize {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let user = std::slice::from_raw_parts(record.UserName, n);
+        let blob = std::slice::from_raw_parts_mut(
+            record.CredentialBlob,
+            record.CredentialBlobSize as usize,
+        );
+        let result = consume(user, blob);
+        blob.zeroize();
+        result.map(Some)
+    }
+}
+
 impl Site {
     pub fn from_url(url: &url::Url) -> Option<Self> {
         (url.scheme() == "https"
@@ -191,17 +344,13 @@ impl Site {
             None => {
                 let base = format!("{}{}", prefix(owner), self.0);
                 if own.iter().any(|(target, _)| *target == base) {
-                    let name = percent_encoding::utf8_percent_encode(
-                        name,
-                        percent_encoding::NON_ALPHANUMERIC,
-                    );
-                    format!("{base}#{name}")
+                    format!("{base}#{}", encoded(name))
                 } else {
                     base
                 }
             }
         };
-        Ok((target.encode_utf16().chain([0]).collect(), known.is_some()))
+        Ok((wide(&target), known.is_some()))
     }
     pub fn save(&self, user: &str, password: &str) -> io::Result<()> {
         self.save_for(super::users::current(), user, password)
@@ -216,24 +365,8 @@ impl Site {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let (mut target, _) = self.target(owner, user)?;
-        let mut name: Vec<_> = user.encode_utf16().chain([0]).collect();
-        let mut secret = Zeroizing::new(password.as_bytes().to_vec());
-        let record = CREDENTIALW {
-            Type: CRED_TYPE_GENERIC,
-            TargetName: target.as_mut_ptr(),
-            UserName: name.as_mut_ptr(),
-            CredentialBlobSize: secret.len() as u32,
-            CredentialBlob: secret.as_mut_ptr(),
-            Persist: CRED_PERSIST_LOCAL_MACHINE,
-            ..Default::default()
-        };
-        // SAFETY: both UTF-16 buffers are NUL terminated and all three buffers
-        // live through this synchronous call. The blob length is in bytes.
-        if unsafe { CredWriteW(&record, 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        let (target, _) = self.target(owner, user)?;
+        write_target(target, user, password)
     }
     pub fn delete(&self, name: &str) -> io::Result<()> {
         self.delete_for(super::users::current(), name)
@@ -243,11 +376,7 @@ impl Site {
         if !known {
             return Err(io::ErrorKind::NotFound.into());
         }
-        // SAFETY: target is a live NUL-terminated UTF-16 buffer for this call.
-        if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        delete_target(&target)
     }
     pub fn read<T>(
         &self,
@@ -266,51 +395,7 @@ impl Site {
         if !known {
             return Ok(None);
         }
-        let mut raw = ptr::null_mut();
-        // SAFETY: target remains valid, raw is a writable out parameter.
-        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) } == 0 {
-            let e = io::Error::last_os_error();
-            return if e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
-                Ok(None)
-            } else {
-                Err(e)
-            };
-        }
-        struct Record(*mut CREDENTIALW);
-        impl Drop for Record {
-            fn drop(&mut self) {
-                // SAFETY: unique allocation returned by CredReadW, freed once
-                // after the borrowed fields are no longer used.
-                unsafe { CredFree(self.0.cast()) }
-            }
-        }
-        let owned = Record(raw);
-        // SAFETY: on success Windows supplies one live record with a terminated
-        // username and a sized blob. No borrow escapes the callback.
-        unsafe {
-            let record = owned.0.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-            if record.UserName.is_null()
-                || record.CredentialBlob.is_null()
-                || record.CredentialBlobSize > CRED_MAX_CREDENTIAL_BLOB_SIZE
-            {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let mut n = 0;
-            while n <= CRED_MAX_USERNAME_LENGTH as usize && *record.UserName.add(n) != 0 {
-                n += 1;
-            }
-            if n > CRED_MAX_USERNAME_LENGTH as usize {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let user = std::slice::from_raw_parts(record.UserName, n);
-            let blob = std::slice::from_raw_parts_mut(
-                record.CredentialBlob,
-                record.CredentialBlobSize as usize,
-            );
-            let result = consume(user, blob);
-            blob.zeroize();
-            result.map(Some)
-        }
+        read_target(&target, consume)
     }
     pub fn holds(&self, name: &str, password: &str) -> bool {
         let same = self.read(name, |user, blob| {

@@ -5,7 +5,8 @@
 Build them first: cargo test --release --no-run. Without names all tests run that need
 no other files. Those that need the keyboard focus only run with --focus or by name,
 one after the other: leave the computer alone meanwhile. The output of a test is in
-target/test-<name>.log. The public sites are tested by scripts/phase16.py.
+target/test-<name>.log. The tests make no sound. With WISP_TEST_SOUND=1 in the environment
+tab_sound plays a quiet tone and measures it. The public sites are tested by scripts/phase16.py.
 """
 import argparse
 import concurrent.futures
@@ -22,11 +23,12 @@ phase12_permissions phase12_certificates phase12_site_data phase13_media_mp4
 phase13_media_webm phase13_playlist phase14_network phase14_passwords phase14_pdf
 phase14_print streaming_mp4 streaming_webm streaming_support streaming_again_mp4
 streaming_again_webm profile_roundtrip_7b users_and_backups settings_page library_pages
-crashed_page last_tabs links_from_outside paused_download tab_sound icon_colors display_and_fonts
+crashed_page replaced_load pages_together last_tabs links_from_outside paused_download tab_sound icon_colors display_and_fonts
 masks
 """.split()
 FOCUS = "phase13_fullscreen window_restore phase11c_input composition".split()
 # Parts of a larger test.
+SANDBOX = False
 PARTS = {
     "masks": ("render_scroll_resize", "WISP_TEST_MASK45"),
     "composition": ("render_scroll_resize", "WISP_TEST_IME"),
@@ -35,13 +37,15 @@ PARTS = {
 
 def run(name):
     test, part = PARTS.get(name, (name, None))
-    env = {key: value for key, value in os.environ.items() if not key.startswith("WISP_")}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("WISP_") or key == "WISP_TEST_SOUND"}
     env |= {
         "PATH": GSTREAMER + r"\bin;" + env["PATH"],
         "GSTREAMER_1_0_ROOT_MSVC_X86_64": GSTREAMER,
         "WISP_TEST_GL_ORDER": "1",
         "WISP_TEST_EXIT": "1",
     }
+    if SANDBOX:
+        env |= {"WISP_SANDBOX": "1", "WISP_TEST_PROGRAM": str(ROOT / "target/release/wisp.exe")}
     if part:
         env[part] = "1"
     log = ROOT / f"target/test-{name}.log"
@@ -71,7 +75,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("names", nargs="*")
     parser.add_argument("--focus", action="store_true")
+    parser.add_argument("--sandbox", action="store_true", help="with sandboxed pages; build wisp.exe too")
     given = parser.parse_args()
+    global SANDBOX
+    SANDBOX = given.sandbox
     names = given.names or ([] if given.focus else TESTS)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         results = list(pool.map(run, [name for name in names if name not in FOCUS]))

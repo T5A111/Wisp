@@ -1100,36 +1100,18 @@ fn handle_allowcert_request(request: &mut Request, context: &FetchContext) -> io
         _ => return error("Certificate not sent in a single chunk"),
     };
 
-    let split_idx = match body_bytes.iter().position(|b| *b == b'&') {
-        Some(split_idx) => split_idx,
-        None => return error("Could not find ampersand in data"),
+    // The certificate and the secret of the warning page. The page's origin is opaque, so
+    // the host comes from the warning.
+    let Ok(token) = general_purpose::STANDARD_NO_PAD.decode(&body_bytes[..]) else {
+        return error("Could not decode certificate base64");
     };
-    let (secret, cert_base64) = body_bytes.split_at(split_idx);
-
-    let secret = str::from_utf8(secret).ok().and_then(|s| s.parse().ok());
-    if secret != Some(*net_traits::PRIVILEGED_SECRET) {
-        return error("Invalid secret sent. Ignoring request");
-    }
-
-    // The page's origin is opaque, so the warning page names its host. Only that
-    // page knows the secret.
-    let mut parts = cert_base64[1..].splitn(2, |byte| *byte == b'&');
-    let (Some(certificate), Some(host)) = (parts.next(), parts.next()) else {
-        return error("Could not find the host of the certificate");
+    let Some((host, certificate)) = crate::connector::warned_about(&token) else {
+        return error("Nobody was warned about this certificate. Ignoring request");
     };
-    let Ok(host) = str::from_utf8(host) else {
-        return error("Could not read the host of the certificate");
-    };
-
-    let cert_bytes = match general_purpose::STANDARD_NO_PAD.decode(certificate) {
-        Ok(bytes) => bytes,
-        Err(_) => return error("Could not decode certificate base64"),
-    };
-
-    context.state.override_manager.add_override(
-        host,
-        &CertificateDer::from_slice(&cert_bytes).into_owned(),
-    );
+    context
+        .state
+        .override_manager
+        .add_override(&host, &certificate);
     Ok(())
 }
 

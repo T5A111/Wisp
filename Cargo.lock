@@ -10973,6 +10973,7 @@ dependencies = [
  "gstreamer-app",
  "http",
  "image",
+ "ipc-channel",
  "memmap2",
  "percent-encoding",
  "quick_cache",

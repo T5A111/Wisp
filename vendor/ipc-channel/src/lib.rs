@@ -33,6 +33,9 @@ pub mod asynch;
 extern crate windows;
 
 mod error;
+/// Wisp: processes for web pages that can reach almost nothing.
+#[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+pub use platform::sandbox;
 pub mod ipc;
 pub mod platform;
 pub mod router;

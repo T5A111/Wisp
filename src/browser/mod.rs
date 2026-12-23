@@ -13,6 +13,8 @@ pub mod permissions;
 pub mod private;
 pub mod site_registry;
 pub mod storage;
+#[cfg(windows)]
+pub mod sync;
 pub mod tab_manager;
 #[cfg(windows)]
 pub mod updates;

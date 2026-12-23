@@ -28,6 +28,10 @@ pub enum Action {
     PickBackup,
     /// Into a new user, or into the current one.
     Import(std::sync::Arc<Vec<u8>>, Zeroizing<String>, bool),
+    /// Choose the folder of the synchronization.
+    PickSync,
+    #[cfg(windows)]
+    Sync(crate::browser::sync::Command),
     SiteData,
     RemoveData(Option<String>),
     Forget(String, crate::browser::permissions::Feature),
@@ -69,6 +73,8 @@ pub enum Action {
     AutoUpdate(bool),
     Licenses,
     Restart,
+    /// Sandboxed pages, from the next start on.
+    Isolate,
     /// Continue with the last tabs at the next start, or not.
     Startup(bool),
     /// Choose, open or reset it.
@@ -512,7 +518,10 @@ impl Chrome {
             | Action::RemoveUser(_)
             | Action::Export { .. }
             | Action::PickBackup
+            | Action::PickSync
             | Action::Import(..) => unreachable!("host users"),
+            #[cfg(windows)]
+            Action::Sync(_) => unreachable!("host users"),
             #[cfg(windows)]
             Action::Fill(_) => unreachable!("host page"),
             #[cfg(windows)]
@@ -531,6 +540,7 @@ impl Chrome {
             | Action::Startup(_)
             | Action::Licenses
             | Action::Restart
+            | Action::Isolate
             | Action::DownloadFolder(_)
             | Action::Drm
             | Action::Filter

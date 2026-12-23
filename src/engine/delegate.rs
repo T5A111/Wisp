@@ -71,6 +71,9 @@ pub enum Event {
     Protected(WebViewId),
     /// A step of making or reading a backup ended.
     Backup(crate::browser::backup::Outcome),
+    /// Something about the synchronization changed.
+    #[cfg(windows)]
+    Sync(crate::browser::sync::Report),
     /// A new document began to load.
     Started(WebViewId),
     /// Text entry began. True for a password.

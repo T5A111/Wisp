@@ -28,3 +28,5 @@ append window, sequence mode, replacement of overlapping frames, removal and buf
 
 sound.rs knows which pages play something with sound and can silence a whole page. The page cannot
 see that it is silenced. tab_sound covers it.
+
+WISP_TEST_QUIET keeps every source in sound.rs silent, for the desktop tests.

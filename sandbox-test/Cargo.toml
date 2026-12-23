@@ -1,0 +1,18 @@
+# What a sandboxed page can still do. Independent of Servo, so it builds in seconds:
+#
+#     cargo run --release --offline --manifest-path sandbox-test/Cargo.toml --target-dir target/sandbox-test
+[package]
+name = "sandbox-test"
+version = "0.0.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+ipc-channel = { path = "../vendor/ipc-channel" }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }

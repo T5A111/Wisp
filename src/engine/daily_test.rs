@@ -53,6 +53,11 @@ fn tab_sound() {
     let port = serve(move |_, _| page("Sound", &body));
     let mut b = Browser::open(&format!("http://localhost:{port}/"));
     b.title("Sound");
+    // The title is there before the rest of the page.
+    b.expect("typeof o", "object");
+    // Tests make no sound, unless `WISP_TEST_SOUND` is set.
+    let real = std::env::var_os("WISP_TEST_SOUND").is_some();
+    let heard = |loud: f32| if real { loud > 0.005 } else { loud < 0.0005 };
     let tab = b.host().tabs.active;
     let audible = |h: &ServoHost| h.tabs.items.iter().any(|t| t.id == tab && t.audible);
     assert!(!audible(b.host()));
@@ -67,7 +72,7 @@ fn tab_sound() {
     let silent = peak(&mut b);
     println!("silenced {silent}");
     capture_overlay(b.host(), "tab-muted");
-    assert!(loud > 0.005 && silent < 0.0005, "{loud} {silent}");
+    assert!(heard(loud) && silent < 0.0005, "{loud} {silent}");
     // The page notices nothing and goes on.
     assert_eq!(
         b.js("$('a').muted+','+$('a').volume+','+$('a').paused"),
@@ -81,7 +86,7 @@ fn tab_sound() {
     b.host().action(Action::Mute(tab));
     let loud = peak(&mut b);
     println!("on again {loud}");
-    assert!(loud > 0.005);
+    assert!(heard(loud));
     // A page that mutes itself makes no sound.
     b.run("document.querySelectorAll('audio').forEach(a=>a.muted=true)");
     b.wait("muted by the page", |h| !audible(h));
@@ -494,6 +499,93 @@ fn paused_download() {
         panic!()
     };
     assert!(std::fs::read(path).unwrap() == content);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop: pages that work together"]
+fn pages_together() {
+    let port = serve(|line, _| {
+        if line == "GET /shared.js" {
+            let script = "n=0;onconnect=e=>{let p=e.ports[0];\
+                          p.onmessage=m=>p.postMessage(m.data+' '+ ++n);p.start()}";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{script}",
+                script.len()
+            )
+        } else {
+            page(
+                "Room",
+                "<script>got=[];c=new BroadcastChannel('c');c.onmessage=e=>got.push(e.data);\
+                 addEventListener('storage',e=>got.push('storage '+e.newValue))</script>",
+            )
+        }
+    });
+    let url = format!("http://localhost:{port}/");
+    let mut b = Browser::open(&url);
+    b.title("Room");
+    b.expect("got.length", "0");
+    let first = b.host().tabs.active;
+    b.host().open_tab(Url::parse(&url).unwrap(), false);
+    b.title("Room");
+    b.expect("got.length", "0");
+    let second = b.host().tabs.active;
+    b.run("c.postMessage('hello');localStorage.k='v'");
+    b.host().action(Action::Select(first));
+    b.expect("got.sort().join()", "hello,storage v");
+    // One worker for both tabs.
+    let ask = "said='';w=new SharedWorker('/shared.js');w.onerror=()=>said='error';\
+               w.port.onmessage=e=>said=e.data;w.port.postMessage('ask')";
+    b.run(ask);
+    b.expect("said", "ask 1");
+    b.host().action(Action::Select(second));
+    b.run(ask);
+    b.expect("said", "ask 2");
+}
+
+#[test]
+#[ignore = "requires a Windows desktop: an address instead of a slow one"]
+fn replaced_load() {
+    let port = serve(|_, _| page("Quick", ""));
+    // It accepts connections and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = format!("http://127.0.0.1:{}/", silent.local_addr().unwrap().port());
+    let silent = Url::parse(&silent).unwrap();
+    let quick = |name: &str| Url::parse(&format!("http://localhost:{port}/{name}")).unwrap();
+    let shows = |b: &mut Browser, name: &str| {
+        let url = quick(name);
+        let begin = Instant::now();
+        b.wait(name, |h| h.view.url().as_ref() == Some(&url));
+        b.title("Quick");
+        b.expect("location.pathname.slice(1)", name);
+        println!("{name}: {:?}", begin.elapsed());
+        assert!(begin.elapsed() < Duration::from_secs(8), "{name}");
+    };
+    let mut b = Browser::open(quick("first").as_str());
+    shows(&mut b, "first");
+    // While the page of another address still loads.
+    b.host().action(Action::Go(silent.clone()));
+    let begin = Instant::now();
+    b.wait("the request", |_| begin.elapsed() > Duration::from_millis(500));
+    b.host().action(Action::Go(quick("second")));
+    shows(&mut b, "second");
+    b.host().action(Action::Back);
+    shows(&mut b, "first");
+    // In a tab without any page yet, at once and later.
+    for wait in [0, 5, 50, 500] {
+        for (address, name) in [(silent.clone(), "third"), (quick("other"), "fourth")] {
+            b.host().open_tab(address, false);
+            let begin = Instant::now();
+            b.wait("the tab", |_| begin.elapsed() >= Duration::from_millis(wait));
+            b.host().action(Action::Go(quick(name)));
+            shows(&mut b, name);
+        }
+    }
+    // Only the last of several counts.
+    for name in ["a", "b", "c", "last"] {
+        b.host().action(Action::Go(quick(name)));
+    }
+    shows(&mut b, "last");
 }
 
 #[test]

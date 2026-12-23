@@ -48,7 +48,7 @@ if (bytes) {
     // Servo only passes this scheme on for a no-cors request.
     fetch('chrome:allowcert', {
       method: 'POST', mode: 'no-cors',
-      body: '${secret}&' + bytes + '&' + location.hostname,
+      body: bytes,
     }).finally(() => location.replace(location.href));
   };
 } else {

@@ -110,12 +110,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    #[cfg(feature = "multiprocess")]
+    #[cfg(windows)]
     if let [mode, token] = &args[..]
         && mode == "--content-process"
     {
-        libservo::run_content_process(token.clone());
+        engine::sandbox::run(token);
         return Ok(());
+    }
+    #[cfg(windows)]
+    if args == ["--list-plugins"] {
+        return gstreamer::init().map_err(Into::into);
     }
     #[cfg(all(windows, not(test)))]
     {

@@ -39,6 +39,7 @@ pub(super) enum Page {
     Edit(Option<usize>),
     Export,
     Import,
+    Sync,
 }
 
 /// What is being typed on one of these pages.
@@ -51,6 +52,8 @@ pub(super) struct Form {
     passwords: bool,
     history: bool,
     file: Option<(String, Arc<Vec<u8>>)>,
+    /// The folder for the synchronization, and whether other devices use it.
+    folder: Option<(std::path::PathBuf, bool)>,
     /// Deleting a user takes a second click.
     deleting: bool,
     pub busy: bool,
@@ -103,6 +106,7 @@ impl Form {
                     Page::Edit(i) => self.edit(ui, pal, i.and_then(|i| list.get(i))),
                     Page::Export => self.export(ui, pal),
                     Page::Import => self.import(ui, pal),
+                    Page::Sync => None,
                 };
                 if !self.notice.is_empty() {
                     ui.add_space(6.);
@@ -299,6 +303,189 @@ impl Form {
         );
         action
     }
+}
+
+#[cfg(windows)]
+impl Form {
+    pub fn place(&mut self, folder: std::path::PathBuf, used: bool) {
+        self.folder = Some((folder, used));
+        self.notice.clear();
+    }
+    pub fn sync(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        status: &crate::browser::sync::Status,
+    ) -> Option<Action> {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.;
+                let action = match &status.folder {
+                    Some(folder) => self.sync_on(ui, pal, status, folder),
+                    None => self.sync_off(ui, pal),
+                };
+                if !self.notice.is_empty() {
+                    ui.add_space(6.);
+                    ui.label(&self.notice);
+                }
+                action
+            })
+            .inner
+    }
+
+    fn sync_off(&mut self, ui: &mut Ui, pal: &Palette) -> Option<Action> {
+        use crate::browser::sync::Command;
+        let mut action = None;
+        ui.label(
+            "選擇 OneDrive、Google Drive 或 Dropbox 等雲端硬碟的資料夾。Wisp 把資料加密後放在那裡，由雲端硬碟程式傳到其他電腦。",
+        );
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            if button(ui, "sync-pick", "選擇資料夾…", !self.busy) {
+                self.busy = true;
+                action = Some(Action::PickSync);
+            }
+            let place = self.folder.as_ref();
+            let place = place.map_or("尚未選擇".into(), |(path, _)| {
+                path.display().to_string()
+            });
+            ui.add(egui::Label::new(place).truncate());
+        });
+        let used = self.folder.as_ref().is_some_and(|(_, used)| *used);
+        if used {
+            note(
+                ui,
+                pal,
+                "這個資料夾已有其他裝置的資料，請輸入當時設定的同步密碼。",
+            );
+        }
+        ui.add_space(4.);
+        note(ui, pal, "同步密碼（至少 8 個字元，每台電腦都相同）");
+        let first = field(ui, FIELDS[1], &mut self.password, true);
+        let mut changed = first.changed();
+        if !used {
+            note(ui, pal, "再輸入一次");
+            changed |= field(ui, FIELDS[2], &mut self.again, true).changed();
+        }
+        if changed {
+            self.notice.clear();
+        }
+        let long = self.password.chars().count() >= backup::SHORTEST;
+        let same = used || *self.password == *self.again;
+        let hint = if !self.password.is_empty() && !long {
+            "密碼太短"
+        } else if !self.again.is_empty() && !same {
+            "兩次輸入的密碼不同"
+        } else {
+            ""
+        };
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.), Sense::hover());
+        pal.label(ui, r, hint, 12.5, pal.ink);
+        ui.checkbox(&mut self.history, "同步瀏覽紀錄（最近 90 天）");
+        ui.checkbox(&mut self.passwords, "同步已儲存的網站密碼");
+        ui.add_space(6.);
+        let label = if self.busy {
+            "請稍候…"
+        } else {
+            "開始同步"
+        };
+        let ready = long && same && self.folder.is_some() && !self.busy;
+        if button(ui, "sync-start", label, ready)
+            && let Some((folder, _)) = &self.folder
+        {
+            self.busy = true;
+            self.notice.clear();
+            action = Some(Action::Sync(Command::Join {
+                folder: folder.clone(),
+                password: self.password.clone(),
+                history: self.history,
+                passwords: self.passwords,
+            }));
+        }
+        ui.add_space(6.);
+        note(
+            ui,
+            pal,
+            "加入已有資料的資料夾時，設定與外觀會換成其他裝置的，書籤、紀錄與密碼會合併。",
+        );
+        note(
+            ui,
+            pal,
+            "請記住這組密碼，忘記後任何人都無法讀取同步的資料。網站的登入狀態不會同步。",
+        );
+        action
+    }
+
+    fn sync_on(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        status: &crate::browser::sync::Status,
+        folder: &std::path::Path,
+    ) -> Option<Action> {
+        use crate::browser::sync::Command;
+        let mut action = None;
+        note(ui, pal, "資料夾");
+        ui.add(egui::Label::new(folder.display().to_string()).wrap());
+        let state = match (&status.error, status.last) {
+            (Some(e), _) => e.clone(),
+            (None, Some(at)) => format!("上次同步：{}", moment(at)),
+            (None, None) => "正在進行第一次同步…".into(),
+        };
+        ui.label(state);
+        ui.add_space(4.);
+        note(ui, pal, "其他裝置");
+        if status.devices.is_empty() {
+            ui.label("還沒有其他裝置。在另一台電腦的 Wisp 選擇同一個資料夾即可加入。");
+        }
+        for (name, at) in &status.devices {
+            ui.label(format!("{name}（{} 更新）", moment(*at)));
+        }
+        ui.add_space(6.);
+        let (mut history, mut passwords) = (status.history, status.passwords);
+        ui.add_enabled_ui(!self.busy, |ui| {
+            ui.checkbox(&mut history, "同步瀏覽紀錄（最近 90 天）");
+            ui.checkbox(&mut passwords, "同步已儲存的網站密碼");
+        });
+        if (history, passwords) != (status.history, status.passwords) {
+            action = Some(Command::Include { history, passwords });
+        }
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            let label = if self.busy {
+                "同步中…"
+            } else {
+                "立即同步"
+            };
+            if button(ui, "sync-now", label, !self.busy) {
+                action = Some(Command::Now);
+            }
+            if button(ui, "sync-stop", "停止同步", !self.busy) {
+                action = Some(Command::Leave);
+            }
+        });
+        ui.add_space(6.);
+        note(
+            ui,
+            pal,
+            "停止後，這台電腦的資料會保留。雲端資料夾中的檔案不會刪除，其他裝置可以繼續使用。",
+        );
+        if action.is_some() {
+            self.busy = true;
+            self.notice.clear();
+        }
+        action.map(Action::Sync)
+    }
+}
+
+/// A time in seconds since 1970, as the clock here shows it.
+pub(super) fn moment(at: i64) -> String {
+    chrono::DateTime::from_timestamp(at, 0).map_or_else(String::new, |t| {
+        t.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    })
 }
 
 pub(super) fn note(ui: &mut Ui, pal: &Palette, text: &str) {

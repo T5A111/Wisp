@@ -23,3 +23,13 @@ replaces a page. The function comes from servo-script, which this crate cannot n
 
 A crash page gets a new event loop, since the one of its site is the one that ended. It is not sandboxed:
 the page that is loaded from it would inherit that and run no scripts.
+
+sandboxing.rs starts pages through `ipc_channel::sandbox` when Wisp isolates them, and process_manager.rs
+ends them. A page that cannot start is tried four times and then fails alone. Upstream panicked, which
+ended the whole browser.
+
+A reload goes to the pending page if the active one is gone. That is the crash page, which may already
+be visible before it is active.
+
+An address that the user enters takes the place of a page that is still loading, also of the first page of
+a WebView. Upstream ignored the new address until the server of the old one had answered.

@@ -10,7 +10,7 @@ const SALT: usize = 16;
 /// Magic, three numbers for the key, salt, nonce.
 const HEAD: usize = 8 + 12 + SALT + NONCE_LEN;
 /// 64 MiB of memory, three passes, one lane.
-const COST: [u32; 3] = [65536, 3, 1];
+pub(super) const COST: [u32; 3] = [65536, 3, 1];
 const VERSION: u32 = 1;
 pub const LIMIT: u64 = 256 << 20;
 pub const EXTENSION: &str = "wispbackup";
@@ -60,7 +60,7 @@ pub enum Outcome {
     Failed(String),
 }
 
-fn key(password: &str, salt: &[u8], cost: [u32; 3]) -> Option<LessSafeKey> {
+pub(super) fn key(password: &str, salt: &[u8], cost: [u32; 3]) -> Option<LessSafeKey> {
     let params = argon2::Params::new(cost[0], cost[1], cost[2], Some(32)).ok()?;
     let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; 32]);

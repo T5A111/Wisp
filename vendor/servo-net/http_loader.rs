@@ -784,7 +784,10 @@ async fn obtain_response(
                 // RFC 6797 section 12.1: the user must not override errors for
                 // HSTS hosts. Without the bytes there is nothing to accept.
                 Some(_) if strict => NetworkError::SslValidation(reason, vec![]),
-                Some(certificate) => NetworkError::SslValidation(reason, certificate.to_vec()),
+                Some(certificate) => NetworkError::SslValidation(
+                    reason,
+                    crate::connector::warn_about(host.as_str(), &certificate),
+                ),
                 None => NetworkError::HttpError(reason),
             }
         });

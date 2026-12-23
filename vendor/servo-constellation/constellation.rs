@@ -1416,8 +1416,7 @@ where
                 self.handle_allow_navigation_response(pipeline_id, allowed);
             },
             // Load a new page from a typed url
-            // If there is already a pending page (self.pending_changes), it will not be overridden;
-            // However, if the id is not encompassed by another change, it will be.
+            // Wisp: It takes the place of a page that is still loading. Upstream ignored it then.
             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
 
@@ -1426,10 +1425,27 @@ where
                 }
 
                 let ctx_id = BrowsingContextId::from(webview_id);
+                let superseded = self
+                    .webviews
+                    .get_mut(&webview_id)
+                    .map(|webview| webview.remove_pending_changes_for_browsing_context_id(ctx_id))
+                    .unwrap_or_default();
+                let superseded_pipelines: Vec<_> = superseded
+                    .iter()
+                    .map(|change| change.new_pipeline_id)
+                    .collect();
                 let pipeline_id = match self.browsing_contexts.get(&ctx_id) {
                     Some(ctx) => ctx.pipeline_id,
                     None => {
-                        return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+                        // The first page of this WebView is not there yet.
+                        let first = superseded
+                            .into_iter()
+                            .find(|change| change.new_browsing_context_info.is_some());
+                        let Some(first) = first else {
+                            return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+                        };
+                        self.replace_first_load(first, load_data);
+                        return self.close_superseded_pipelines(superseded_pipelines);
                     },
                 };
                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
@@ -1441,6 +1457,7 @@ where
                     NavigationHistoryBehavior::Push,
                     TargetSnapshotParams::default(),
                 );
+                self.close_superseded_pipelines(superseded_pipelines);
             },
             // Create a new top level browsing context. Will use response_chan to return
             // the browsing context id.
@@ -3751,6 +3768,47 @@ where
             .prefetch_font_keys_for_painter(PainterId::from(webview_id));
     }
 
+    /// Wisp: Load something else as the first page of a WebView.
+    fn replace_first_load(&mut self, mut change: SessionHistoryChange, load_data: LoadData) {
+        let is_private = change
+            .new_browsing_context_info
+            .as_ref()
+            .is_some_and(|info| info.is_private);
+        let opener = self
+            .pipelines
+            .get(&change.new_pipeline_id)
+            .and_then(|pipeline| pipeline.opener);
+        change.new_pipeline_id = PipelineId::new();
+        let (pipeline_id, browsing_context_id, webview_id, viewport_details) = (
+            change.new_pipeline_id,
+            change.browsing_context_id,
+            change.webview_id,
+            change.viewport_details,
+        );
+        if let Some(webview) = self.webviews.get_mut(&webview_id) {
+            webview.add_pending_change(change);
+        }
+        self.new_pipeline(
+            pipeline_id,
+            browsing_context_id,
+            webview_id,
+            None,
+            opener,
+            viewport_details,
+            load_data,
+            is_private,
+            TargetSnapshotParams::default(),
+            None,
+        );
+    }
+
+    /// Wisp: After the new page exists, so that it can use the same event loop.
+    fn close_superseded_pipelines(&mut self, pipelines: Vec<PipelineId>) {
+        for pipeline_id in pipelines {
+            self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
+        }
+    }
+
     #[servo_tracing::instrument(skip_all)]
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-top-level-traversable>
     fn handle_close_top_level_browsing_context(&mut self, webview_id: WebViewId) {
@@ -5364,6 +5422,19 @@ where
             None => {
                 return warn!("{}: Got reload event after closure", browsing_context_id);
             },
+        };
+
+        // Wisp: After a crash the page that says so may be loaded, but not active yet.
+        let pipeline_id = if self.pipelines.contains_key(&pipeline_id) {
+            pipeline_id
+        } else {
+            self.webviews
+                .get(&webview_id)
+                .and_then(|webview| {
+                    let mut changes = webview.pending_changes.iter().rev();
+                    changes.find(|change| change.browsing_context_id == browsing_context_id)
+                })
+                .map_or(pipeline_id, |change| change.new_pipeline_id)
         };
 
         self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);

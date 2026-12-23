@@ -15,14 +15,16 @@ interface ISessions { [PreserveSig] int GetCount(out int n); [PreserveSig] int G
 interface ISession { int a(); int b(); int c(); int d(); int e(); int f(); int g(); int h(); int i(); int j(); int k(); [PreserveSig] int GetProcess(out uint id); }
 [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IMeter { [PreserveSig] int GetPeak(out float peak); }
-public static class Peak { public static float Of(uint id) {
+public static class Peak { public static float Of(uint[] ids) {
   IDevice device; ((IEnumerator)new Enumerator()).GetDefault(0, 1, out device); if (device == null) return -1;
   var guid = typeof(IManager).GUID; object o; device.Activate(ref guid, 23, IntPtr.Zero, out o);
   ISessions list; ((IManager)o).GetSessions(out list); int n; list.GetCount(out n); float best = 0;
   for (int i = 0; i < n; i++) { object s; list.GetSession(i, out s); uint p; ((ISession)s).GetProcess(out p);
-    if (p == id) { float v; ((IMeter)s).GetPeak(out v); best = Math.Max(best, v); } }
+    if (Array.IndexOf(ids, p) >= 0) { float v; ((IMeter)s).GetPeak(out v); best = Math.Max(best, v); } }
   return best; } }
 '@
+$all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)
+[uint32[]]$ids = @($Process) + @($all | Where-Object ParentProcessId -eq $Process | ForEach-Object ProcessId)
 $end = (Get-Date).AddMilliseconds($Milliseconds); [double]$best = 0
-while ((Get-Date) -lt $end) { $best = [Math]::Max($best, [double][Peak]::Of($Process)); Start-Sleep -Milliseconds 30 }
+while ((Get-Date) -lt $end) { $best = [Math]::Max($best, [double][Peak]::Of($ids)); Start-Sleep -Milliseconds 30 }
 '{0:F4}' -f $best

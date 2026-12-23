@@ -4,8 +4,8 @@ use super::{
     storage::{SessionTab, Storage, persistable_session_url},
 };
 use crate::engine::delegate::{Event, Snapshot};
+use crate::engine::sandbox;
 use libservo::{JSValue, LoadStatus, WebView, WebViewId};
-use servo_media_player::sound;
 use std::time::Duration;
 use url::Url;
 use winit::event_loop::EventLoopProxy;
@@ -604,7 +604,7 @@ impl Tabs {
                 .ok();
             let view = build(t.url.clone());
             if t.muted {
-                sound::silence(view.id(), true);
+                sandbox::silence(view.id(), true);
             }
             t.backend = TabEngineBackend::Servo(view);
             self.db.forget(id);
@@ -635,7 +635,7 @@ impl Tabs {
         if t.muted
             && let Some(view) = t.live()
         {
-            sound::silence(view.id(), false);
+            sandbox::silence(view.id(), false);
         }
         let url = t.pending_url.unwrap_or(t.url);
         if url.as_str().len() <= 1_048_576 {
@@ -661,7 +661,7 @@ impl Tabs {
         let tab = &mut self.items[i];
         tab.muted = !tab.muted;
         if let Some(view) = tab.live() {
-            sound::silence(view.id(), tab.muted);
+            sandbox::silence(view.id(), tab.muted);
         }
         tab.muted
     }

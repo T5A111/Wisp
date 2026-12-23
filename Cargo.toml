@@ -24,9 +24,12 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "io-util", "net"] }
 egui = "0.38"
 egui_glow = { version = "0.38", features = ["winit", "clipboard"] }
-libservo = { package = "servo", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", default-features = false, features = ["aws-lc-rs", "bundled", "js_jit", "media-gstreamer", "subtlecrypto", "webgl"] }
+libservo = { package = "servo", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a", default-features = false, features = ["aws-lc-rs", "bundled", "js_jit", "media-gstreamer", "multiprocess", "subtlecrypto", "webgl"] }
+gstreamer = "0.25"
 euclid = "0.22"
+ipc-channel = "0.23"
 http = "1"
+servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
 servo-url = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
 net = { package = "servo-net", path = "vendor/servo-net" }
 servo-constellation = { path = "vendor/servo-constellation" }
@@ -53,8 +56,6 @@ surfman = { version = "0.14", default-features = false }
 [features]
 allocator-mimalloc = ["dep:servo-allocator", "servo-allocator/wisp-mimalloc"]
 video-interop-test = ["dep:cc"]
-# Experiment from Phase 12. Servo has no sandbox for its processes on Windows.
-multiprocess = ["libservo/multiprocess"]
 
 [build-dependencies]
 cc = { version = "1", optional = true }
@@ -63,12 +64,10 @@ resvg = { version = "0.50", default-features = false }
 [dev-dependencies]
 net = { package = "servo-net", path = "vendor/servo-net", features = ["wisp-network-metrics"] }
 cookie = "0.18"
-gstreamer = "0.25"
 gstreamer-app = "0.25"
 paint_api = { package = "servo-paint-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
 webrender_api = "0.70"
 windows-sys = { version = "0.61.2", features = ["Win32_System_Memory", "Win32_System_SystemServices"] }
-servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
 xml5ever = "0.40"
 resvg = { version = "0.50", default-features = false }
 

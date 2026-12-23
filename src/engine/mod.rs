@@ -17,4 +17,5 @@ pub mod pdf;
 pub mod print;
 pub mod prompts;
 pub mod router;
+pub mod sandbox;
 pub mod servo_host;

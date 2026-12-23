@@ -37,6 +37,8 @@ impl State {
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+/// The desktop tests make no sound, but report it as usual.
+static QUIET: LazyLock<bool> = LazyLock::new(|| std::env::var_os("WISP_TEST_QUIET").is_some());
 static SINK: OnceLock<Sink> = OnceLock::new();
 
 /// Reports when a page begins or ends to play sound, silenced or not.
@@ -82,7 +84,7 @@ impl Source {
             state.entries.insert(id, entry);
             (id, muted || state.silenced.contains(&view))
         };
-        silence(quiet);
+        silence(quiet || *QUIET);
         Self { id, view }
     }
     pub fn set_muted(&self, muted: bool) {
@@ -119,7 +121,7 @@ fn apply(id: u64) {
         })
     };
     if let Some((silence, quiet)) = found {
-        silence(quiet);
+        silence(quiet || *QUIET);
     }
 }
 

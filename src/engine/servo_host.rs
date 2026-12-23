@@ -107,6 +107,8 @@ pub struct ServoHost {
     restart: bool,
     #[cfg(windows)]
     pub updates: crate::browser::updates::Updates,
+    #[cfg(windows)]
+    sync: crate::browser::sync::Sync,
     content: Rc<OffscreenRenderingContext>,
     viewport: Viewport,
     repaint: Option<Instant>,
@@ -275,6 +277,11 @@ impl ServoHost {
         net::wisp_downloads::set_sink(Box::new(move |download| {
             let _ = proxy.send_event(Event::Download(download));
         }));
+        #[cfg(test)]
+        if std::env::var_os("WISP_TEST_SOUND").is_none() {
+            // SAFETY: Windows-only.
+            unsafe { std::env::set_var("WISP_TEST_QUIET", "1") };
+        }
         let proxy = waker.proxy.clone();
         servo_media_player::sound::set_sink(Box::new(move |view, on| {
             let _ = proxy.send_event(Event::Sound(view, on));
@@ -304,6 +311,15 @@ impl ServoHost {
         {
             chrome.settings.updates = Some(updates.clone());
         }
+        #[cfg(windows)]
+        let sync = {
+            let proxy = waker.proxy.clone();
+            let (sync, status) = crate::browser::sync::Sync::new(&tabs.db, move |report| {
+                let _ = proxy.send_event(Event::Sync(report));
+            });
+            chrome.settings.sync = status;
+            sync
+        };
         let delegate = Rc::new_cyclic(|owner| Delegate {
             prompts: Default::default(),
             files: Default::default(),
@@ -417,8 +433,12 @@ impl ServoHost {
         let mut opts = libservo::Opts::default();
         // By default the program ends with the first page that fails, for automated tests.
         opts.hard_fail = false;
-        #[cfg(feature = "multiprocess")]
-        {
+        #[cfg(windows)]
+        if tabs.db.option("isolate") == Some(1) || std::env::var_os("WISP_SANDBOX").is_some() {
+            let proxy = waker.proxy.clone();
+            crate::engine::sandbox::prepare(move |view, on| {
+                let _ = proxy.send_event(Event::Sound(view, on));
+            })?;
             opts.multiprocess = true;
         }
         let mut profile_lock = None;
@@ -446,7 +466,7 @@ impl ServoHost {
             }
             opts.storage_directory = Some(dir.clone());
         }
-        let _ = servo_constellation::WISP_INTERRUPT_SCRIPT.set(script::interrupt_script);
+        let _ = servo_constellation::WISP_INTERRUPT_SCRIPT.set(crate::engine::sandbox::interrupt);
         let builder = ServoBuilder::default().opts(opts).preferences(prefs);
         #[cfg(windows)]
         let builder = {
@@ -606,6 +626,8 @@ impl ServoHost {
             restart: false,
             #[cfg(windows)]
             updates,
+            #[cfg(windows)]
+            sync,
             viewport,
             content,
             repaint: None,
@@ -1444,6 +1466,11 @@ impl ServoHost {
             }
             #[cfg(windows)]
             Event::Backup(outcome) => self.backup(outcome),
+            #[cfg(windows)]
+            Event::Sync(report) => {
+                self.synced(report);
+                return false;
+            }
             Event::Library(outcome) => self.arrived(outcome),
             // Only the settings show it.
             Event::Updated if !self.tabs.current().settings => return false,
@@ -1856,6 +1883,10 @@ impl ServoHost {
                     .is_none()
                     .then_some(winit::window::Fullscreen::Borderless(None)),
             ),
+            Action::Isolate => {
+                let on = self.tabs.db.option("isolate") == Some(1);
+                self.tabs.db.set_option("isolate", u64::from(!on));
+            }
             Action::Drm => {
                 let enabled = !self.tabs.drm.get();
                 self.tabs.drm.set(enabled);
@@ -1919,6 +1950,8 @@ impl ServoHost {
             | Action::RemoveUser(_)
             | Action::Export { .. }
             | Action::PickBackup
+            | Action::PickSync
+            | Action::Sync(_)
             | Action::Import(..) => self.manage(action),
             Action::Engine(n) => {
                 self.chrome.engine = n;
@@ -1926,7 +1959,7 @@ impl ServoHost {
             }
             Action::SetFonts(chosen) => {
                 self.tabs.db.set_fonts(&chosen);
-                fonts::set_user_fonts(chosen);
+                crate::engine::sandbox::set_fonts(chosen);
             }
             Action::SiteData | Action::RemoveData(_) => {
                 if let Action::RemoveData(target) = action {
@@ -2919,6 +2952,8 @@ impl Drop for ServoHost {
     fn drop(&mut self) {
         // Servo joins its script threads next. Release any waiting dialog.
         self.delegate.prompts.borrow_mut().close();
+        #[cfg(windows)]
+        self.sync.finish();
     }
 }
 

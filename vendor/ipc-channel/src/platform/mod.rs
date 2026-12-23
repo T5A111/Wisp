@@ -42,6 +42,8 @@ pub use macos::set_bootstrap_prefix;
 #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
 mod windows;
 #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+pub use windows::sandbox;
+#[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
 mod os {
     pub use super::windows::*;
 }

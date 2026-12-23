@@ -43,7 +43,8 @@ use windows::{
         },
         System::{
             Memory::{
-                CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+                CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, VirtualQuery,
+                FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION,
                 MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE, SEC_COMMIT,
             },
             Pipes::{
@@ -63,6 +64,7 @@ use windows::{
 };
 
 mod aliased_cell;
+pub mod sandbox;
 
 use self::aliased_cell::AliasedCell;
 
@@ -212,11 +214,11 @@ impl<'data> Message<'data> {
         &self.bytes[(mem::size_of::<MessageHeader>() + self.data_len)..]
     }
 
-    fn oob_data(&self) -> Option<OutOfBandMessage> {
+    fn oob_data(&self, receiver: &WinHandle) -> Option<OutOfBandMessage> {
         if self.oob_len > 0 {
             let mut oob = postcard::from_bytes::<OutOfBandMessage>(self.oob_bytes())
                 .expect("Failed to deserialize OOB data");
-            if let Err(e) = oob.recover_handles() {
+            if let Err(e) = oob.recover_handles(receiver) {
                 win32_trace!("Failed to recover handles: {:?}", e);
                 return None;
             }
@@ -258,6 +260,13 @@ impl OutOfBandMessage {
         }
     }
 
+    fn handles(&self) -> Vec<isize> {
+        let shared = self.shmem_handles.iter().map(|(handle, _)| handle);
+        let big = self.big_data_receiver_handle.iter().map(|(handle, _)| handle);
+        let all = self.channel_handles.iter().chain(shared).chain(big);
+        all.copied().collect()
+    }
+
     fn needs_to_be_sent(&self) -> bool {
         !self.channel_handles.is_empty()
             || !self.shmem_handles.is_empty()
@@ -268,7 +277,19 @@ impl OutOfBandMessage {
     /// Duplicates the handle from the target process to the current process.
     /// The sender has already put a handle into the target process. It is closed here, or
     /// the channel would never be seen as closed, and shared memory never be released.
-    fn recover_handles(&mut self) -> Result<(), WinError> {
+    fn recover_handles(&mut self, receiver: &WinHandle) -> Result<(), WinError> {
+        // Wisp: a sandboxed page cannot open the browser, and is not trusted by it.
+        match sandbox::way(receiver, self.target_process_id, &self.handles())? {
+            sandbox::Way::Brought(handles) => {
+                let mut handles = handles.into_iter();
+                let own = self.channel_handles.iter_mut();
+                let own = own.chain(self.shmem_handles.iter_mut().map(|(handle, _)| handle));
+                let own = own.chain(self.big_data_receiver_handle.iter_mut().map(|(h, _)| h));
+                own.zip(&mut handles).for_each(|(old, new)| *old = new);
+                return Ok(());
+            },
+            sandbox::Way::From(process) => self.target_process_id = process,
+        }
         // get current process id and target process.
         let current_process = unsafe { GetCurrentProcess() };
         let target_process =
@@ -367,7 +388,9 @@ fn make_pipe_id() -> Uuid {
 }
 
 fn make_pipe_name(pipe_id: &Uuid) -> CString {
-    CString::new(format!("\\\\.\\pipe\\rust-ipc-{}", pipe_id)).unwrap()
+    // Wisp: a sandboxed page has its own place for names.
+    let place = if sandbox::in_page() { "LOCAL\\" } else { "" };
+    CString::new(format!("\\\\.\\pipe\\{}rust-ipc-{}", place, pipe_id)).unwrap()
 }
 
 /// Duplicate a given handle from this process to the target one, passing the
@@ -960,7 +983,7 @@ impl MessageReader {
             let mut shmems: Vec<OsIpcSharedMemory> = vec![];
             let mut big_data = None;
 
-            if let Some(oob) = message.oob_data() {
+            if let Some(oob) = message.oob_data(&self.handle) {
                 win32_trace!("[$ {:?}] msg with total {} bytes, {} channels, {} shmems, big data handle {:?}",
                      self.handle, message.data_len, oob.channel_handles.len(), oob.shmem_handles.len(),
                      oob.big_data_receiver_handle);
@@ -981,8 +1004,13 @@ impl MessageReader {
 
                 if oob.big_data_receiver_handle.is_some() {
                     let (handle, big_data_size) = oob.big_data_receiver_handle.unwrap();
-                    let receiver = OsIpcReceiver::from_handle(WinHandle::new(HANDLE(handle as _)));
-                    big_data = Some(receiver.recv_raw(big_data_size as usize)?);
+                    let handle = WinHandle::new(HANDLE(handle as _));
+                    big_data = Some(if sandbox::active() {
+                        // Wisp: a copy, since a page could still change the original.
+                        OsIpcSharedMemory::from_handle(handle, big_data_size as usize)?.to_vec()
+                    } else {
+                        OsIpcReceiver::from_handle(handle).recv_raw(big_data_size as usize)?
+                    });
                 }
             }
 
@@ -1311,6 +1339,9 @@ impl Clone for OsIpcSender {
 
 impl OsIpcSender {
     pub fn connect(name: String) -> Result<OsIpcSender, WinError> {
+        if let Some(handle) = sandbox::inherited(&name) {
+            return Ok(OsIpcSender::from_handle(handle));
+        }
         let pipe_name = make_pipe_name(&Uuid::parse_str(&name).unwrap());
         OsIpcSender::connect_named(&pipe_name)
     }
@@ -1344,8 +1375,10 @@ impl OsIpcSender {
     fn get_pipe_server_process_handle_and_pid(&self) -> Result<(WinHandle, u32), WinError> {
         unsafe {
             let server_pid = self.get_pipe_server_process_id()?;
-            if server_pid == *CURRENT_PROCESS_ID {
-                return Ok((WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw()), server_pid));
+            // Wisp: the browser takes the handles of a sandboxed page out of that page.
+            if server_pid == *CURRENT_PROCESS_ID || sandbox::in_page() {
+                let own = WinHandle::new(CURRENT_PROCESS_HANDLE.as_raw());
+                return Ok((own, *CURRENT_PROCESS_ID));
             }
 
             let raw_handle = OpenProcess(PROCESS_DUP_HANDLE, false, server_pid)?;
@@ -1436,7 +1469,25 @@ impl OsIpcSender {
 
         // Do we need to fragment?
         let big_data_sender: Option<OsIpcSender> =
-            if OsIpcSender::needs_fragmentation(data.len(), &oob) {
+            if !OsIpcSender::needs_fragmentation(data.len(), &oob) {
+                None
+            } else if sandbox::active() {
+                // Wisp: With a channel of its own the sender waits until all is read. If the
+                // other side closes this channel instead, nobody reads it, and nobody closes
+                // it either: its handle is still in the process that sent it. Memory needs no
+                // reader.
+                let (server_h, server_pid) = if server_h.is_valid() {
+                    (server_h, server_pid)
+                } else {
+                    self.get_pipe_server_process_handle_and_pid()?
+                };
+                let mut memory = OsIpcSharedMemory::new(data.len())?;
+                unsafe { memory.deref_mut() }.copy_from_slice(data);
+                let mut handle = dup_handle_to_process(&memory.handle, &server_h)?;
+                oob.big_data_receiver_handle = Some((handle.take_raw().0 as _, data.len() as u64));
+                oob.target_process_id = server_pid;
+                None
+            } else {
                 // We need to create a channel for the big data
                 let (sender, receiver) = channel()?;
 
@@ -1454,17 +1505,18 @@ impl OsIpcSender {
                 oob.target_process_id = server_pid;
 
                 Some(sender)
-            } else {
-                None
             };
 
         // If we need to send OOB data, serialize it
         let mut oob_data: Vec<u8> = vec![];
         if oob.needs_to_be_sent() {
+            if oob.target_process_id == *CURRENT_PROCESS_ID {
+                sandbox::hold(&self.handle, oob.handles())?;
+            }
             oob_data = postcard::to_allocvec(&oob).unwrap();
         }
 
-        let in_band_data_len = if big_data_sender.is_none() {
+        let in_band_data_len = if oob.big_data_receiver_handle.is_none() {
             data.len()
         } else {
             0
@@ -1491,7 +1543,7 @@ impl OsIpcSender {
             write_buf(&self.handle, &full_message, AtomicMode::Atomic)?;
             big_data_sender.send_raw(data)?;
         } else {
-            full_message.extend_from_slice(data);
+            full_message.extend_from_slice(&data[..in_band_data_len]);
             full_message.extend_from_slice(&oob_data);
             assert!(full_message.len() == full_in_band_len);
 
@@ -1533,17 +1585,27 @@ impl Drop for OsIpcReceiverSet {
         // We need to cancel any in-flight read operations before we drop the receivers,
         // since otherwise the receivers' `Drop` implementation would try to cancel them --
         // but the implementation there doesn't work for receivers in a set...
-        for reader in &mut self.readers {
-            reader.issue_async_cancel();
+        //
+        // Wisp: A read that has ended already cannot be canceled, but its packet still waits
+        // here. Upstream released such readers at once and then panicked over the packet.
+        for reader in &self.readers {
+            if let Some(data) = &reader.r#async {
+                unsafe {
+                    let data = data.alias();
+                    let ov = std::ptr::addr_of!(data.ov.0.deref().0);
+                    let _ = CancelIoEx(data.handle.as_raw(), Some(ov));
+                }
+            }
         }
 
-        // Wait for any reads still in flight to complete,
+        // Wait for all reads to complete,
         // thus freeing the associated async data.
-        self.readers.retain(|r| r.r#async.is_some());
         while !self.readers.is_empty() {
-            // We unwrap the outer result (can't deal with the IOCP call failing here),
-            // but don't care about the actual results of the completed read operations.
-            let _ = self.fetch_iocp_result(INFINITE).unwrap();
+            // We don't care about the actual results of the completed read operations.
+            if self.fetch_iocp_result(5000).is_err() {
+                // The kernel may still write there.
+                mem::forget(mem::take(&mut self.readers));
+            }
         }
     }
 }
@@ -2025,6 +2087,13 @@ impl OsIpcSharedMemory {
             let address = MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, 0);
             if address.Value.is_null() {
                 return Err(WinError::from_thread());
+            }
+            // Wisp: the length comes from the sender, which may be a hostile page.
+            let mut about = MEMORY_BASIC_INFORMATION::default();
+            VirtualQuery(Some(address.Value), &mut about, mem::size_of_val(&about));
+            if about.RegionSize < length {
+                let _ = UnmapViewOfFile(address);
+                return Err(WinError::from(ERROR_NO_DATA.to_hresult()));
             }
 
             Ok(OsIpcSharedMemory {

@@ -86,3 +86,9 @@ stayed blank. Pages, media and event streams do not wait. A canceled load leaves
 
 A download also carries what is needed to continue it: address, request headers and a validator
 (`Resume`). It is only there if the server accepts ranges and the body is not encoded.
+
+## Accepted certificates
+
+The warning page of a bad certificate gets the certificate followed by a secret for this one warning,
+and sends both back when the user goes on. Upstream compared one secret of the whole process, which a
+page in another process does not know. The host now comes from the warning instead of the page.
