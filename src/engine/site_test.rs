@@ -521,6 +521,26 @@ fn restart(b: &mut Browser, stage: &str) -> Step {
     Ok("分頁與網站 Cookie 都恢復".into())
 }
 
+/// What the heaps of Windows have given out, and what they hold for it, in MB.
+fn heaps() -> [f64; 2] {
+    use windows_sys::Win32::System::Memory::*;
+    let mut all = [std::ptr::null_mut(); 64];
+    let mut sum = [0; 2];
+    // SAFETY: The list has room for 64 handles, and the heaps of the process stay.
+    unsafe {
+        let count = GetProcessHeaps(all.len() as u32, all.as_mut_ptr()) as usize;
+        for heap in &all[..count.min(all.len())] {
+            let mut info: HEAP_SUMMARY = std::mem::zeroed();
+            info.cb = size_of::<HEAP_SUMMARY>() as u32;
+            if HeapSummary(*heap, 0, &mut info) != 0 {
+                sum[0] += info.cbAllocated;
+                sum[1] += info.cbCommitted;
+            }
+        }
+    }
+    sum.map(|bytes| bytes as f64 / 1048576.)
+}
+
 /// Print where the memory is, as Servo knows it.
 fn paths(b: &mut Browser) {
     let (tx, rx) = std::sync::mpsc::channel::<libservo::profile_traits::mem::MemoryReportResult>();
@@ -702,6 +722,7 @@ fn soak(b: &mut Browser) -> Step {
             threads().len()
         );
         if std::env::var_os("WISP_SITE_DETAIL").is_some() {
+            println!("HEAP {round} {:.0?}", heaps());
             let before = threads();
             pump(b, 3000);
             println!("BUSY {}", super::footprint::busiest(&before, 3.));

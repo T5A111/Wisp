@@ -17,7 +17,10 @@ libxml2 mpg123 nghttp2 openh264 openssl opus orc pango pcre2 pixman proxy-libint
 soundtouch sqlite3 webrtc-audio-processing zlib
 """.split()
 
-NOTICE = """Wisp 使用的元件
+NOTICE = """Wisp 以 Mozilla Public License 2.0 授權，條款在 wisp.txt。
+原始碼：https://github.com/T5A111/Wisp
+
+Wisp 使用的元件
 ================
 
 Wisp 包含下列元件，各自依照其授權條款提供。條款全文在這個資料夾。
@@ -45,6 +48,8 @@ def main(sdk, out):
     media = pathlib.Path(sdk, "share", "licenses")
     for name in MEDIA:
         shutil.copytree(media / name, out / "media" / name)
+    wisp = pathlib.Path(__file__).resolve().parent.parent / "LICENSE"
+    shutil.copyfile(wisp, out / "wisp.txt")
     (out / "NOTICE.txt").write_text(NOTICE, encoding="utf-8")
 
     def cargo(*args):

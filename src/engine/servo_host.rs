@@ -112,6 +112,7 @@ pub struct ServoHost {
     repaint: Option<Instant>,
     animation_due: Option<Instant>,
     scroll_due: Option<Instant>,
+    heap: super::heap::Tidy,
     occluded: bool,
     suspended: bool,
     capture: Option<bool>,
@@ -589,6 +590,7 @@ impl ServoHost {
             #[cfg(windows)]
             prints: 0,
             watching: None,
+            heap: Default::default(),
             display_kept: false,
             cursor_hidden: false,
             chrome,
@@ -801,7 +803,15 @@ impl ServoHost {
         #[cfg(not(windows))]
         let login_due: Option<Instant> = None;
         let rest_due = self.keep_resting();
-        let copy_due = copy_due.into_iter().chain(login_due).chain(rest_due).min();
+        let pages = self.tabs.items.iter().filter(|t| t.live().is_some());
+        let sound = self.tabs.items.iter().any(|t| t.audible);
+        let heap_due = self.heap.poll(pages.count(), keep || sound);
+        let copy_due = copy_due
+            .into_iter()
+            .chain(login_due)
+            .chain(rest_due)
+            .chain(heap_due)
+            .min();
         if self.suspended {
             self.set_fine_timers(false);
             self.animation_due = None;

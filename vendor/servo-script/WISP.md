@@ -99,6 +99,12 @@ css/stylesheetlist.rs, html/document_metadata/htmlstyleelement.rs and htmllinkel
 link that a script adds to a shadow root, removes from it or changes there marks the shadow root as changed.
 Before, its elements kept the old styles until something else restyled them.
 
+## Blob URLs end with their page
+
+dom/globalscope/globalscope.rs, dom/url/url.rs: a page or worker revokes its blob URLs when it is torn down.
+Before, the file manager kept their bytes for as long as the browser ran. A second URL for the same blob has
+a copy of its own, which now goes away when that URL is revoked.
+
 ## Pages that never stop
 
 event_loop/script_thread.rs: messages of the constellation wait behind a running script, so a page with an

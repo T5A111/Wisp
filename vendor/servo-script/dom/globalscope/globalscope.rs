@@ -186,6 +186,10 @@ pub(crate) struct GlobalScope {
     /// The blobs managed by this global, if any.
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
 
+    /// The blob URLs made here. They end with this global.
+    #[no_trace]
+    blob_urls: DomRefCell<Vec<Uuid>>,
+
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
         HashMapTracedValues<
@@ -346,6 +350,7 @@ pub(crate) struct GlobalScope {
 impl GlobalScope {
     /// Terminate any ongoing fetches, close event source, and clear loaded script modules.
     pub(crate) fn tear_down(&self) {
+        self.revoke_blob_urls();
         self.fetch_group_mut().terminate(self);
         self.close_event_sources();
         if let Some(window) = self.downcast::<Window>() &&
@@ -442,6 +447,7 @@ impl GlobalScope {
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
             constellation_interest_counts: Default::default(),
             blob_state: Default::default(),
+            blob_urls: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -1755,6 +1761,28 @@ impl GlobalScope {
     }
 
     pub(crate) fn get_blob_url_id(&self, blob_id: &BlobId) -> Uuid {
+        let id = self.make_blob_url_id(blob_id);
+        self.blob_urls.borrow_mut().push(id);
+        id
+    }
+
+    pub(crate) fn forget_blob_url(&self, id: &Uuid) {
+        self.blob_urls.borrow_mut().retain(|url| url != id);
+    }
+
+    /// <https://w3c.github.io/FileAPI/#lifeTime>
+    /// Without this the file manager keeps the bytes for as long as the browser runs.
+    fn revoke_blob_urls(&self) {
+        let ids = std::mem::take(&mut *self.blob_urls.borrow_mut());
+        for id in ids {
+            let (sender, _) =
+                profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
+            let origin = self.origin().immutable().clone();
+            self.send_to_file_manager(FileManagerThreadMsg::RevokeBlobURL(id, origin, sender));
+        }
+    }
+
+    fn make_blob_url_id(&self, blob_id: &BlobId) -> Uuid {
         let mut blob_state = self.blob_state.borrow_mut();
         let parent = {
             let blob_info = blob_state
@@ -1866,7 +1894,10 @@ impl GlobalScope {
                     // File blobs with cached byte data (converted from Memory)
                     // need a unique UUID per URL.createObjectURL call.
                     if let Some(cached_bytes) = f.get_cache() {
-                        return self.promote_memory_entry(blob_info, &cached_bytes, true);
+                        let id = self.promote_memory_entry(blob_info, &cached_bytes, true);
+                        // Only the URL holds this copy, so revoking it has to be enough.
+                        self.decrement_file_ref(id);
+                        return id;
                     }
 
                     let origin = self.origin().immutable().clone();

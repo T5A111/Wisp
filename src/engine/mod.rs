@@ -5,6 +5,7 @@ pub mod files;
 pub mod film;
 #[cfg(windows)]
 mod frame;
+mod heap;
 pub mod location;
 #[cfg(windows)]
 pub mod logins;
