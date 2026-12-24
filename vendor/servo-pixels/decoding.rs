@@ -314,6 +314,7 @@ pub(crate) fn decode_static_image(
         metadata: ImageMetadata {
             width: rgba.width(),
             height: rgba.height(),
+            only_ratio: false,
         },
         format: PixelFormat::RGBA8,
         frames: vec![frame],
@@ -397,7 +398,7 @@ where
 
     Some(RasterImage {
         preview: None,
-        metadata: ImageMetadata { width, height },
+        metadata: ImageMetadata { width, height, only_ratio: false },
         cors_status,
         load_time: None,
         frames,

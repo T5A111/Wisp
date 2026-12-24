@@ -32,6 +32,8 @@ pub enum Event {
     Sound(WebViewId, bool),
     /// Something changed about a new version of Wisp.
     Updated,
+    /// A report was kept in this folder, or why not.
+    Reported(Result<std::path::PathBuf, String>),
     /// The ad rules were fetched, or why not.
     Rules(Result<(), String>),
     /// This version has run for a while.
@@ -137,6 +139,7 @@ pub struct Delegate {
     pub active: Cell<Option<WebViewId>>,
     pub pending: Weak<RefCell<Vec<(WebView, WebViewId)>>>,
     pub prompts: RefCell<Prompts>,
+    pub troubles: super::report::Troubles,
     pub files: super::files::Files,
     pub permissions: std::rc::Rc<Permissions>,
     pub location: std::rc::Rc<super::location::Location>,
@@ -229,7 +232,9 @@ impl WebViewDelegate for Delegate {
                 request.method.as_str(),
             )
         {
-            let response = libservo::WebResourceResponse::new(request.url.as_url().clone());
+            let url = request.url.as_url();
+            self.troubles.add(view.id(), &format!("blocked: {url}"));
+            let response = libservo::WebResourceResponse::new(url.clone());
             load.intercept(response).cancel();
             return;
         }
@@ -329,10 +334,22 @@ impl WebViewDelegate for Delegate {
     fn notify_load_status_changed(&self, view: WebView, status: LoadStatus) {
         if status == LoadStatus::Started {
             self.prompts.borrow_mut().new_document(view.id());
+            self.troubles.forget(view.id());
             let _ = self.waker.proxy.send_event(Event::Started(view.id()));
         }
         if status == LoadStatus::Complete {
             let _ = self.waker.proxy.send_event(Event::Changed(view.id(), true));
+        }
+    }
+    fn show_console_message(
+        &self,
+        view: WebView,
+        level: libservo::ConsoleLogLevel,
+        message: String,
+    ) {
+        use libservo::ConsoleLogLevel::{Error, Warn};
+        if matches!(level, Error | Warn) {
+            self.troubles.add(view.id(), &message);
         }
     }
     fn notify_favicon_changed(&self, view: WebView) {

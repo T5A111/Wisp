@@ -13,3 +13,7 @@ New interfaces, implemented in [servo-script](../servo-script/WISP.md):
 webidls/Selection.webidl has `modify`, which editors of web pages use. See vendor/servo-script/WISP.md.
 
 settings_stack.rs: a panic that waits below the script engine goes on when the outermost script ends. See "Pages that crash" in vendor/servo-script/WISP.md.
+
+webidls/SVGGeometryElement.webidl has `getTotalLength` and `getPointAtLength`.
+
+webidls/CSSScopeRule.webidl is new.

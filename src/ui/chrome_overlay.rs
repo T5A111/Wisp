@@ -91,6 +91,9 @@ pub enum Action {
     Clear,
     Find,
     Print,
+    /// Keep what is wrong with the current page in a file.
+    Report,
+    Reports,
     Match(i32),
     Zoom(i8),
     Fullscreen,
@@ -550,6 +553,8 @@ impl Chrome {
             | Action::Delay(_)
             | Action::Zoom(_)
             | Action::Print
+            | Action::Report
+            | Action::Reports
             | Action::Fullscreen => unreachable!("host command"),
             Action::Dismiss => {}
             Action::Focus | Action::Search => {

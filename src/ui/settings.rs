@@ -98,6 +98,7 @@ enum Key {
     Update,
     Automatic,
     Licenses,
+    Reports,
     Block,
     Isolate,
     IsolateNow,
@@ -683,6 +684,15 @@ impl Settings {
                             button("開啟"),
                         )
                     },
+                    Row {
+                        enabled: crate::engine::report::folder().is_some_and(|f| f.is_dir()),
+                        ..row(
+                            Key::Reports,
+                            "網站問題回報",
+                            "從主選單建立，只存在這台電腦，不會傳送",
+                            button("開啟"),
+                        )
+                    },
                     row(Key::Nothing, "網頁引擎", "", Control::Text("Servo".into())),
                     row(
                         Key::Nothing,
@@ -780,6 +790,7 @@ impl Settings {
     fn apply(&mut self, key: Key, value: usize, layout: &mut Layout) -> Option<Action> {
         match key {
             Key::Licenses => return Some(Action::Licenses),
+            Key::Reports => return Some(Action::Reports),
             #[cfg(windows)]
             Key::Rules => return Some(Action::RenewRules),
             #[cfg(windows)]

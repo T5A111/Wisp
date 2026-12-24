@@ -72,3 +72,11 @@ keep upstream behavior, and descendants are never masked.
 - display_list/mod.rs `build_empty_line_caret`: the caret of an editing host on a line without text.
   A caret where a line breaks inside of a text was painted on both lines.
 - query.rs `text_areas`: the boxes of a text node, or of some of its characters.
+
+## Reused layouts and images without a size
+
+- sizing.rs `UsedLazySize`: a cached layout remembers what it got from its `LazySize`. Upstream compared only
+  the containing block, so the contents of a stretched item with an indefinite height kept the positions
+  they had at their intrinsic height (nested column containers with `min-height`).
+- replaced.rs `from_css_image`: an SVG file with a `viewBox` and no size has only a ratio, so as a background or
+  mask it fills its area. An `<img>` still uses the numbers of the `viewBox`.

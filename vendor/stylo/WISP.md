@@ -57,3 +57,5 @@ queries for individual properties cannot detect these painting limitations.
   a page asked for by name, and hides the arrow in the shadow tree of a select without appearance.
 - `Appearance` has three more values for those states. Only user agent sheets can name them.
 - device/servo.rs: `ButtonFace` and `ButtonBorder` are the colors of Chromium.
+
+stylesheets/rule_parser.rs: `@scope` is on, as Servo has no preference for it.

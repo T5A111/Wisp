@@ -85,7 +85,7 @@ HTTP 快取的內容留在記憶體是刻意的，上限 64 MB，超過時寫入
 ## 桌面測試
 
     cargo test --release --no-run
-    python scripts/desktop_tests.py            30 項，約 1 分鐘
+    python scripts/desktop_tests.py            35 項，約 1 分鐘
     python scripts/desktop_tests.py --focus    另外 4 項，需要鍵盤焦點，執行時不要操作電腦
 
 每項測試使用自己的程序。測試的視窗不在主執行緒，NVIDIA 驅動在該執行緒先結束時會讓程序無法結束，因此測試完成時直接結束整個程序，失敗時結束代碼為 101。正式版的視窗在主執行緒，首頁、維基百科與 YouTube 關閉後都在 0.3 秒內結束，沒有殘留的程序。
@@ -97,6 +97,36 @@ HTTP 快取的內容留在記憶體是刻意的，上限 64 MB，超過時寫入
     python scripts/phase16.py soak --minutes 20    長時間穩定性，記憶體超過 6 GB 時中止
 
 網站改版、斷線或要求人機驗證時也會失敗。失敗時會列出頁面標題與內容，畫面存於 `target/phase16-<項目>.png`。
+
+## 常用網站外觀檢查
+
+    python scripts/sites.py                    tests/sites.tsv 的 36 個網站，約 2 分半
+    python scripts/sites.py threads --no-chrome
+
+每個網站在 Wisp 與 Chrome 各開一次，並排的畫面與錯誤紀錄存於 `target/sites`，由人比對。只看首頁，不登入、不點擊。
+
+2026-12-24 的結果：36 個網站都能載入，版面與 Chrome 相近。找到並修正的通用原因：
+
+| 現象 | 原因 |
+| --- | --- |
+| Threads 的登入視窗在最上方，沒有置中 | 巢狀的直向 flex 沿用了高度不同時算出的排版結果 |
+| ChatGPT 側欄沒有圖示 | 不支援從另一個檔案取圖示的 `<use href="檔案.svg#名稱">`，也不支援 `xlink:href` 指向其他 SVG |
+| ETtoday 沒有搜尋與會員圖示 | 只有 `viewBox`、沒有寬高的 SVG 作為遮罩或背景時，以 `viewBox` 的數值當作大小 |
+| Cloudflare 驗證元件上有黑點 | 封閉 shadow tree 內的 SVG 沒有套用 CSS 的顏色 |
+| 部分網頁的程式中斷 | 缺少 `getTotalLength` 與 `getPointAtLength` |
+| Notion 首頁的主視覺出現後又消失 | 網頁呼叫 `document.open()` 時，整頁的時鐘歸零，已結束的動畫回到第一格 |
+| Notion 主視覺內的樣式沒有套用 | `@scope` 沒有開啟 |
+
+`site_findings` 以本機網頁檢查這些原因。
+
+仍有的差異：
+
+- 封閉 shadow tree 內的 SVG 只有第一層子元素會套用 CSS 的顏色。
+- 沒有 `indexedDB`、Service Worker 與 WebGPU，有兩個網站的部分程式因缺少 `indexedDB` 而中斷。
+- Instagram 首頁的漸層文字是深色。網站給 Wisp 的 CSS 沒有讓文字透明的規則。
+- Yahoo 清單符號的位置與 Facebook 頁尾的換行略有不同。
+- 博客來、Dcard 與 gov.tw 要求人機驗證，蝦皮顯示自己的流量驗證頁，沒有看到網站本身。
+- Chrome 的自動化畫面被 momo、Mobile01、Dcard、104、IMDb 與中時阻擋，這幾個沒有比對對象。
 
 ## 失敗情境
 
@@ -112,6 +142,7 @@ HTTP 快取的內容留在記憶體是刻意的，上限 64 MB，超過時寫入
 - 從網頁複製只有純文字，貼到其他程式不保留格式。編輯器之間的格式只在同一個 Wisp 視窗內保留。
 - Ctrl+→ 停在字的結尾，Chrome 停在下一個字的開頭。
 - 分頁數量固定時長時間播放影片，控制代碼每分鐘約增加 25 個，原因尚未確定，記憶體沒有隨之增加。
+- 沙箱模式（實驗性，預設關閉）的新頁面有時在開頭停住約 1.5 秒，計時器與載入完成都延後。一般模式沒有。在同一個網站內換頁時量到，原因尚未查明。
 
 ## 尚未驗證
 

@@ -32,6 +32,7 @@ use style::values::specified::length::LengthPercentage;
 use url::Url;
 use web_atoms::local_name;
 use webrender_api::ImageKey;
+use webrender_api::units::DeviceSize;
 
 use crate::SharedStyle;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
@@ -105,6 +106,16 @@ impl NaturalSizes {
             height: Some(Au::from_f32_px(height)),
             ratio,
         }
+    }
+
+    /// Wisp: For an image that CSS draws. `size` includes the resolution of `image-set()`.
+    pub(crate) fn from_css_image(image: &Image, size: DeviceSize) -> Self {
+        let mut natural = Self::from_width_and_height(size.width, size.height);
+        if image.metadata().only_ratio {
+            natural.width = None;
+            natural.height = None;
+        }
+        natural
     }
 
     pub(crate) fn from_natural_size_in_dots(natural_size_in_dots: PhysicalSize<f64>) -> Self {

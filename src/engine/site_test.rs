@@ -471,6 +471,43 @@ fn look(b: &mut Browser) -> Step {
     Ok(String::new())
 }
 
+/// Open a page and look at it once, for `scripts/sites.py`.
+fn view(b: &mut Browser, id: &str) -> Step {
+    let start = Instant::now();
+    // Many sites never finish loading, so this is no error.
+    while ask(b, "document.readyState") != "complete" && start.elapsed().as_secs() < 20 {
+        pump(b, 200);
+    }
+    let loaded = start.elapsed().as_secs_f64();
+    pump(b, 6000);
+    let facts = ask(
+        b,
+        "JSON.stringify({title:document.title,url:location.href.slice(0,200),state:document.readyState,\
+         text:(document.body?.innerText||'').replace(/\\s+/g,'').length,links:document.links.length,\
+         images:document.images.length,broken:[...document.images].filter(i=>i.complete&&!i.naturalWidth&&i.currentSrc)\
+         .map(i=>i.currentSrc.slice(0,120)).slice(0,5),size:innerWidth+'x'+innerHeight+'@'+devicePixelRatio})",
+    );
+    println!("FACTS {facts}");
+    let h = b.host();
+    for line in h.delegate.troubles.list(h.view.id()) {
+        println!("TROUBLE {line}");
+    }
+    h.draw();
+    let size = h.content.size();
+    let rect = DeviceIntRect::from_origin_and_size(
+        DeviceIntPoint::zero(),
+        DeviceIntSize::new(size.width as i32, size.height as i32),
+    );
+    let picture = h.content.read_to_image(rect).ok_or("no picture")?;
+    let folder = std::env::var("WISP_SITE_OUT").unwrap();
+    let place = std::path::Path::new(&folder).join(format!("{id}-wisp.png"));
+    picture.save(place).map_err(|e| e.to_string())?;
+    if facts.is_empty() {
+        return Err("the page does not answer".into());
+    }
+    Ok(format!("{loaded:.1} s"))
+}
+
 fn sleep(b: &mut Browser) -> Step {
     until_true(
         b,
@@ -784,6 +821,7 @@ fn phase16_site() {
         "sleep" => sleep(&mut b),
         "restart" => restart(&mut b, &stage),
         "look" => look(&mut b),
+        "view" => view(&mut b, &id),
         "soak" => soak(&mut b),
         "endless" => endless(&mut b),
         "leak" => leak(&mut b, one),

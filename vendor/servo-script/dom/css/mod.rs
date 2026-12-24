@@ -25,6 +25,7 @@ pub(crate) mod cssrule;
 pub(crate) mod cssrulelist;
 pub(crate) mod cssstyledeclaration;
 pub(crate) mod cssstyleproperties;
+pub(crate) mod cssscoperule;
 pub(crate) mod cssstylerule;
 pub(crate) mod cssstylesheet;
 pub(crate) mod cssstylevalue;

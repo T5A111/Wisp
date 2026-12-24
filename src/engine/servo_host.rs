@@ -322,6 +322,7 @@ impl ServoHost {
         };
         let delegate = Rc::new_cyclic(|owner| Delegate {
             prompts: Default::default(),
+            troubles: Default::default(),
             files: Default::default(),
             permissions: tabs.permissions.clone(),
             location: Default::default(),
@@ -1447,6 +1448,7 @@ impl ServoHost {
                 }
             }
             Event::Closed(v) => {
+                self.delegate.troubles.forget(v);
                 if let Some(i) = self.tabs.find(v)
                     && !self.tabs.items[i].native()
                 {
@@ -1478,6 +1480,14 @@ impl ServoHost {
             Event::Proven => {
                 crate::browser::install::proven();
                 return false;
+            }
+            Event::Reported(result) => {
+                let text = match result {
+                    Ok(_) => "已儲存。可在「設定 → 關於」開啟回報資料夾".into(),
+                    Err(e) => format!("無法儲存回報：{e}"),
+                };
+                self.chrome.note = Some((Instant::now(), text));
+                self.window.request_redraw();
             }
             Event::Rules(result) => {
                 if result.is_ok() {
@@ -2024,6 +2034,43 @@ impl ServoHost {
                 self.updates
                     .automatic
                     .store(on, std::sync::atomic::Ordering::Relaxed);
+            }
+            Action::Report => {
+                if self.tabs.current().home || self.native.is_some() {
+                    return false;
+                }
+                let side = self.secondary.as_ref().filter(|side| side.focused);
+                let (view, content) = side.map_or((&self.view, &self.content), |side| {
+                    (&side.view, &side.content)
+                });
+                let size = content.size();
+                let picture = content.read_to_image(libservo::DeviceIntRect::from_origin_and_size(
+                    libservo::DeviceIntPoint::zero(),
+                    libservo::DeviceIntSize::new(size.width as i32, size.height as i32),
+                ));
+                let state = |on: bool| if on { "on" } else { "off" };
+                let settings = format!(
+                    "ad blocking: {}\nsandbox: {}",
+                    state(
+                        self.tabs.filter.enabled.get()
+                            && view.url().is_some_and(|u| !self.tabs.filter.excepted(&u))
+                    ),
+                    state(super::sandbox::on()),
+                );
+                super::report::save(
+                    view,
+                    picture,
+                    self.delegate.troubles.list(view.id()),
+                    settings,
+                    self.delegate.waker.proxy.clone(),
+                );
+            }
+            Action::Reports => {
+                if let Some(folder) = super::report::folder().filter(|folder| folder.is_dir()) {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(folder)
+                        .spawn();
+                }
             }
             Action::Licenses => {
                 if let Some(folder) = crate::browser::install::licenses() {

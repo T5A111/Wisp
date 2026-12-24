@@ -298,3 +298,93 @@ fn window_restore() {
         println!("restored {before}");
     }
 }
+
+#[test]
+#[ignore = "requires a Windows desktop: general causes found by the site check"]
+fn site_findings() {
+    let port = serve(|line, _| match line {
+        "GET /" => respond(
+            "200 OK",
+            "",
+            &super::login::page(
+                "Findings",
+                r##"<style>
+                body{margin:0} svg,.box{width:40px;height:40px;display:block}
+                .outer{display:flex;flex-direction:column;min-height:300px;width:90px;position:absolute;right:0;top:0}
+                .outer .outer{position:static;flex:1 1 auto;min-height:0}
+                .inner{display:flex;flex:1 1 auto;flex-direction:column;justify-content:center}
+                .middle{height:60px}
+                #mask::after{content:"";display:block;width:100%;height:100%;background-color:#c00000;mask-image:url(/shape.svg)}
+                #picture{background:url(/shape.svg)}
+                @keyframes enter{0%{opacity:0}100%{opacity:1}}
+                .shown{background:blue}
+                @scope(.outside) to (.limit){.shown{background:#c00000}}
+                #entered{animation:.1s both enter;background:#c00000}
+                </style>
+                <svg id="outside" fill="#c00000"><use href="/icons.svg#box"/></svg>
+                <svg id="nested" fill="#c00000"><use xlink:href="/icons.svg#again"/></svg>
+                <svg style="display:none"><defs><path id="half" d="M0 0H20V40H0z"/></defs></svg>
+                <svg id="inside" fill="#c00000"><use xlink:href="#half" x="20"/></svg>
+                <div class="box" id="mask"></div><div class="box" id="picture"></div>
+                <div class="outer"><div class="outer"><div class="inner"><div class="middle"></div></div></div></div>
+                <div class="box" id="shadow"></div><div class="box" id="entered"></div>
+                <div class="outside"><div class="box shown" id="scoped"></div>
+                <div class="limit"><div class="box shown" id="beyond"></div></div></div>
+                <svg id="lengths"><path d="M0 0H30V40"/><circle r="10"/><rect width="10" height="20"/><path/></svg>
+                <script>window.$=id=>document.getElementById(id);
+                $('shadow').attachShadow({mode:'closed'}).innerHTML='<style>svg{display:block;width:40px;height:40px}.a{fill:#c00000}</style><svg viewBox="0 0 9 9"><path class="a" d="M0 0H9V9H0z"/></svg>'</script>"##,
+            ),
+        ),
+        "GET /icons.svg" => svg(
+            r##"<symbol id="box" viewBox="0 0 640 640"><path d="M0 0H640V640H0z"/></symbol>
+            <symbol id="again" viewBox="0 0 640 640"><use href="#plain"/></symbol>
+            <path id="plain" d="M0 0H640V640H0z"/>"##,
+        ),
+        // The upper left quarter is empty.
+        "GET /shape.svg" => svg(r##"<path fill="#c00000" d="M320 0H640V640H0V320H320z"/>"##),
+        _ => respond("404 Not Found", "", ""),
+    });
+    let mut b = Browser::open(&format!("http://127.0.0.1:{port}/"));
+    b.title("Findings");
+    settle(&mut b);
+    settle(&mut b);
+    // Many scripts write into documents of their own. The clock of the page goes on.
+    b.run("window.before=document.timeline.currentTime;const d=document.implementation.createHTMLDocument('');d.open();d.write('x');d.close();$('entered').parentNode.style.color='#010101'");
+    settle(&mut b);
+    assert_eq!(b.js("document.timeline.currentTime>before"), "true");
+    let red = |p: &image::Rgba<u8>| near(p, [192, 0, 0]);
+    for (id, expected) in [
+        ("outside", 1.),
+        ("nested", 1.),
+        ("inside", 0.5),
+        ("mask", 0.75),
+        ("picture", 0.75),
+        ("shadow", 1.),
+        ("entered", 1.),
+        ("scoped", 1.),
+        ("beyond", 0.),
+    ] {
+        let part = share(&pixels(&mut b, id), red);
+        println!("{id} {part}");
+        assert!((part - expected).abs() < 0.08, "{id}: {part}");
+    }
+    let top = b.js("Math.round(document.querySelector('.middle').getBoundingClientRect().y)");
+    assert_eq!(top, "120", "centered in a nested column");
+    let lengths = b.js(
+        "[...$('lengths').children].map(e=>Math.round(e.getTotalLength())).join()+' '+(p=>p.x+','+p.y)($('lengths').firstChild.getPointAtLength(50))",
+    );
+    assert_eq!(lengths, "70,63,60,0 30,20");
+    let rules = b.js("[...document.styleSheets[0].cssRules].filter(r=>/Scope/.test(r.constructor.name)).map(r=>r.constructor.name+r.cssRules.length+r.start+r.end).join()");
+    assert_eq!(rules, "CSSScopeRule1.outside.limit");
+    println!("findings ok");
+}
+
+fn svg(body: &str) -> String {
+    let body = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 640 640">{body}</svg>"#
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}

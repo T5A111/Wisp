@@ -120,3 +120,19 @@ event_loop/script_thread.rs: messages of the constellation wait behind a running
 endless loop kept its thread and memory for good after its tab was closed. `interrupt_script` lets the
 running script look for such a message. The script ends if its page is closed, or if the user loads another
 page in its place or reloads it after more than three seconds. Messages read early are handled first and in order.
+
+## Inline SVG
+
+- dom/svg/svgresource.rs: files that `<use href="file.svg#name">` refers to, from the same origin only. Each document
+  requests a file once and keeps it as a document without scripts. `xlink:href` works as well, and the copied
+  elements are in a `<defs>`, so that only the `<use>` draws them. A gradient that a copied element refers to is not
+  copied.
+- dom/svg/svgsvgelement.rs `copy_paint_of_children`: the direct children get their computed colors in the
+  serialized copy, also in closed shadow trees.
+- dom/svg/svggeometryelement.rs: `getTotalLength` and `getPointAtLength`, from the attributes.
+
+document.rs: `document.open()` no longer restarts the clock of the window. Every later use of an animation that
+had ended, e.g. a restyle, showed its first frame again.
+
+css/cssscoperule.rs: the CSSOM interface of `@scope`. Without it a script that lists the rules of a sheet ends the
+page with a panic.

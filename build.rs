@@ -88,6 +88,7 @@ fn main() {
         ("Trash", "assets/line/trash.svg"),
         ("Edit", "assets/line/edit.svg"),
         ("Folder", "assets/line/folder.svg"),
+        ("Report", "assets/line/report.svg"),
         ("Logo", "assets/wisp.svg"),
     ];
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

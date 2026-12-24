@@ -3961,10 +3961,6 @@ impl Window {
         &self.local_script_source_override
     }
 
-    pub(crate) fn set_navigation_start(&self) {
-        self.navigation_start.set(CrossProcessInstant::now());
-    }
-
     pub(crate) fn navigation_start(&self) -> CrossProcessInstant {
         self.navigation_start.get()
     }

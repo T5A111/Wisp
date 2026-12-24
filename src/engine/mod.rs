@@ -16,6 +16,7 @@ pub mod pdf;
 #[cfg(windows)]
 pub mod print;
 pub mod prompts;
+pub mod report;
 pub mod router;
 pub mod sandbox;
 pub mod servo_host;

@@ -141,6 +141,7 @@ use crate::dom::bindings::root::{
 };
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
+use crate::dom::svg::svgresource::SvgResource;
 use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::bindings::xmlname::matches_name_production;
 use crate::dom::cdatasection::CDATASection;
@@ -844,6 +845,9 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-module-map>
     #[ignore_malloc_size_of = "mozjs"]
     module_map: DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>>,
+
+    /// Wisp: The files that `<use>` elements refer to.
+    svg_resources: DomRefCell<HashMapTracedValues<ServoUrl, SvgResource>>,
 }
 
 impl Document {
@@ -851,6 +855,12 @@ impl Document {
         &self,
     ) -> &DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>> {
         &self.module_map
+    }
+
+    pub(crate) fn svg_resources(
+        &self,
+    ) -> &DomRefCell<HashMapTracedValues<ServoUrl, SvgResource>> {
+        &self.svg_resources
     }
 
     pub(crate) fn history(&self, cx: &mut JSContext) -> DomRoot<History> {
@@ -4581,6 +4591,7 @@ impl Document {
             creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
             favicon: RefCell::new(None),
             ever_had_favicon_link: Cell::new(false),
+            svg_resources: Default::default(),
             websockets: DOMTracker::new(),
             active_media_elements: Default::default(),
             audio_contexts: Default::default(),
@@ -7380,7 +7391,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         // TODO: prompt to unload.
         // TODO: set unload_event_start and unload_event_end
 
-        self.window().set_navigation_start();
+        // Wisp: Upstream started the clock of the window again here, which the specification
+        // does not ask for. Animations that had ended went back to their first frame.
 
         // Step 8. If document's node navigable is non-null and document's node navigable's
         // ongoing navigation is a navigation ID, then stop loading document's node navigable.

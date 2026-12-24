@@ -16,6 +16,7 @@ use super::cssimportrule::CSSImportRule;
 use super::csskeyframerule::CSSKeyframeRule;
 use super::csskeyframesrule::CSSKeyframesRule;
 use super::csslayerblockrule::CSSLayerBlockRule;
+use super::cssscoperule::CSSScopeRule;
 use super::csslayerstatementrule::CSSLayerStatementRule;
 use super::cssmediarule::CSSMediaRule;
 use super::cssnamespacerule::CSSNamespaceRule;
@@ -73,6 +74,8 @@ impl CSSRule {
         } else if let Some(rule) = self.downcast::<CSSImportRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSScopeRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
             rule as &dyn SpecificCSSRule
@@ -181,7 +184,13 @@ impl CSSRule {
                 s,
             )),
             StyleCssRule::Margin(_) => unimplemented!(), // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
+            StyleCssRule::Scope(s) => DomRoot::upcast(CSSScopeRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
             StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
             StyleCssRule::PositionTry(s) => DomRoot::upcast(CSSPositionTryRule::new(
                 cx,
@@ -293,7 +302,11 @@ impl CSSRule {
                 }
             },
             StyleCssRule::Margin(_) => unimplemented!(), // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
+            StyleCssRule::Scope(s) => {
+                if let Some(rule) = self.downcast::<CSSScopeRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
             StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
             StyleCssRule::PositionTry(s) => {
                 if let Some(rule) = self.downcast::<CSSPositionTryRule>() {

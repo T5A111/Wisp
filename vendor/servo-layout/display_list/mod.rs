@@ -2144,7 +2144,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             background::get_cyclic(&svg.mask_repeat.0, 0),
             background::get_cyclic(&svg.mask_position_x.0, 0),
             background::get_cyclic(&svg.mask_position_y.0, 0),
-            NaturalSizes::from_width_and_height(size.width, size.height),
+            NaturalSizes::from_css_image(&image, size),
         ) else {
             return BackgroundMask::Transparent;
         };
@@ -2463,9 +2463,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                 },
                 ResolvedImage::Image { image, size, url } => {
                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
-                    let dppx = 1.0;
-                    let intrinsic =
-                        NaturalSizes::from_width_and_height(size.width / dppx, size.height / dppx);
+                    let intrinsic = NaturalSizes::from_css_image(&image, size);
                     let layer =
                         background::layout_layer(self, painter, builder, state, index, intrinsic);
 
@@ -2529,8 +2527,8 @@ impl<'a> BuilderForBoxFragment<'a> {
                             // > background-size has non-zero width and height values.
                             builder.mark_is_contentful();
 
-                            let natural_width = Some(Au::from_f32_px(size.width / dppx));
-                            let natural_height = Some(Au::from_f32_px(size.height / dppx));
+                            let natural_width = Some(Au::from_f32_px(size.width));
+                            let natural_height = Some(Au::from_f32_px(size.height));
                             builder.collect_image_record(
                                 state,
                                 layer.bounds,

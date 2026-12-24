@@ -716,6 +716,9 @@ impl fmt::Debug for RasterImage {
 pub struct ImageMetadata {
     pub width: u32,
     pub height: u32,
+    /// Wisp: This is an SVG file with a `viewBox` and without a size of its own. Then
+    /// `width` and `height` only tell its natural aspect ratio.
+    pub only_ratio: bool,
 }
 
 // FIXME: Images must not be copied every frame. Instead we should atomically

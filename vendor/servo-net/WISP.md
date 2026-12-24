@@ -92,3 +92,8 @@ A download also carries what is needed to continue it: address, request headers 
 The warning page of a bad certificate gets the certificate followed by a secret for this one warning,
 and sends both back when the user goes on. Upstream compared one secret of the whole process, which a
 page in another process does not know. The host now comes from the warning instead of the page.
+
+## SVG files without a size
+
+image_cache.rs sets `ImageMetadata::only_ratio` for a root element with a `viewBox` whose `width` and `height` are
+missing, `auto` or percentages.

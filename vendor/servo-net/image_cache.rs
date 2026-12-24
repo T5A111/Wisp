@@ -168,7 +168,7 @@ impl SvgViewport {
 fn parse_svg_document_in_memory(
     bytes: &[u8],
     usvg_options: Arc<usvg::Options>,
-) -> Result<(usvg::Tree, Option<SvgViewport>), &'static str> {
+) -> Result<(usvg::Tree, Option<SvgViewport>, bool), &'static str> {
     let parse = || -> Result<_, usvg::Error> {
         let decompressed;
         let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -186,13 +186,21 @@ fn parse_svg_document_in_memory(
                 ..Default::default()
             },
         )?;
-        let viewport = SvgViewport::from_root(xml.root_element());
+        let root = xml.root_element();
+        let viewport = SvgViewport::from_root(root);
+        // From <https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS>: percentages and
+        // `auto` give no natural size.
+        let only_ratio = root.has_attribute("viewBox")
+            && ["width", "height"].iter().all(|name| {
+                root.attribute(*name)
+                    .is_none_or(|value| value.trim() == "auto" || value.trim().ends_with('%'))
+            });
         if let Some(expanded) = crate::conic_svg::expand(text, &xml)
             && let Ok(tree) = usvg::Tree::from_str(&expanded, &usvg_options)
         {
-            return Ok((tree, viewport));
+            return Ok((tree, viewport, only_ratio));
         }
-        usvg::Tree::from_xmltree(&xml, &usvg_options).map(|tree| (tree, viewport))
+        usvg::Tree::from_xmltree(&xml, &usvg_options).map(|tree| (tree, viewport, only_ratio))
     };
     parse()
         .inspect_err(|error| {
@@ -219,9 +227,10 @@ fn decode_bytes_sync(
     let image = if is_svg_document {
         parse_svg_document_in_memory(bytes, usvg_options)
             .ok()
-            .map(|(svg_tree, viewport)| {
+            .map(|(svg_tree, viewport, only_ratio)| {
                 DecodedImage::Vector(VectorImageData {
                     viewport,
+                    only_ratio,
                     svg_tree: Arc::new(svg_tree),
                     cors_status: cors,
                 })
@@ -356,6 +365,8 @@ impl CompletedLoad {
 
 #[derive(Clone, MallocSizeOf)]
 struct VectorImageData {
+    /// The file has a `viewBox` and no size.
+    only_ratio: bool,
     #[ignore_malloc_size_of = "Inline scalar metadata"]
     viewport: Option<SvgViewport>,
     #[conditional_malloc_size_of]
@@ -792,6 +803,7 @@ impl ImageCacheStore {
                 let metadata = ImageMetadata {
                     width: natural_dimensions.width(),
                     height: natural_dimensions.height(),
+                    only_ratio: vector_image.only_ratio,
                 };
 
                 let vector_image = VectorImage {
@@ -1285,6 +1297,7 @@ impl ImageCache for ImageCacheImpl {
                     metadata: ImageMetadata {
                         width: tinyskia_requested_size.width(),
                         height: tinyskia_requested_size.height(),
+                        only_ratio: false,
                     },
                     format: PixelFormat::RGBA8,
                     frames: vec![frame],
@@ -1397,6 +1410,7 @@ impl ImageCache for ImageCacheImpl {
                             let img_metadata = ImageMetadata {
                                 width: info.width as u32,
                                 height: info.height as u32,
+                                only_ratio: false,
                             };
                             for listener in &pending_load.listeners {
                                 listener.respond(ImageResponse::MetadataLoaded(img_metadata));

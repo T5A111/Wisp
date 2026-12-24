@@ -40,11 +40,18 @@
 - 同一個網站可以儲存多個帳號。網址列的「填入帳密」在只有一組時直接填入，有多組時先選擇。
 - 原有的密碼不需要轉換。
 
+## 回報網站問題
+
+- 主選單的「回報網站問題」把目前網頁的網址、畫面、錯誤訊息與相關設定存成一個資料夾，內有 `report.txt` 與 `page.png`。
+- 只存在這台電腦的使用者資料夾 `Reports`，不會傳送。從「設定 → 關於」開啟，可以自行刪除。
+- 畫面與網址可能含有個人資料，交給別人之前請先看過。
+- 無痕視窗、首頁與設定頁沒有這個項目。
+
 ## 測試
 
     cargo test --release --locked --offline --bin wisp
     cargo test --release --locked --offline --bin wisp <名稱> -- --ignored --nocapture
 
-桌面測試名稱：`tab_sound`（需要音效裝置，實際量測輸出音量）、`library_pages`、`last_tabs`、`links_from_outside`、`paused_download`、`phase14_passwords`、`settings_page`、`users_and_backups`。每項使用各自的程序。
+桌面測試名稱：`tab_sound`（需要音效裝置，實際量測輸出音量）、`library_pages`、`last_tabs`、`links_from_outside`、`paused_download`、`phase14_passwords`、`settings_page`、`site_report`、`users_and_backups`。每項使用各自的程序。
 
 測試不得讀取真實的瀏覽器設定檔，以 `WISP_TEST_BROWSERS` 指向暫存資料夾。登錄檔測試只寫入暫時的機碼，結束後刪除。

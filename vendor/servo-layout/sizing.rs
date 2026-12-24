@@ -842,6 +842,7 @@ struct LazySizeData<'a> {
 /// depends on layout, but the other inputs are known beforehand.
 pub(crate) struct LazySize<'a> {
     result: OnceCell<Au>,
+    content_size: OnceCell<Au>,
     data: Option<LazySizeData<'a>>,
 }
 
@@ -857,6 +858,7 @@ impl<'a> LazySize<'a> {
     ) -> Self {
         Self {
             result: OnceCell::new(),
+            content_size: OnceCell::new(),
             data: Some(LazySizeData {
                 sizes,
                 axis,
@@ -879,6 +881,7 @@ impl<'a> LazySize<'a> {
     pub(crate) fn intrinsic() -> Self {
         Self {
             result: OnceCell::new(),
+            content_size: OnceCell::new(),
             data: None,
         }
     }
@@ -889,19 +892,56 @@ impl<'a> LazySize<'a> {
     /// TODO: The intrinsic size should probably be a [`ContentSizes`] instead of [`Au`].
     pub(crate) fn resolve(&self, get_content_size: impl FnOnce() -> Au) -> Au {
         *self.result.get_or_init(|| {
-            let Some(ref data) = self.data else {
-                return get_content_size();
-            };
-            data.sizes.resolve(
-                data.axis,
-                data.automatic_size,
-                data.get_automatic_minimum_size,
-                data.stretch_size,
-                || get_content_size().into(),
-                data.is_table,
-                || data.ratio_dependent_block_size,
-            )
+            // Remember the intrinsic size when it was needed, see [`Self::used`].
+            self.compute(|| *self.content_size.get_or_init(get_content_size))
         })
+    }
+
+    fn compute(&self, get_content_size: impl FnOnce() -> Au) -> Au {
+        let Some(ref data) = self.data else {
+            return get_content_size();
+        };
+        data.sizes.resolve(
+            data.axis,
+            data.automatic_size,
+            data.get_automatic_minimum_size,
+            data.stretch_size,
+            || get_content_size().into(),
+            data.is_table,
+            || data.ratio_dependent_block_size,
+        )
+    }
+
+    /// What a layout that received this [`LazySize`] got out of it.
+    pub(crate) fn used(&self) -> UsedLazySize {
+        UsedLazySize {
+            size: self.result.get().copied(),
+            content_size: self.content_size.get().copied(),
+        }
+    }
+
+    /// Whether a layout that got `used` out of its own [`LazySize`] would get the same
+    /// out of this one, so that its result can be reused.
+    pub(crate) fn agrees_with(&self, used: &UsedLazySize) -> bool {
+        let Some(size) = used.size else {
+            // That layout didn't look at the size.
+            return true;
+        };
+        if let Some(result) = self.result.get() {
+            return *result == size;
+        }
+        let mut known = true;
+        let result = self.compute(|| {
+            used.content_size.unwrap_or_else(|| {
+                known = false;
+                Au(0)
+            })
+        });
+        if !known || result != size {
+            return false;
+        }
+        let _ = self.result.set(result);
+        true
     }
 }
 
@@ -911,6 +951,19 @@ impl From<Au> for LazySize<'_> {
     fn from(value: Au) -> Self {
         let result = OnceCell::new();
         result.set(value).unwrap();
-        LazySize { result, data: None }
+        LazySize {
+            result,
+            content_size: OnceCell::new(),
+            data: None,
+        }
     }
+}
+
+/// The outcome of a [`LazySize`] after a layout, kept with the cached layout result.
+#[derive(Clone, Copy, Debug, Default, MallocSizeOf)]
+pub(crate) struct UsedLazySize {
+    /// The resolved size, or `None` if the layout never asked for it.
+    pub size: Option<Au>,
+    /// The intrinsic size, or `None` if it wasn't needed to resolve the size.
+    pub content_size: Option<Au>,
 }

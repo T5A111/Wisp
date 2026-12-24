@@ -76,6 +76,7 @@ jiff = { version = "1.0.0" }
 js = { package = "mozjs", version = "=0.28.0", default-features = false, features = ["intl", "libz-sys"] }
 jstraceable_derive = { package = "servo-jstraceable-derive", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
 keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
+kurbo = "0.13"
 layout_api = { package = "servo-layout-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
 libc = { version = "0.2" }
 log = { version = "0.4.32" }

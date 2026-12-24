@@ -502,6 +502,83 @@ fn paused_download() {
 }
 
 #[test]
+#[ignore = "requires a Windows desktop: keep what is wrong with a page"]
+fn site_report() {
+    let root = tempfile::tempdir().unwrap();
+    // SAFETY: Set before other threads start.
+    unsafe { std::env::set_var("WISP_TEST_USERS", root.path()) };
+    let port = serve(|line, _| match line {
+        "GET /" => page(
+            "Broken",
+            "<body style='background:#c63'><img src=/none.png><script>console.log('quiet');console.warn('careful');\
+             setTimeout(()=>missing())</script>",
+        ),
+        "GET /hang" => page(
+            "Hang",
+            "<script>setTimeout(()=>{console.warn('begins');for(;;);},300)</script>",
+        ),
+        _ => "HTTP/1.1 404 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    });
+    let mut b = Browser::open(&format!("http://localhost:{port}/"));
+    b.title("Broken");
+    b.expect("document.readyState", "complete");
+    let at = egui::pos2(12., 40.);
+    b.host().action(Action::Menu(at));
+    capture_overlay(b.host(), "report-menu");
+    b.host().action(Action::Dismiss);
+    let folder = root.path().join("Reports");
+    let report = |b: &mut Browser, count: usize| {
+        b.host().chrome.note = None;
+        b.host().action(Action::Report);
+        b.wait("the report", |h| h.chrome.note.is_some());
+        let mut list: Vec<_> = folder
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        list.sort();
+        assert_eq!(list.len(), count);
+        let last = list.pop().unwrap();
+        let picture = image::open(last.join("page.png")).unwrap().into_rgb8();
+        (
+            std::fs::read_to_string(last.join("report.txt")).unwrap(),
+            picture,
+        )
+    };
+    let (text, picture) = report(&mut b, 1);
+    println!("{text}");
+    for part in [
+        "title: Broken",
+        "state: complete",
+        "image without picture",
+        "careful",
+        "missing",
+    ] {
+        assert!(text.contains(part), "{part}");
+    }
+    assert!(!text.contains("quiet"));
+    let middle = picture.get_pixel(picture.width() / 2, picture.height() / 2);
+    assert_eq!(middle.0, [0xcc, 0x66, 0x33]);
+    capture_overlay(b.host(), "report-saved");
+    // Errors of the page before are not in it. A page that hangs has a report too.
+    let hang = Url::parse(&format!("http://localhost:{port}/hang")).unwrap();
+    b.host().action(Action::Go(hang));
+    b.title("Hang");
+    // A sandboxed page may take more than a second to get there.
+    b.wait("the loop", |h| {
+        let page = h.view.id();
+        h.delegate.troubles.list(page).iter().any(|t| t == "begins")
+    });
+    let (text, _) = report(&mut b, 2);
+    assert!(
+        text.contains("does not answer") && !text.contains("careful"),
+        "{text}"
+    );
+    b.host().action(Action::Section(9));
+    capture_overlay(b.host(), "report-settings");
+}
+
+#[test]
 #[ignore = "requires a Windows desktop: pages that work together"]
 fn pages_together() {
     let port = serve(|line, _| {
@@ -566,7 +643,9 @@ fn replaced_load() {
     // While the page of another address still loads.
     b.host().action(Action::Go(silent.clone()));
     let begin = Instant::now();
-    b.wait("the request", |_| begin.elapsed() > Duration::from_millis(500));
+    b.wait("the request", |_| {
+        begin.elapsed() > Duration::from_millis(500)
+    });
     b.host().action(Action::Go(quick("second")));
     shows(&mut b, "second");
     b.host().action(Action::Back);
@@ -576,7 +655,9 @@ fn replaced_load() {
         for (address, name) in [(silent.clone(), "third"), (quick("other"), "fourth")] {
             b.host().open_tab(address, false);
             let begin = Instant::now();
-            b.wait("the tab", |_| begin.elapsed() >= Duration::from_millis(wait));
+            b.wait("the tab", |_| {
+                begin.elapsed() >= Duration::from_millis(wait)
+            });
             b.host().action(Action::Go(quick(name)));
             shows(&mut b, name);
         }
@@ -613,7 +694,9 @@ fn crashed_page() {
         b.run(script);
         b.title("網頁停止運作");
         assert!(begin.elapsed() < Duration::from_secs(2), "{script}");
-        b.wait("the picture", |_| begin.elapsed() > Duration::from_millis(800));
+        b.wait("the picture", |_| {
+            begin.elapsed() > Duration::from_millis(800)
+        });
         capture_overlay(b.host(), "crashed-page");
         b.run("window.$=id=>document.getElementById(id)");
         b.click("again");

@@ -29,7 +29,9 @@ use crate::fragment_tree::{
 };
 use crate::geom::{LogicalRect, LogicalSides1D};
 use crate::positioned::{PositioningContext, relative_adjustement};
-use crate::sizing::{ComputeInlineContentSizes, InlineContentSizesResult, SizeConstraint};
+use crate::sizing::{
+    ComputeInlineContentSizes, InlineContentSizesResult, LazySize, SizeConstraint, UsedLazySize,
+};
 use crate::traversal::ElementDamageSet;
 
 /// A box tree node that handles containing information about style and the original DOM
@@ -232,6 +234,7 @@ impl LayoutBoxBase {
         &self,
         positioning_context: &mut PositioningContext,
         containing_block_for_children: &ContainingBlock<'_>,
+        lazy_block_size: &LazySize,
     ) -> Result<IndependentFormattingContextLayoutResult, Option<Au>> {
         if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
             return Err(None);
@@ -249,7 +252,8 @@ impl LayoutBoxBase {
         if !cache.applicable_for_block_size(
             containing_block_for_children.maybe_quirky_block_size(),
             containing_block_for_children.size.has_quirky_block_size,
-        ) {
+        ) || !lazy_block_size.agrees_with(&cache.used_block_size)
+        {
             return Err(cache.content_block_size_under_default_constraint);
         }
 
@@ -262,6 +266,7 @@ impl LayoutBoxBase {
         containing_block_for_children: &ContainingBlock<'_>,
         child_positioning_context: &PositioningContext,
         content_block_size_under_default_constraint: Option<Au>,
+        used_block_size: UsedLazySize,
         result: &IndependentFormattingContextLayoutResult,
     ) {
         self.cached_layout_result_dirty
@@ -271,6 +276,7 @@ impl LayoutBoxBase {
             positioning_context: child_positioning_context.clone(),
             containing_block_for_children_size: containing_block_for_children.size.clone(),
             content_block_size_under_default_constraint,
+            used_block_size,
         };
         if content_block_size_under_default_constraint.is_none() &&
             result_and_inputs.applicable_for_block_size(
@@ -278,8 +284,13 @@ impl LayoutBoxBase {
                 HasQuirkyBlockSize::default(),
             )
         {
+            // The content size of a column flex container is the size it was given,
+            // so then only the intrinsic size it computed, if any, can be kept.
             result_and_inputs.content_block_size_under_default_constraint =
-                Some(result.content_block_size);
+                match used_block_size.size {
+                    Some(_) => used_block_size.content_size,
+                    None => Some(result.content_block_size),
+                };
         }
         *self.cached_layout_result.borrow_mut() = Some(
             LayoutResultAndInputs::IndependentFormattingContext(Box::new(result_and_inputs)),
@@ -440,6 +451,10 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     /// direct output either. Also note it's not necessarily computed from
     /// the current inputs, can be reused from previous compatible ones.
     content_block_size_under_default_constraint: Option<Au>,
+
+    /// The block size that this layout got from its [`LazySize`]. It can differ for the
+    /// same containing block, e.g. when a flex item with an indefinite size is stretched.
+    used_block_size: UsedLazySize,
 }
 
 impl IndependentFormattingContextLayoutResultAndInputs {

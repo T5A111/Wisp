@@ -15,3 +15,6 @@ the GStreamer SDK. Keep its bin directory on PATH at runtime.
 The script crate's picture source type list is unchanged. Review both that
 list and load_from_memory when updating Servo. Remove the Cargo patch once
 upstream can decode the static fixture and preserve fallback selection.
+
+`ImageMetadata::only_ratio` marks an SVG file that has a `viewBox` and no size. vendor/servo-net sets it and
+vendor/servo-layout reads it.

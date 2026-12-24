@@ -52,6 +52,15 @@ fn menu(
         (Icon::Settings, "設定", "Ctrl+,", Action::Center),
     ];
     let site = tabs.current();
+    // Private windows leave nothing behind.
+    if !site.home
+        && !site.settings
+        && !site.native()
+        && matches!(site.url.scheme(), "http" | "https" | "file")
+        && !crate::browser::private::on()
+    {
+        rows.insert(8, (Icon::Report, "回報網站問題", "", Action::Report));
+    }
     if tabs.filter.enabled.get()
         && !site.home
         && matches!(site.url.scheme(), "http" | "https")

@@ -3,13 +3,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
 use cssparser::Parser;
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix, local_name, ns};
+use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use layout_api::SVGElementData;
@@ -35,7 +36,9 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::console::Console;
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
-use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::element::{
+    AttributeMutation, CustomElementCreationMode, Element, ElementCreator,
+};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
@@ -168,6 +171,51 @@ impl SVGSVGElement {
         }
     }
 
+    /// Give the children in the copy their computed colors. Only the direct children have
+    /// a style, as nothing in an `<svg>` is displayed on its own. svg_color.js does this
+    /// for deeper elements, but it cannot see those in shadow trees.
+    fn copy_paint_of_children(&self, cx: &mut JSContext, copy: &Node) {
+        let Some(own) = self.upcast::<Element>().style_without_reflow() else {
+            return;
+        };
+        let inherited = paint_attributes(&own);
+        let children: Vec<_> = std::iter::zip(self.upcast::<Node>().children(), copy.children())
+            .filter_map(|(child, copy)| {
+                Some((
+                    DomRoot::downcast::<Element>(child)?,
+                    DomRoot::downcast::<Element>(copy)?,
+                ))
+            })
+            .collect();
+        for (child, copy) in children {
+            let Some(style) = child.style_without_reflow() else {
+                continue;
+            };
+            if std::ptr::eq(style.get_inherited_svg(), own.get_inherited_svg()) &&
+                std::ptr::eq(style.get_inherited_text(), own.get_inherited_text())
+            {
+                continue;
+            }
+            for ((name, value, _), (_, inherited, _)) in
+                std::iter::zip(paint_attributes(&style), &inherited)
+            {
+                let name = LocalName::from(name);
+                let is_variable = || {
+                    copy.get_string_attribute(&name)
+                        .str()
+                        .trim_start()
+                        .starts_with("var(")
+                };
+                if let Some(value) = value &&
+                    Some(&value) != inherited.as_ref() &&
+                    !is_variable()
+                {
+                    copy.set_string_attribute(cx, &name, value.into());
+                }
+            }
+        }
+    }
+
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
@@ -190,6 +238,7 @@ impl SVGSVGElement {
         if let Some(copy) = cloned_node.downcast::<Element>() {
             self.copy_paint(cx, copy);
         }
+        self.copy_paint_of_children(cx, &cloned_node);
         self.process_use_elements(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
@@ -207,11 +256,20 @@ impl SVGSVGElement {
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
-        for node in root_node.traverse_preorder(ShadowIncluding::No) {
-            if let Some(element) = node.downcast::<Element>() &&
-                element.local_name() == &local_name!("use")
-            {
-                self.process_single_use_element(cx, element, root_node)
+        // Wisp: The copies go into a `<defs>`, so that only the `<use>` elements draw them.
+        let mut definitions = None;
+        let mut copied = HashSet::new();
+        let mut elements = use_elements(root_node);
+        while let Some(element) = elements.pop() {
+            // The copy can have such elements as well.
+            if let Some(copy) = self.process_single_use_element(
+                cx,
+                &element,
+                root_node,
+                &mut definitions,
+                &mut copied,
+            ) {
+                elements.extend(use_elements(&copy));
             }
         }
     }
@@ -221,16 +279,34 @@ impl SVGSVGElement {
         cx: &mut JSContext,
         use_element: &Element,
         root_node: &Node,
-    ) {
-        let href = use_element.get_string_attribute(&local_name!("href"));
-        let Some(id_string) = href.str().strip_prefix("#").map(DOMString::from) else {
-            return;
-        };
+        definitions: &mut Option<DomRoot<Element>>,
+        copied: &mut HashSet<String>,
+    ) -> Option<DomRoot<Node>> {
+        let href = use_href(use_element)?;
+        let href = href.trim();
 
         let document = self.upcast::<Node>().owner_doc();
-        let Some(referenced_element) = document.GetElementById(cx, id_string) else {
-            return;
+        let (source, file, id) = if let Some(id) = href.strip_prefix('#') {
+            (document, None, id.to_owned())
+        } else {
+            let mut url = document.base_url().join(href).ok()?;
+            let id = url.fragment()?.to_owned();
+            url.as_mut_url().set_fragment(None);
+            // From <https://svgwg.org/svg2-draft/struct.html#UseElement>: the file has to be
+            // from the same origin.
+            if !matches!(url.scheme(), "http" | "https") ||
+                url.origin() != *document.origin().immutable()
+            {
+                return None;
+            }
+            set_use_href(cx, use_element, format!("#{id}"));
+            (document.svg_resource(&url, self)?, Some(url), id)
         };
+        if copied.contains(&id) {
+            return None;
+        }
+
+        let referenced_element = source.GetElementById(cx, DOMString::from(id.as_str()))?;
         let referenced_node = referenced_element.upcast::<Node>();
 
         // Don't use this node if it doesn't have an `<svg>` ancestor.
@@ -238,7 +314,7 @@ impl SVGSVGElement {
             .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
             .any(|ancestor| ancestor.is::<SVGSVGElement>())
         {
-            return;
+            return None;
         };
 
         // Don't use this node if it already exists within the same `<svg>` element.
@@ -246,8 +322,9 @@ impl SVGSVGElement {
             .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
             .any(|ancestor| *ancestor == self.upcast())
         {
-            return;
+            return None;
         };
+        copied.insert(id);
 
         let cloned_node = Node::clone(
             cx,
@@ -256,10 +333,35 @@ impl SVGSVGElement {
             CloneChildrenFlag::CloneChildren,
             None,
         );
-        let _ = root_node.AppendChild(cx, &cloned_node);
+        // References inside a file are to that file.
+        if let Some(file) = file {
+            for element in use_elements(&cloned_node) {
+                if let Some(inner) = use_href(&element).filter(|inner| inner.starts_with('#')) {
+                    set_use_href(cx, &element, format!("{}{inner}", file.as_str()));
+                }
+            }
+        }
+
+        let definitions = definitions.get_or_insert_with(|| {
+            let element = Element::create(
+                cx,
+                QualName::new(None, ns!(svg), LocalName::from("defs")),
+                None,
+                &self.owner_document(),
+                ElementCreator::ScriptCreated,
+                CustomElementCreationMode::Asynchronous,
+                None,
+            );
+            let _ = root_node.AppendChild(cx, element.upcast());
+            element
+        });
+        let _ = definitions
+            .upcast::<Node>()
+            .AppendChild(cx, &cloned_node);
+        Some(cloned_node)
     }
 
-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+    pub(crate) fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
         let owner_window = self.owner_window();
         owner_window
             .image_cache()
@@ -310,6 +412,26 @@ impl SVGSVGElement {
             None
         }
     }
+}
+
+fn use_elements(root: &Node) -> Vec<DomRoot<Element>> {
+    root.traverse_preorder(ShadowIncluding::No)
+        .filter_map(DomRoot::downcast::<Element>)
+        .filter(|element| element.local_name() == &local_name!("use"))
+        .collect()
+}
+
+/// `href` wins over `xlink:href`.
+fn use_href(element: &Element) -> Option<String> {
+    let name = local_name!("href");
+    element
+        .get_attribute_string_value(&name)
+        .or_else(|| element.get_attribute_string_value_with_namespace(&ns!(xlink), &name))
+}
+
+fn set_use_href(cx: &mut JSContext, element: &Element, href: String) {
+    element.remove_attribute(cx, &ns!(xlink), &local_name!("href"));
+    element.set_string_attribute(cx, &local_name!("href"), href.into());
 }
 
 impl<'dom> LayoutDom<'dom, SVGSVGElement> {
