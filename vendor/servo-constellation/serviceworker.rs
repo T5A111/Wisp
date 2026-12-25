@@ -6,6 +6,7 @@
 use ipc_channel::IpcError;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericSender;
+use servo_base::id::PipelineNamespace;
 #[cfg(feature = "multiprocess")]
 use servo_config::opts::{self, Opts};
 #[cfg(feature = "multiprocess")]
@@ -50,12 +51,19 @@ impl ServiceWorkerUnprivilegedContent {
         }
     }
 
-    /// Start the agent-cluster.
+    /// Start the agent-cluster. In a process of its own, return when it has ended.
     pub fn start<SWF>(self)
     where
         SWF: ServiceWorkerManagerFactory,
     {
-        SWF::create(self.senders, self.origin);
+        let has_own_process = self.lifeline_sender.is_some();
+        if has_own_process {
+            PipelineNamespace::set_installer_sender(self.senders.namespace_request_sender.clone());
+        }
+        let manager = SWF::create(self.senders, self.origin);
+        if has_own_process && manager.join().is_err() {
+            log::warn!("The service worker manager panicked");
+        }
     }
 
     /// Start the agent-cluster in it's own process.

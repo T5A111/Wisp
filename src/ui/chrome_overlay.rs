@@ -85,6 +85,19 @@ pub enum Action {
     Filter,
     /// Block ads on this site, or stop doing so.
     AllowAds(String),
+    /// Light, as they want, or all dark.
+    DarkPages(u64),
+    /// Something about the scripts of the user.
+    Scripts(crate::browser::scripts::Command),
+    /// Translate the current page, or show its own text again.
+    #[cfg(windows)]
+    Translate,
+    /// Into which language.
+    TranslateTo(u64),
+    #[cfg(windows)]
+    ClearTranslate,
+    /// This site stays light, or no longer.
+    LightSite(String),
     Engine(usize),
     SetFonts(fonts::UserFonts),
     Delay(u64),
@@ -524,6 +537,8 @@ impl Chrome {
             | Action::PickSync
             | Action::Import(..) => unreachable!("host users"),
             #[cfg(windows)]
+            Action::Translate | Action::ClearTranslate => unreachable!("host page"),
+            #[cfg(windows)]
             Action::Sync(_) => unreachable!("host users"),
             #[cfg(windows)]
             Action::Fill(_) => unreachable!("host page"),
@@ -548,6 +563,10 @@ impl Chrome {
             | Action::Drm
             | Action::Filter
             | Action::AllowAds(_)
+            | Action::DarkPages(_)
+            | Action::Scripts(_)
+            | Action::TranslateTo(_)
+            | Action::LightSite(_)
             | Action::Engine(_)
             | Action::SetFonts(_)
             | Action::Delay(_)
@@ -695,11 +714,7 @@ impl Chrome {
         let home = &mut self.home;
         let painted_side = &mut self.painted_side;
         let painted_top = &mut self.painted_top;
-        let dark = match layout.theme {
-            Theme::Light => false,
-            Theme::Dark | Theme::Obsidian => true,
-            Theme::System => window.theme() == Some(winit::window::Theme::Dark),
-        };
+        let dark = layout.dark(window);
         let pal = Palette::new(dark, layout.theme == Theme::Obsidian);
         let look = (dark, layout.theme == Theme::Obsidian);
         if self.styled != Some(look) {

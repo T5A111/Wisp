@@ -1,0 +1,18 @@
+[package]
+name = "servo-media"
+version = "0.9.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "servo_media"
+path = "lib.rs"
+
+[dependencies]
+servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-audio = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-player = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-streams = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-traits = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-media-webrtc = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }

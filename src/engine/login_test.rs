@@ -107,6 +107,9 @@ impl Browser {
     }
     /// Poll page state instead of sleeping for a guessed duration.
     pub(super) fn expect(&mut self, script: &str, value: &str) {
+        self.expect_for(script, value, 8);
+    }
+    pub(super) fn expect_for(&mut self, script: &str, value: &str, seconds: u64) {
         let start = Instant::now();
         loop {
             // While the page reloads there may be no answer.
@@ -115,7 +118,7 @@ impl Browser {
                 return;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(8),
+                start.elapsed() < Duration::from_secs(seconds),
                 "{script}: {now:?}, expected {value:?}"
             );
         }
@@ -612,9 +615,13 @@ fn phase11c_storage() {
         ));
         b.expect("window.out", expected);
     };
-    // Every start begins with an empty store. Nothing survives a restart.
-    check(&mut b, "return await caches.keys()", "[]");
-    b.expect("'serviceWorker' in navigator", "false");
+    // Caches stay until the page deletes them.
+    let kept = match stage.as_str() {
+        "seed" => "[]",
+        _ => r#"["wisp-cache-name"]"#,
+    };
+    check(&mut b, "return await caches.keys()", kept);
+    b.expect("'serviceWorker' in navigator", "true");
     if stage == "seed" {
         // The usual cache-first loader reaches the network with any URL form.
         check(

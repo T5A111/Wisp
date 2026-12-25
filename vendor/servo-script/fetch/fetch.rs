@@ -676,7 +676,7 @@ impl FetchCallState {
                     fill_headers_with_metadata(cx, &self.response, m.into());
                     self.response.set_type(cx, DOMResponseType::Default);
                 },
-                FetchMetadata::Filtered { filtered, .. } => match filtered {
+                FetchMetadata::Filtered { filtered, unsafe_ } => match filtered {
                     FilteredMetadata::Basic(m) => {
                         fill_headers_with_metadata(cx, &self.response, m);
                         self.response.set_type(cx, DOMResponseType::Basic);
@@ -686,9 +686,11 @@ impl FetchCallState {
                         self.response.set_type(cx, DOMResponseType::Cors);
                     },
                     FilteredMetadata::Opaque => {
+                        self.response.set_internal(unsafe_);
                         self.response.set_type(cx, DOMResponseType::Opaque);
                     },
                     FilteredMetadata::OpaqueRedirect(url) => {
+                        self.response.set_internal(unsafe_);
                         self.response.set_type(cx, DOMResponseType::Opaqueredirect);
                         self.response.set_final_url(url);
                     },

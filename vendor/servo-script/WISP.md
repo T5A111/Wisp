@@ -136,3 +136,28 @@ had ended, e.g. a restyle, showed its first frame again.
 
 css/cssscoperule.rs: the CSSOM interface of `@scope`. Without it a script that lists the rules of a sheet ends the
 page with a panic.
+
+## Offline use
+
+- dom/indexeddb: indexes, key ranges, cursors, `getAll`, blobs, transactions in the order that they were made in, versions
+  and `blocked` changes. A connection without open transactions costs nothing.
+- dom/serviceworker: rewritten together with ../servo-net/service_workers.rs, which keeps the registrations and
+  decides which requests a worker answers. `serviceworker_manager.rs` runs the workers of an origin and ends each after
+  30 seconds without work. `fetchevent.rs`, `clients.rs` and `cache.rs`/`cachestorage.rs` are new or complete.
+  Not there: push, background sync, module workers, `openWindow`, `focus`, `navigate`, navigation preload,
+  `updateViaCache`, and requests with a body. `clients` lists only pages that used `navigator.serviceWorker`.
+- dom/workers: a worker that is ended while it waits wakes up and ends. Before, its thread and memory stayed until its
+  page was closed.
+
+## Copied text
+
+clipboard_forms.rs and dom/document/copied_html.rs: copied parts of pages keep their format, also in other programs and
+in pages with a process of their own.
+
+dom/range/range.rs: `getClientRects` skips text whose parent is no element instead of ending the page with a panic.
+
+## Permission for notifications
+
+- dom/serviceworker/notification.rs: `Notification.requestPermission()` no longer stops the page while the user decides.
+- dom/userscripts.rs: Wisp passes the origins that may show notifications as an entry named `wisp-notifications`, so that
+  their pages find the permission from the start.

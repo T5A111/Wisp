@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod dark;
 pub mod delegate;
 mod drm_host;
 pub mod files;
@@ -20,3 +21,5 @@ pub mod report;
 pub mod router;
 pub mod sandbox;
 pub mod servo_host;
+#[cfg(windows)]
+pub mod translate;

@@ -38,8 +38,6 @@ pub(crate) type TrustedServiceWorkerAddress = Trusted<ServiceWorker>;
 pub(crate) struct ServiceWorker {
     eventtarget: EventTarget,
     script_url: DomRefCell<String>,
-    #[no_trace]
-    scope_url: ServoUrl,
     state: Cell<ServiceWorkerState>,
     #[no_trace]
     worker_id: ServiceWorkerId,
@@ -48,14 +46,13 @@ pub(crate) struct ServiceWorker {
 impl ServiceWorker {
     fn new_inherited(
         script_url: &str,
-        scope_url: ServoUrl,
         worker_id: ServiceWorkerId,
+        state: ServiceWorkerState,
     ) -> ServiceWorker {
         ServiceWorker {
             eventtarget: EventTarget::new_inherited(),
             script_url: DomRefCell::new(String::from(script_url)),
-            state: Cell::new(ServiceWorkerState::Installing),
-            scope_url,
+            state: Cell::new(state),
             worker_id,
         }
     }
@@ -64,15 +61,15 @@ impl ServiceWorker {
         cx: &mut js::context::JSContext,
         global: &GlobalScope,
         script_url: ServoUrl,
-        scope_url: ServoUrl,
         worker_id: ServiceWorkerId,
+        state: ConstellationServiceWorkerState,
     ) -> DomRoot<ServiceWorker> {
         reflect_dom_object(
             cx,
             Box::new(ServiceWorker::new_inherited(
                 script_url.as_str(),
-                scope_url,
                 worker_id,
+                visible_state(state),
             )),
             global,
         )
@@ -87,27 +84,10 @@ impl ServiceWorker {
         ServoUrl::parse(&self.script_url.borrow().clone()).unwrap()
     }
 
-    pub(crate) fn set_state(&self, state: ConstellationServiceWorkerState) {
-        match state {
-            ConstellationServiceWorkerState::Parsed => {
-                debug_assert!(false, "An update is never for the parsed state.")
-            },
-            ConstellationServiceWorkerState::Installing => {
-                self.state.set(ServiceWorkerState::Installing);
-            },
-            ConstellationServiceWorkerState::Installed => {
-                self.state.set(ServiceWorkerState::Installed);
-            },
-            ConstellationServiceWorkerState::Activating => {
-                self.state.set(ServiceWorkerState::Activating);
-            },
-            ConstellationServiceWorkerState::Activated => {
-                self.state.set(ServiceWorkerState::Activated);
-            },
-            ConstellationServiceWorkerState::Redundant => {
-                self.state.set(ServiceWorkerState::Redundant);
-            },
-        }
+    /// Returns whether the state is a different one.
+    pub(crate) fn set_state(&self, state: ConstellationServiceWorkerState) -> bool {
+        let state = visible_state(state);
+        self.state.replace(state) != state
     }
 
     /// <https://w3c.github.io/ServiceWorker/#service-worker-postmessage>
@@ -130,10 +110,27 @@ impl ServiceWorker {
             pipeline_id,
             data,
         };
-        let _ = self.global().script_to_constellation_chan().send(
-            ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, self.scope_url.clone()),
+        let global = self.global();
+        let _ = global.script_to_constellation_chan().send(
+            ScriptToConstellationMessage::ForwardDOMMessage(
+                msg_vec,
+                self.worker_id,
+                global.origin().immutable().clone(),
+            ),
         );
         Ok(())
+    }
+}
+
+fn visible_state(state: ConstellationServiceWorkerState) -> ServiceWorkerState {
+    match state {
+        ConstellationServiceWorkerState::Parsed | ConstellationServiceWorkerState::Installing => {
+            ServiceWorkerState::Installing
+        },
+        ConstellationServiceWorkerState::Installed => ServiceWorkerState::Installed,
+        ConstellationServiceWorkerState::Activating => ServiceWorkerState::Activating,
+        ConstellationServiceWorkerState::Activated => ServiceWorkerState::Activated,
+        ConstellationServiceWorkerState::Redundant => ServiceWorkerState::Redundant,
     }
 }
 

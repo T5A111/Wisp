@@ -189,6 +189,7 @@ impl RoutedPromiseListener<crate::DomTypeHolder, Result<String, String>> for Cli
     ) {
         let global = self.global();
         let text = response.unwrap_or_default();
+        let text = crate::clipboard_forms::split(&text).0.to_owned();
 
         // Step 3.4.1 For each systemClipboardItem in data:
         // Step 3.4.1.1 For each systemClipboardRepresentation in systemClipboardItem:

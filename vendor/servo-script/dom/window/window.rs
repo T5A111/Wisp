@@ -103,6 +103,7 @@ use style::dom::OpaqueNode;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
 use style::properties::PropertyId;
 use style::properties::style_structs::Font;
+use style::queries::values::PrefersColorScheme;
 use style::selector_parser::{PseudoElement, SelectorParser};
 use style::str::HTML_SPACE_CHARACTERS;
 use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
@@ -179,6 +180,7 @@ use crate::dom::mediaquerylistevent::MediaQueryListEvent;
 use crate::dom::mediasource::MediaSource;
 use crate::dom::messageevent::MessageEvent;
 use crate::dom::navigator::Navigator;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
 use crate::dom::performance::performance::Performance;
@@ -546,6 +548,12 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// The navigator if script used it already.
+    pub(crate) fn existing_navigator(&self) -> Option<DomRoot<Navigator>> {
+        self.navigator.get()
+    }
+
+
     pub(crate) fn add_media_source_url(&self, url: &str, source: &MediaSource) {
         self.media_source_urls.borrow_mut().push(MediaSourceUrl {
             url: url.to_owned(),
@@ -2920,6 +2928,11 @@ impl Window {
             let dirty_root = document
                 .take_dirty_root()
                 .filter(|_| !stylesheets_changed)
+                // Wisp: Media queries may change the style of any element.
+                .filter(|_| {
+                    !restyle_reason
+                        .intersects(RestyleReason::ThemeChanged | RestyleReason::ViewportChanged)
+                })
                 .or_else(|| document.GetDocumentElement())
                 .map(|root| root.upcast::<Node>().to_trusted_node_address());
 
@@ -3733,6 +3746,26 @@ impl Window {
 
     pub(crate) fn webview_theme(&self) -> Theme {
         self.webview_state.theme.get()
+    }
+
+    /// Wisp: Whether the page has the dark theme now.
+    pub(crate) fn is_dark(&self) -> bool {
+        self.layout().device().color_scheme() == PrefersColorScheme::Dark
+    }
+
+    /// Wisp: The colors of drawings follow the theme also where no style changes.
+    pub(crate) fn repaint_svgs(&self, no_gc: &NoGC) {
+        for node in self
+            .Document()
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::Yes)
+        {
+            if let Some(svg) = node.downcast::<SVGSVGElement>() &&
+                svg.update_paint(no_gc)
+            {
+                node.dirty(no_gc, NodeDamage::Other);
+            }
+        }
     }
 
     pub(crate) fn refresh_theme(&self) {

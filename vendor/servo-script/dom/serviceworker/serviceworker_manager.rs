@@ -2,1042 +2,969 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! The service worker manager persists the descriptor of any registered service workers.
-//! It also stores an active workers map, which holds descriptors of running service workers.
-//! If an active service worker timeouts, then it removes the descriptor entry from its
-//! active_workers map
+//! Runs the service workers of an origin.
+//!
+//! The network keeps the registrations. The constellation starts a manager when one of them has
+//! something to do, and ends it soon after its last worker has ended.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, select, unbounded};
+use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
 use fonts::{FontContext, SystemFontServiceProxy};
-use net_traits::{CoreResourceMsg, CustomResponseMediator};
-use servo_base::generic_channel::{self, GenericCallback, GenericSender, RoutedReceiver};
-use servo_base::id::{PipelineNamespace, ServiceWorkerId, ServiceWorkerRegistrationId};
-use servo_config::pref;
+use net_traits::CoreResourceMsg;
+use net_traits::service_worker::{
+    WorkerEntry, WorkerFetch, WorkerRegistration, WorkerRegistryMsg,
+};
+use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSender, RoutedReceiver};
+use servo_base::id::{
+    PipelineId, PipelineNamespace, ServiceWorkerId, ServiceWorkerRegistrationId, WorkerId,
+};
 use servo_constellation_traits::{
-    DOMMessage, Job, JobError, JobResult, JobResultValue, JobType, SWManagerSenders, ScopeThings,
-    ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerManagerFactory,
-    ServiceWorkerManagerMsg, ServiceWorkerMsg, ServiceWorkerRegistrationInfo, ServiceWorkerState,
+    Job, JobError, JobType, SWManagerSenders, ServiceWorkerClient, ServiceWorkerClientMsg,
+    ServiceWorkerEvent, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+    ServiceWorkerStart, ServiceWorkerState, WorkerGlobalScopeInit,
 };
 use servo_url::{ImmutableOrigin, ServoUrl};
+use storage_traits::cache_storage::{CacheName, CacheOperation, CacheStorageThreadMessage};
+use uuid::Uuid;
 
-use crate::dom::abstractworker::{MessageData, WorkerScriptMsg};
+use crate::dom::abstractworker::MessageData;
 use crate::dom::serviceworkerglobalscope::{
     ServiceWorkerControlMsg, ServiceWorkerGlobalScope, ServiceWorkerScriptMsg,
+    ServiceWorkerStartInfo,
 };
-use crate::dom::serviceworkerregistration::longest_prefix_match;
 use crate::runtime::script_runtime::ThreadSafeJSContext;
 
-enum Message {
-    FromResource(CustomResponseMediator),
-    FromConstellation(Box<ServiceWorkerMsg>),
+/// A worker without work ends after this time.
+const WORKER_REST: Duration = Duration::from_secs(30);
+/// A worker that neither gets nor finishes work for so long hangs.
+const WORKER_PATIENCE: Duration = Duration::from_secs(5 * 60);
+/// The manager without workers ends after this time.
+const MANAGER_REST: Duration = Duration::from_secs(5);
+/// A navigation looks for a new version of the worker, but the page comes first.
+const UPDATE_DELAY: Duration = Duration::from_secs(3);
+const UPDATE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A worker with a thread.
+struct Running {
+    sender: Sender<ServiceWorkerScriptMsg>,
+    control: Sender<ServiceWorkerControlMsg>,
+    context: ThreadSafeJSContext,
+    closing: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+    script_url: ServoUrl,
+    /// Whether its script ran.
+    is_ready: bool,
+    /// The events that it did not finish.
+    pending: usize,
+    /// When it got or finished something.
+    last_use: Instant,
 }
 
-/// <https://w3c.github.io/ServiceWorker/#dfn-service-worker>
-#[derive(Clone)]
-pub(crate) struct ServiceWorker {
-    /// A unique identifer.
-    pub(crate) id: ServiceWorkerId,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-script-url>
-    pub(crate) script_url: ServoUrl,
-    /// A sender to the running service worker scope.
-    pub(crate) sender: Sender<ServiceWorkerScriptMsg>,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-state>
-    pub(crate) state: ServiceWorkerState,
-}
-
-impl ServiceWorker {
-    fn new(
-        script_url: ServoUrl,
-        sender: Sender<ServiceWorkerScriptMsg>,
-        id: ServiceWorkerId,
-    ) -> ServiceWorker {
-        ServiceWorker {
-            id,
-            script_url,
-            sender,
-            state: ServiceWorkerState::Parsed,
-        }
-    }
-
-    /// Forward a DOM message to the running service worker scope.
-    fn forward_dom_message(&self, msg: DOMMessage) {
-        let DOMMessage {
-            origin,
-            data,
-            pipeline_id,
-        } = msg;
-        let _ = self.sender.send(ServiceWorkerScriptMsg::CommonWorker(
-            WorkerScriptMsg::DOMMessage(MessageData {
-                origin,
-                pipeline_id,
-                data: Box::new(data),
-            }),
-        ));
-    }
-
-    /// Send a message to the running service worker scope.
-    fn send_message(&self, msg: ServiceWorkerScriptMsg) {
-        let _ = self.sender.send(msg);
+impl Running {
+    /// <https://w3c.github.io/ServiceWorker/#terminate-service-worker>
+    fn end(self) -> JoinHandle<()> {
+        self.closing.store(true, Ordering::SeqCst);
+        let _ = self.control.send(ServiceWorkerControlMsg::Exit);
+        self.context.request_interrupt_callback();
+        self.thread
     }
 }
 
-/// <https://w3c.github.io/ServiceWorker/#update-registration-state-algorithm>
-/// target, a string (one of "installing", "waiting", and "active").
-#[derive(Debug)]
-enum RegistrationUpdateTarget {
-    Installing,
-    Waiting,
-    Active,
+/// <https://w3c.github.io/ServiceWorker/#dfn-job>
+struct Task {
+    kind: JobType,
+    scope: ServoUrl,
+    script_url: ServoUrl,
+    /// The promise that waits. `None` for an update that nobody asked for.
+    answer: Option<(u64, GenericCallback<ServiceWorkerClientMsg>)>,
 }
 
-impl Drop for ServiceWorkerRegistration {
-    /// <https://html.spec.whatwg.org/multipage/#terminate-a-worker>
-    fn drop(&mut self) {
-        // Drop the channel to signal shutdown.
-        if self
-            .control_sender
-            .take()
-            .expect("No control sender to worker thread.")
-            .send(ServiceWorkerControlMsg::Exit)
-            .is_err()
-        {
-            warn!("Failed to send exit message to service worker scope.");
-        }
-
-        self.closing
-            .take()
-            .expect("No close flag for worker")
-            .store(true, Ordering::SeqCst);
-        self.context
-            .take()
-            .expect("No context to request interrupt.")
-            .request_interrupt_callback();
-
-        // TODO: Step 1, 2 and 3.
-        if self
-            .join_handle
-            .take()
-            .expect("No handle to join on worker.")
-            .join()
-            .is_err()
-        {
-            warn!("Failed to join on service worker thread.");
+impl Task {
+    fn finish(&mut self, result: Result<Option<Box<WorkerRegistration>>, JobError>) {
+        if let Some((token, client)) = self.answer.take() {
+            let _ = client.send(ServiceWorkerClientMsg::JobDone(token, result));
         }
     }
 }
 
-/// <https://w3c.github.io/ServiceWorker/#service-worker-registration-concept>
-struct ServiceWorkerRegistration {
-    /// A unique identifer.
-    id: ServiceWorkerRegistrationId,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-active-worker>
-    active_worker: Option<ServiceWorker>,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-waiting-worker>
-    waiting_worker: Option<ServiceWorker>,
-    /// <https://w3c.github.io/ServiceWorker/#dfn-installing-worker>
-    installing_worker: Option<ServiceWorker>,
-    /// A channel to send control message to the worker,
-    /// currently only used to signal shutdown.
-    control_sender: Option<Sender<ServiceWorkerControlMsg>>,
-    /// A handle to join on the worker thread.
-    join_handle: Option<JoinHandle<()>>,
-    /// A context to request an interrupt.
-    context: Option<ThreadSafeJSContext>,
-    /// The closing flag for the worker.
-    closing: Option<Arc<AtomicBool>>,
-    /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer-service-worker-client>
-    /// The client of the container to which this registration belongs.
-    client: GenericCallback<ServiceWorkerAlgorithmResult>,
+/// The new worker that the current job is about.
+struct Installation {
+    task: Task,
+    registration: ServiceWorkerRegistrationId,
+    worker: WorkerEntry,
 }
 
-impl ServiceWorkerRegistration {
-    pub(crate) fn new(
-        client: GenericCallback<ServiceWorkerAlgorithmResult>,
-    ) -> ServiceWorkerRegistration {
-        ServiceWorkerRegistration {
-            id: ServiceWorkerRegistrationId::new(),
-            active_worker: None,
-            waiting_worker: None,
-            installing_worker: None,
-            join_handle: None,
-            control_sender: None,
-            context: None,
-            closing: None,
-            client,
-        }
-    }
-
-    fn note_worker_thread(
-        &mut self,
-        join_handle: JoinHandle<()>,
-        control_sender: Sender<ServiceWorkerControlMsg>,
-        context: ThreadSafeJSContext,
-        closing: Arc<AtomicBool>,
-    ) {
-        assert!(self.join_handle.is_none());
-        self.join_handle = Some(join_handle);
-
-        assert!(self.control_sender.is_none());
-        self.control_sender = Some(control_sender);
-
-        assert!(self.context.is_none());
-        self.context = Some(context);
-
-        assert!(self.closing.is_none());
-        self.closing = Some(closing);
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#get-newest-worker>
-    fn get_newest_worker(&self) -> Option<ServiceWorker> {
-        if let Some(worker) = self.active_worker.as_ref() {
-            return Some(worker.clone());
-        }
-        if let Some(worker) = self.waiting_worker.as_ref() {
-            return Some(worker.clone());
-        }
-        if let Some(worker) = self.installing_worker.as_ref() {
-            return Some(worker.clone());
-        }
-        None
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#update-registration-state>
-    fn update_registration_state(
-        &mut self,
-        target: RegistrationUpdateTarget,
-        worker: Option<ServiceWorker>,
-    ) {
-        match target {
-            RegistrationUpdateTarget::Active => {
-                self.active_worker = worker;
-            },
-            RegistrationUpdateTarget::Waiting => {
-                self.waiting_worker = worker;
-            },
-            RegistrationUpdateTarget::Installing => {
-                self.installing_worker = worker;
-            },
-        }
-
-        // TODO: queue registration update tasks.
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#activate>
-    fn activate(&mut self, constellation_sender: GenericSender<ServiceWorkerManagerMsg>) {
-        // Step 1: If registration’s waiting worker is null, abort these steps.
-        if self.waiting_worker.is_none() {
-            return;
-        }
-
-        // Step 2: If registration’s active worker is not null, then:
-        if let Some(active_worker) = self.active_worker.as_mut() {
-            // Step 2.1: Terminate registration’s active worker.
-            // TODO: terminate.
-
-            // Step 2.2: Run the Update Worker State algorithm passing registration’s active worker and "redundant" as the arguments.
-            update_worker_state(
-                active_worker,
-                ServiceWorkerState::Redundant,
-                constellation_sender.clone(),
-            );
-        }
-
-        // Step 3: Run the Update Registration State algorithm passing registration,
-        // "active"
-        // and registration’s waiting worker as the arguments.
-        let waiting_worker = self.waiting_worker.take();
-        self.update_registration_state(RegistrationUpdateTarget::Active, waiting_worker);
-
-        // Step 4: Run the Update Registration State algorithm passing registration,
-        // "waiting"
-        // and null as the arguments.
-        self.update_registration_state(RegistrationUpdateTarget::Waiting, None);
-
-        // Step 5: Run the Update Worker State algorithm
-        // passing registration’s active worker
-        // and "activating" as the arguments.
-        if let Some(active_worker) = self.active_worker.as_mut() {
-            update_worker_state(
-                active_worker,
-                ServiceWorkerState::Activating,
-                constellation_sender.clone(),
-            );
-        }
-
-        // Step 6: Let matchedClients be a list of service worker clients
-        // whose creation URL matches registration’s storage key
-        // and registration’s scope url.
-        // TODO.
-
-        // Step 7: For each client of matchedClients,
-        // queue a task on client’s responsible event loop,
-        // using the DOM manipulation task source,
-        // to run the following substeps:
-        // TODO.
-
-        // Step 8: For each service worker client client who is using registration:
-        // TODO.
-
-        // Step 9: Let activeWorker be registration’s active worker.
-        // TODO.
-
-        // Step 10: If the result of running the Should Skip Event algorithm with activeWorker
-        // and "activate" is false, then:
-        // TODO.
-
-        // Step 11: Run the Update Worker State algorithm passing registration’s active worker and "activated" as the arguments.
-        if let Some(active_worker) = self.active_worker.as_mut() {
-            update_worker_state(
-                active_worker,
-                ServiceWorkerState::Activated,
-                constellation_sender,
-            );
-        }
-    }
-}
-
-/// A structure managing all registrations and workers for a given origin.
+/// The manager of the service workers of an origin.
 pub struct ServiceWorkerManager {
-    /// <https://w3c.github.io/ServiceWorker/#dfn-scope-to-registration-map>
-    registrations: HashMap<ServoUrl, ServiceWorkerRegistration>,
-    // own sender to send messages here
+    origin: ImmutableOrigin,
     own_sender: GenericSender<ServiceWorkerMsg>,
-    /// Sender of messages to the constellation.
     constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
-    // receiver to receive messages from constellation
-    own_port: RoutedReceiver<ServiceWorkerMsg>,
-    // to receive resource messages
-    resource_receiver: RoutedReceiver<CustomResponseMediator>,
-    /// A shared [`FontContext`] to use for all service workers spawned by this [`ServiceWorkerManager`].
+    init: WorkerGlobalScopeInit,
     font_context: Arc<FontContext>,
+
+    registrations: Vec<WorkerRegistration>,
+    clients: HashMap<PipelineId, ServiceWorkerClient>,
+    running: HashMap<ServiceWorkerId, Running>,
+    /// The threads that end.
+    ending: Vec<JoinHandle<()>>,
+
+    /// <https://w3c.github.io/ServiceWorker/#dfn-job-queue>, one for all scopes.
+    tasks: VecDeque<Task>,
+    installation: Option<Installation>,
+    /// <https://w3c.github.io/ServiceWorker/#dfn-skip-waiting-flag>
+    skip_waiting: HashSet<ServiceWorkerId>,
+    /// The requests for workers that are not activated yet.
+    held_fetches: Vec<Box<WorkerFetch>>,
+
+    checked: HashMap<ServoUrl, Instant>,
+    check_at: HashMap<ServoUrl, Instant>,
+
+    /// The number of messages from the constellation.
+    received: u64,
+    last_use: Instant,
+    is_reported_idle: bool,
+}
+
+impl ServiceWorkerManagerFactory for ServiceWorkerManager {
+    fn create(senders: SWManagerSenders, origin: ImmutableOrigin) -> JoinHandle<()> {
+        thread::Builder::new()
+            .name("SvcWorkerManager".to_owned())
+            .spawn(move || {
+                PipelineNamespace::set_installer_sender(senders.namespace_request_sender);
+                PipelineNamespace::auto_install();
+                let font_context = Arc::new(FontContext::new(
+                    SystemFontServiceProxy::new(&senders.system_font_service_sender),
+                    senders.paint_api,
+                    senders.init.resource_threads.clone(),
+                ));
+                let mut manager = ServiceWorkerManager {
+                    origin,
+                    own_sender: senders.own_sender,
+                    constellation_sender: senders.constellation_sender,
+                    init: senders.init,
+                    font_context,
+                    registrations: vec![],
+                    clients: senders
+                        .clients
+                        .into_iter()
+                        .map(|client| (client.id, client))
+                        .collect(),
+                    running: HashMap::new(),
+                    ending: vec![],
+                    tasks: VecDeque::new(),
+                    installation: None,
+                    skip_waiting: HashSet::new(),
+                    held_fetches: vec![],
+                    checked: HashMap::new(),
+                    check_at: HashMap::new(),
+                    received: 0,
+                    last_use: Instant::now(),
+                    is_reported_idle: false,
+                };
+                manager.registrations = manager.known_registrations().unwrap_or_default();
+                manager.run(senders.receiver.route_preserving_errors());
+                manager.end();
+            })
+            .expect("Thread spawning failed")
+    }
 }
 
 impl ServiceWorkerManager {
-    fn new(
-        own_sender: GenericSender<ServiceWorkerMsg>,
-        constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
-        from_constellation_receiver: RoutedReceiver<ServiceWorkerMsg>,
-        resource_port: RoutedReceiver<CustomResponseMediator>,
-        font_context: Arc<FontContext>,
-    ) -> ServiceWorkerManager {
-        // Install a pipeline-namespace in the current thread.
-        PipelineNamespace::auto_install();
-
-        ServiceWorkerManager {
-            registrations: HashMap::new(),
-            own_sender,
-            constellation_sender,
-            own_port: from_constellation_receiver,
-            resource_receiver: resource_port,
-            font_context,
-        }
-    }
-
-    pub(crate) fn get_matching_scope(&self, load_url: &ServoUrl) -> Option<ServoUrl> {
-        for scope in self.registrations.keys() {
-            if longest_prefix_match(scope, load_url) {
-                return Some(scope.clone());
+    fn run(&mut self, receiver: RoutedReceiver<ServiceWorkerMsg>) {
+        loop {
+            match receiver.recv_timeout(self.time_to_next_check()) {
+                Ok(Ok(ServiceWorkerMsg::Exit)) => return,
+                Ok(Ok(message)) => {
+                    self.handle(message);
+                    self.run_tasks();
+                },
+                Ok(Err(error)) => warn!("Wrong message for service workers: {error:?}"),
+                Err(RecvTimeoutError::Timeout) => self.check(),
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
-        None
     }
 
-    fn handle_message(&mut self) {
-        while let Ok(message) = self.receive_message() {
-            let should_continue = match message {
-                Message::FromConstellation(msg) => self.handle_message_from_constellation(*msg),
-                Message::FromResource(msg) => self.handle_message_from_resource(msg),
-            };
-            if !should_continue {
-                for registration in self.registrations.drain() {
-                    // Signal shut-down, and join on the thread.
-                    drop(registration);
+    fn end(&mut self) {
+        for (_, worker) in self.running.drain() {
+            self.ending.push(worker.end());
+        }
+        for thread in self.ending.drain(..) {
+            if thread.join().is_err() {
+                warn!("A service worker panicked");
+            }
+        }
+    }
+
+    fn time_to_next_check(&self) -> Duration {
+        let now = Instant::now();
+        let workers = self.running.values().map(|worker| {
+            let is_busy = worker.pending > 0 || !worker.is_ready;
+            worker.last_use + if is_busy { WORKER_PATIENCE } else { WORKER_REST }
+        });
+        let rest = (self.running.is_empty() && !self.is_reported_idle)
+            .then_some(self.last_use + MANAGER_REST);
+        let ending = (!self.ending.is_empty()).then_some(now + Duration::from_secs(1));
+        workers
+            .chain(rest)
+            .chain(ending)
+            .chain(self.check_at.values().copied())
+            .min()
+            .map_or(WORKER_PATIENCE, |next| {
+                next.saturating_duration_since(now)
+                    .max(Duration::from_millis(10))
+            })
+    }
+
+    /// Does what the time asks for. No message waits at this moment.
+    fn check(&mut self) {
+        let now = Instant::now();
+        self.ending.retain(|thread| !thread.is_finished());
+
+        let due: Vec<_> = self
+            .check_at
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        for scope in due {
+            self.check_at.remove(&scope);
+            self.tasks.push_back(Task {
+                kind: JobType::Update,
+                script_url: scope.clone(),
+                scope,
+                answer: None,
+            });
+        }
+
+        let over: Vec<_> = self
+            .running
+            .iter()
+            .filter(|(_, worker)| {
+                let is_busy = worker.pending > 0 || !worker.is_ready;
+                let patience = if is_busy { WORKER_PATIENCE } else { WORKER_REST };
+                worker.last_use + patience <= now || worker.thread.is_finished()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in over {
+            self.stop_worker(id);
+            // Its events will not end any more.
+            if self
+                .installation
+                .as_ref()
+                .is_some_and(|installation| installation.worker.id == id)
+            {
+                let was_started = self.registrations.iter().any(|registration| {
+                    registration
+                        .installing
+                        .as_ref()
+                        .is_some_and(|worker| worker.id == id)
+                });
+                if was_started {
+                    self.installed(id, false);
+                } else {
+                    self.started(id, ServiceWorkerStart::Failed(JobError::TypeError));
                 }
-                break;
+            } else {
+                self.activated(id);
             }
         }
-    }
+        self.run_tasks();
 
-    fn handle_message_from_resource(&mut self, mediator: CustomResponseMediator) -> bool {
-        if serviceworker_enabled() &&
-            let Some(scope) = self.get_matching_scope(&mediator.load_url) &&
-            let Some(registration) = self.registrations.get(&scope) &&
-            let Some(ref worker) = registration.active_worker
+        if self.running.is_empty() &&
+            self.installation.is_none() &&
+            self.check_at.is_empty() &&
+            !self.is_reported_idle &&
+            self.last_use + MANAGER_REST <= now
         {
-            worker.send_message(ServiceWorkerScriptMsg::Response(mediator));
-            return true;
-        }
-        let _ = mediator.response_chan.send(None);
-        true
-    }
-
-    fn receive_message(&mut self) -> generic_channel::ReceiveResult<Message> {
-        select! {
-            recv(self.own_port) -> result_msg => generic_channel::to_receive_result::<ServiceWorkerMsg>(result_msg).map(|msg| Message::FromConstellation(Box::new(msg))),
-            recv(self.resource_receiver) -> result_msg => generic_channel::to_receive_result::<CustomResponseMediator>(result_msg).map(Message::FromResource),
+            self.is_reported_idle = true;
+            let _ = self
+                .constellation_sender
+                .send(ServiceWorkerManagerMsg::Idle(
+                    self.origin.clone(),
+                    self.received,
+                ));
         }
     }
 
-    fn handle_message_from_constellation(&mut self, msg: ServiceWorkerMsg) -> bool {
-        match msg {
-            ServiceWorkerMsg::Timeout(_scope) => {
-                // TODO: https://w3c.github.io/ServiceWorker/#terminate-service-worker
-            },
-            ServiceWorkerMsg::ForwardDOMMessage(msg, scope_url) => {
-                if let Some(registration) = self.registrations.get_mut(&scope_url) {
-                    if let Some(ref worker) = registration.active_worker {
-                        worker.forward_dom_message(msg);
-                    } else if let Some(ref worker) = registration.waiting_worker {
-                        worker.forward_dom_message(msg);
-                    } else if let Some(ref worker) = registration.installing_worker {
-                        worker.forward_dom_message(msg);
-                    }
-                }
-            },
-            ServiceWorkerMsg::FinishInstall(worker_id) => {
-                // Find the relevant worker in the registration map.
-                let mut url = None;
-                for (scope_url, registration) in self.registrations.iter() {
-                    if let Some(worker) = &registration.installing_worker &&
-                        worker.id == worker_id
-                    {
-                        url = Some(scope_url.clone());
-                        break;
-                    }
-                }
-                if let Some(url) = url {
-                    // <https://w3c.github.io/ServiceWorker/#install>
-                    // Now that the waiting condition of step 21 has been met,
-                    // we can continue.
-                    // Step 22: Invoke Try Activate with registration.
-                    self.try_activate_registration(url);
-                }
+    fn handle(&mut self, message: ServiceWorkerMsg) {
+        self.last_use = Instant::now();
+        self.is_reported_idle = false;
+        if matches!(
+            message,
+            ServiceWorkerMsg::ForwardDOMMessage(..) |
+                ServiceWorkerMsg::HandleJob(..) |
+                ServiceWorkerMsg::Fetch(..) |
+                ServiceWorkerMsg::AddClient(..) |
+                ServiceWorkerMsg::RemoveClient(..) |
+                ServiceWorkerMsg::SetNetworkOnlineState(..) |
+                ServiceWorkerMsg::Unused(..)
+        ) {
+            self.received += 1;
+        }
+        match message {
+            ServiceWorkerMsg::ForwardDOMMessage(message, id) => {
+                let client = self.clients.get(&message.pipeline_id).cloned();
+                let message = ServiceWorkerScriptMsg::Message(
+                    MessageData {
+                        origin: message.origin,
+                        pipeline_id: message.pipeline_id,
+                        data: Box::new(message.data),
+                    },
+                    client.map(Box::new),
+                );
+                self.send_event(id, message);
             },
             ServiceWorkerMsg::ForwardWorkerMessage {
                 data,
-                url,
+                client,
                 source,
-                origin,
             } => {
-                let Some(registration) = self.registrations.get(&url) else {
-                    warn!("No registration found for scope URL when forwarding message to worker.");
-                    return true;
-                };
-                let script_url = if let Some(worker) = registration.active_worker.as_ref() {
-                    worker.script_url.clone()
-                } else if let Some(worker) = registration.waiting_worker.as_ref() {
-                    worker.script_url.clone()
-                } else if let Some(worker) = registration.installing_worker.as_ref() {
-                    worker.script_url.clone()
-                } else {
-                    warn!("No worker found for scope URL when forwarding message to worker.");
-                    return true;
-                };
-                if registration
-                    .client
-                    .send(ServiceWorkerAlgorithmResult::MessageFromWorker {
-                        message: data,
+                if let Some(client) = self.clients.get(&client) &&
+                    let Some(worker) = self.running.get(&source)
+                {
+                    let _ = client.callback.send(ServiceWorkerClientMsg::Message(
+                        data,
                         source,
-                        scope_url: url,
-                        script_url,
-                        origin,
-                    })
-                    .is_err()
-                {
-                    warn!("Failed to forward message from worker to script.");
+                        worker.script_url.clone(),
+                    ));
                 }
             },
-            ServiceWorkerMsg::HandleAlgorithm(algorithm) => match algorithm {
-                ServiceWorkerAlgorithm::StartRegister(job) => {
-                    self.handle_register_job(job);
-                },
-                ServiceWorkerAlgorithm::Unregister(job) => {
-                    self.handle_unregister_job(job);
-                },
-                ServiceWorkerAlgorithm::MatchServiceWorkerRegistration {
-                    storage_key,
-                    client_url,
-                    result_handler,
-                } => {
-                    self.handle_match_registration(storage_key, client_url, result_handler);
-                },
+            ServiceWorkerMsg::HandleJob(job) => {
+                let Job {
+                    job_type,
+                    scope_url,
+                    script_url,
+                    token,
+                    client,
+                } = job;
+                self.tasks.push_back(Task {
+                    kind: job_type,
+                    scope: scope_url,
+                    script_url,
+                    answer: Some((token, client)),
+                });
             },
-            ServiceWorkerMsg::Exit => return false,
+            ServiceWorkerMsg::Fetch(fetch) => self.fetch(fetch),
+            ServiceWorkerMsg::AddClient(client) => {
+                // The page may know a registration from before its latest change.
+                for registration in &self.registrations {
+                    let _ = client.callback.send(ServiceWorkerClientMsg::Changed(
+                        Box::new(registration.clone()),
+                        vec![],
+                    ));
+                }
+                self.clients.insert(client.id, client);
+            },
+            ServiceWorkerMsg::RemoveClient(page) => {
+                self.clients.remove(&page);
+            },
             ServiceWorkerMsg::SetNetworkOnlineState(online) => {
-                for registration in self.registrations.values() {
-                    for worker in [
-                        &registration.active_worker,
-                        &registration.waiting_worker,
-                        &registration.installing_worker,
-                    ] {
-                        let Some(worker) = worker else { continue };
-                        worker.send_message(ServiceWorkerScriptMsg::SetNetworkOnlineState(online));
-                    }
+                self.init.online = online;
+                for worker in self.running.values() {
+                    let _ = worker
+                        .sender
+                        .send(ServiceWorkerScriptMsg::SetNetworkOnlineState(online));
                 }
             },
-        }
-        true
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#try-activate>
-    fn try_activate_registration(&mut self, url: ServoUrl) {
-        if let Some(registration) = self.registrations.get_mut(&url) {
-            // Step 1: If registration’s waiting worker is null, return.
-            if registration.waiting_worker.is_none() {
-                return;
-            }
-
-            // Step 2: If registration’s active worker is not null and registration’s active worker’s state is "activating", return.
-            if let Some(active_worker) = registration.active_worker.as_ref() &&
-                active_worker.state == ServiceWorkerState::Activating
-            {
-                return;
-            }
-
-            // Step 3: Invoke Activate with registration if either of the following is true:
-            // - registration’s active worker is null.
-            // - The result of running Service Worker Has No Pending Events with registration’s active worker is true,
-            // and no service worker client is using registration
-            // or registration’s waiting worker’s skip waiting flag is set.
-            // Note: Has No Pending Events is not implemented yet,
-            // for now only using the first condition.
-            if registration.active_worker.is_none() {
-                registration.activate(self.constellation_sender.clone());
-            }
-        }
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#unregister>
-    fn handle_unregister_job(&mut self, job: Job) {
-        // Step 1: Let registration be the result of running Get Registration given job’s storage key and job’s scope url.
-        if self.registrations.remove(&job.scope_url).is_none() {
-            // Step 2: If registration is null, then:
-            // Step 2.1: Invoke Resolve Job Promise with job and false.
-            if job
-                .client
-                .send(ServiceWorkerAlgorithmResult::Job(
-                    JobResult::ResolvePromise(JobResultValue::Unregister(false)),
-                ))
-                .is_err()
-            {
-                warn!("Failed to send unregister result to script.");
-            }
-            // Step 2.2: Invoke Finish Job with job and abort these steps.
-            // TODO: Finish Job.
-            return;
-        };
-
-        // Step 3: Remove registration map[(registration’s storage key, job’s scope url)].
-        // Note: done by removing the registration from the map above.
-
-        // Step 4: Invoke Resolve Job Promise with job and true.
-        if job
-            .client
-            .send(ServiceWorkerAlgorithmResult::Job(
-                JobResult::ResolvePromise(JobResultValue::Unregister(true)),
-            ))
-            .is_err()
-        {
-            warn!("Failed to send unregister result to script.");
-        }
-
-        // Step 5: Invoke Try Clear Registration with registration.
-        // TODO: Try Clear Registration.
-
-        // Step 6: Invoke Finish Job with job.
-        // TODO: Finish Job.
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
-    fn handle_match_registration(
-        &self,
-        storage_key: ImmutableOrigin,
-        client_url: ServoUrl,
-        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
-    ) {
-        // Step 1: Run the following steps atomically.
-        // Note: done using the channel from which this message was received.
-
-        // Step 2: Let clientURLString be serialized clientURL.
-        let client_url_string = client_url.as_str();
-
-        // Step 3: Let matchingScopeString be the empty string.
-        let mut matching_scope_string = String::new();
-
-        // Step 4: Let scopeStringSet be an empty list.
-        let mut scope_string_set = Vec::new();
-
-        // Step 5: For each (entry storage key, entry scope) of registration map’s keys:
-        for (entry_storage_key, entry_scope) in self.registrations.keys().map(|k| (k.origin(), k)) {
-            // Step 5.1. If storage key equals entry storage key, then append entry scope to the end of scopeStringSet.
-            if storage_key == entry_storage_key {
-                scope_string_set.push(entry_scope.as_str());
-            }
-        }
-
-        // Step 6: Set matchingScopeString to the longest value in scopeStringSet which the value of clientURLString starts with, if it exists.
-        for scope in scope_string_set {
-            if client_url_string.starts_with(scope) && scope.len() > matching_scope_string.len() {
-                matching_scope_string = scope.to_owned();
-            }
-        }
-
-        // Step 7: Let matchingScope be null.
-        let mut matching_scope = None;
-
-        // Step 8: If matchingScopeString is not the empty string, then:
-        if !matching_scope_string.is_empty() {
-            // Step 8.1. Set matchingScope to the result of parsing matchingScopeString.
-            let Ok(parsed_matching_scope) = ServoUrl::parse(&matching_scope_string) else {
-                error!("Failed to parse matching scope string as URL.");
-                if result_handler
-                    .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(None))
-                    .is_err()
-                {
-                    warn!("Failed to send match registration result to script.");
+            ServiceWorkerMsg::Started(id, result) => self.started(id, result),
+            ServiceWorkerMsg::EventDone(id, kind, succeeded) => {
+                if let Some(worker) = self.running.get_mut(&id) {
+                    worker.pending = worker.pending.saturating_sub(1);
+                    worker.last_use = Instant::now();
                 }
+                match kind {
+                    ServiceWorkerEvent::Install => self.installed(id, succeeded),
+                    ServiceWorkerEvent::Activate => self.activated(id),
+                    ServiceWorkerEvent::Other => {},
+                }
+            },
+            ServiceWorkerMsg::Unused(scope) => self.try_activate(&scope, true),
+            ServiceWorkerMsg::SkipWaiting(id) => {
+                self.skip_waiting.insert(id);
+                let scope = self.registrations.iter().find_map(|registration| {
+                    let waiting = registration.waiting.as_ref()?;
+                    (waiting.id == id).then(|| registration.scope.clone())
+                });
+                if let Some(scope) = scope {
+                    self.try_activate(&scope, false);
+                }
+            },
+            ServiceWorkerMsg::Claim(id, token) => {
+                let done = self.claim(id);
+                self.tell_worker(id, ServiceWorkerScriptMsg::Claimed(token, done));
+            },
+            ServiceWorkerMsg::MatchClients {
+                worker,
+                token,
+                include_uncontrolled,
+            } => {
+                let mut clients: Vec<_> = self.clients.values().cloned().collect();
+                if !include_uncontrolled {
+                    let scope = self.registrations.iter().find_map(|registration| {
+                        let active = registration.active.as_ref()?;
+                        (active.id == worker).then(|| registration.scope.clone())
+                    });
+                    let pages = scope.map_or(vec![], |scope| self.clients_of(&scope));
+                    clients.retain(|client| pages.contains(&client.id));
+                }
+                self.tell_worker(worker, ServiceWorkerScriptMsg::Clients(token, clients));
+            },
+            ServiceWorkerMsg::Exit => {},
+        }
+    }
+
+    fn tell_worker(&self, id: ServiceWorkerId, message: ServiceWorkerScriptMsg) {
+        if let Some(worker) = self.running.get(&id) {
+            let _ = worker.sender.send(message);
+        }
+    }
+
+    /// Sends an event whose end the worker tells, and starts the worker if necessary.
+    fn send_event(&mut self, id: ServiceWorkerId, message: ServiceWorkerScriptMsg) {
+        if !self.running.contains_key(&id) {
+            let found = self.registrations.iter().find_map(|registration| {
+                [
+                    &registration.installing,
+                    &registration.waiting,
+                    &registration.active,
+                ]
+                .into_iter()
+                .flatten()
+                .find(|worker| worker.id == id)
+                .map(|worker| (worker.clone(), registration.clone()))
+            });
+            let Some((worker, registration)) = found else {
                 return;
             };
-            matching_scope = Some(parsed_matching_scope);
-
-            // Step 8.2: Assert: matchingScope’s origin and clientURL’s origin are same origin.
-            debug_assert_eq!(
-                matching_scope.as_ref().unwrap().origin(),
-                client_url.origin()
-            );
+            self.start_worker(&worker, registration, false, None);
         }
+        if let Some(worker) = self.running.get_mut(&id) {
+            worker.pending += 1;
+            worker.last_use = Instant::now();
+            let _ = worker.sender.send(message);
+        }
+    }
 
-        let Some(matching_scope) = matching_scope else {
-            if result_handler
-                .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(None))
-                .is_err()
-            {
-                warn!("Failed to send match registration result to script.");
-            }
+    /// <https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm>
+    fn start_worker(
+        &mut self,
+        worker: &WorkerEntry,
+        registration: WorkerRegistration,
+        is_new: bool,
+        old_key: Option<String>,
+    ) {
+        let (sender, receiver) = unbounded();
+        let (control, control_receiver) = unbounded();
+        let (context_sender, context_receiver) = unbounded();
+        let closing = Arc::new(AtomicBool::new(false));
+        let mut init = self.init.clone();
+        init.worker_id = WorkerId(Uuid::new_v4());
+        let thread = ServiceWorkerGlobalScope::run_serviceworker_scope(
+            init,
+            ServiceWorkerStartInfo {
+                id: worker.id,
+                key: worker.key.clone(),
+                script_url: worker.script_url.clone(),
+                registration,
+                is_new,
+                old_key,
+            },
+            sender.clone(),
+            receiver,
+            self.own_sender.clone(),
+            control_receiver,
+            context_sender,
+            closing.clone(),
+            self.font_context.clone(),
+        );
+        let Ok(context) = context_receiver.recv() else {
+            error!("A service worker could not start");
             return;
         };
+        self.running.insert(
+            worker.id,
+            Running {
+                sender,
+                control,
+                context,
+                closing,
+                thread,
+                script_url: worker.script_url.clone(),
+                is_ready: false,
+                pending: 0,
+                last_use: Instant::now(),
+            },
+        );
+    }
 
-        // Step 9: Return the result of running Get Registration given storage key and matchingScope.
-        let registration = self.registrations.get(&matching_scope);
-        let info = registration
-            .as_ref()
-            .map(|registration| ServiceWorkerRegistrationInfo {
-                scope_url: matching_scope,
-                script_url: registration
-                    .get_newest_worker()
-                    .expect("Registration should have a worker.")
-                    .script_url,
-                storage_key,
-                id: registration.id,
-                installing_worker: registration
-                    .installing_worker
-                    .as_ref()
-                    .map(|worker| worker.id),
-                waiting_worker: registration.waiting_worker.as_ref().map(|worker| worker.id),
-                active_worker: registration.active_worker.as_ref().map(|worker| worker.id),
+    fn stop_worker(&mut self, id: ServiceWorkerId) {
+        if let Some(worker) = self.running.remove(&id) {
+            self.ending.push(worker.end());
+        }
+    }
+
+    fn registration(&mut self, scope: &ServoUrl) -> Option<&mut WorkerRegistration> {
+        self.registrations
+            .iter_mut()
+            .find(|registration| registration.scope == *scope)
+    }
+
+    fn tell_network(&self, message: WorkerRegistryMsg) {
+        let _ = self
+            .init
+            .resource_threads
+            .core_thread
+            .send(CoreResourceMsg::ServiceWorker(message));
+    }
+
+    /// The registrations of the origin that the network knows.
+    fn known_registrations(&self) -> Option<Vec<WorkerRegistration>> {
+        let (callback, receiver) = GenericCallback::new_blocking().ok()?;
+        self.tell_network(WorkerRegistryMsg::Of(self.origin.clone(), callback));
+        receiver.recv().ok()
+    }
+
+    /// The pages that a registration controls.
+    fn clients_of(&self, scope: &ServoUrl) -> Vec<PipelineId> {
+        let Some((sender, receiver)) = generic_channel::channel() else {
+            return vec![];
+        };
+        self.tell_network(WorkerRegistryMsg::ClientsOf(scope.clone(), sender));
+        receiver.recv().unwrap_or_default()
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#update-registration-state> and
+    /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm> for all who must know.
+    fn publish(
+        &self,
+        registration: &WorkerRegistration,
+        states: &[(ServiceWorkerId, ServiceWorkerState)],
+    ) {
+        self.tell_network(if registration.newest().is_some() {
+            WorkerRegistryMsg::Set(Box::new(registration.clone()))
+        } else {
+            WorkerRegistryMsg::Remove(registration.scope.clone())
+        });
+        for client in self.clients.values() {
+            let _ = client.callback.send(ServiceWorkerClientMsg::Changed(
+                Box::new(registration.clone()),
+                states.to_vec(),
+            ));
+        }
+        for worker in self.running.values() {
+            let _ = worker.sender.send(ServiceWorkerScriptMsg::Changed(
+                Box::new(registration.clone()),
+                states.to_vec(),
+            ));
+        }
+    }
+
+    fn delete_scripts(&self, worker: &WorkerEntry) {
+        let Ok(callback) = GenericCallback::new(|_| {}) else {
+            return;
+        };
+        let _ = self
+            .init
+            .storage_threads
+            .send(CacheStorageThreadMessage::Run {
+                origin: self.origin.clone(),
+                operation: CacheOperation::Delete(CacheName::Scripts(worker.key.clone())),
+                callback,
             });
-        if result_handler
-            .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(info))
-            .is_err()
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#clear-registration-algorithm>
+    ///
+    /// Workers that run may finish what they do.
+    fn remove_registration(&mut self, scope: &ServoUrl) -> Option<WorkerRegistration> {
+        let at = self
+            .registrations
+            .iter()
+            .position(|registration| registration.scope == *scope)?;
+        let mut registration = self.registrations.remove(at);
+        let mut states = vec![];
+        for worker in [
+            registration.installing.take(),
+            registration.waiting.take(),
+            registration.active.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
-            warn!("Failed to send match registration result to script.");
+            self.delete_scripts(&worker);
+            self.skip_waiting.remove(&worker.id);
+            states.push((worker.id, ServiceWorkerState::Redundant));
+        }
+        self.held_fetches.retain(|fetch| fetch.scope != *scope);
+        self.check_at.remove(scope);
+        self.checked.remove(scope);
+        self.publish(&registration, &states);
+        Some(registration)
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#run-job>
+    fn run_tasks(&mut self) {
+        while self.installation.is_none() &&
+            let Some(task) = self.tasks.pop_front()
+        {
+            // The user may have deleted the data of the site.
+            if let Some(known) = self.known_registrations() {
+                let gone: Vec<_> = self
+                    .registrations
+                    .iter()
+                    .filter(|registration| {
+                        !known.iter().any(|other| other.scope == registration.scope)
+                    })
+                    .map(|registration| registration.scope.clone())
+                    .collect();
+                for scope in gone {
+                    self.remove_registration(&scope);
+                }
+            }
+            match task.kind {
+                JobType::Register => self.register(task),
+                JobType::Unregister => self.unregister(task),
+                JobType::Update => self.update(task),
+            }
         }
     }
 
     /// <https://w3c.github.io/ServiceWorker/#register-algorithm>
-    fn handle_register_job(&mut self, mut job: Job) {
-        // Step 1: If the result of running potentially trustworthy origin with the origin of job’s script url as the argument is Not Trusted, then:
-        if !job.script_url.origin().is_potentially_trustworthy() {
-            // Step 1.1: Invoke Reject Job Promise with job and "SecurityError" DOMException.
-            if job
-                .client
-                .send(ServiceWorkerAlgorithmResult::Job(JobResult::RejectPromise(
-                    JobError::SecurityError,
-                )))
-                .is_err()
-            {
-                warn!("Failed to send reject job promise result to script.");
-            }
-
-            // TODO Step 1.2: Invoke Finish Job with job and abort these steps.
-            // TODO: Finish Job.
-            return;
-        }
-
-        // Step 2: If job’s script url’s origin and job’s referrer’s origin are not same origin, then:
-        // Step 3: If job’s scope url’s origin and job’s referrer’s origin are not same origin, then:
-        // Note: both steps done in one conditional.
-        if job.script_url.origin() != job.referrer.origin() ||
-            job.scope_url.origin() != job.referrer.origin()
+    fn register(&mut self, mut task: Task) {
+        let known = self.registration(&task.scope).cloned();
+        if let Some(registration) = &known &&
+            registration
+                .newest()
+                .is_some_and(|worker| worker.script_url == task.script_url)
         {
-            // Step 2.1: Invoke Reject Job Promise with job and "SecurityError" DOMException
-            if job
-                .client
-                .send(ServiceWorkerAlgorithmResult::Job(JobResult::RejectPromise(
-                    JobError::SecurityError,
-                )))
-                .is_err()
-            {
-                warn!("Failed to send reject job promise result to script.");
-            }
-
-            // TODO Step 2.2: Invoke Finish Job with job and abort these steps.
-            return;
+            return task.finish(Ok(known.map(Box::new)));
         }
+        let registration = known.unwrap_or_else(|| WorkerRegistration {
+            id: ServiceWorkerRegistrationId::new(),
+            scope: task.scope.clone(),
+            installing: None,
+            waiting: None,
+            active: None,
+        });
+        self.load_new_worker(task, registration, None);
+    }
 
-        // Step 4: Let registration be the result of running Get Registration given job’s storage key and job’s scope url.
-        if let Some(registration) = self.registrations.get(&job.scope_url) {
-            // Step 5: If registration is not null, then:
+    /// <https://w3c.github.io/ServiceWorker/#unregister-algorithm>
+    fn unregister(&mut self, mut task: Task) {
+        let registration = self.remove_registration(&task.scope);
+        task.finish(Ok(registration.map(Box::new)));
+    }
 
-            // Step 5.1: Let newestWorker be the result of running the Get Newest Worker algorithm passing registration as the argument.
-            let newest_worker = registration.get_newest_worker();
+    /// <https://w3c.github.io/ServiceWorker/#update-algorithm>
+    fn update(&mut self, mut task: Task) {
+        let registration = self.registration(&task.scope).cloned();
+        let Some((registration, newest)) = registration.and_then(|registration| {
+            let newest = registration.newest()?.clone();
+            Some((registration, newest))
+        }) else {
+            return task.finish(Err(JobError::TypeError));
+        };
+        self.checked.insert(task.scope.clone(), Instant::now());
+        task.script_url = newest.script_url;
+        self.load_new_worker(task, registration, Some(newest.key));
+    }
 
-            // step 5.2: If newestWorker is not null,
-            // job’s script url equals newestWorker’s script url,
-            // job’s worker type equals newestWorker’s type,
-            // and job’s update via cache mode’s value equals registration’s update via cache mode, then:
-            if newest_worker.is_some() &&
-                newest_worker.as_ref().unwrap().script_url == job.script_url
-            {
-                // TODO: Check worker type and cache mode.
-
-                // Step 5.2.1: Invoke Resolve Job Promise with job and registration.
-                let client = job.client.clone();
-                let _ = client.send(ServiceWorkerAlgorithmResult::Job(
-                    JobResult::ResolvePromise(JobResultValue::Register(
-                        ServiceWorkerRegistrationInfo {
-                            scope_url: job.scope_url.clone(),
-                            script_url: job.script_url.clone(),
-                            storage_key: job.storage_key.clone(),
-                            id: registration.id,
-                            installing_worker: registration
-                                .installing_worker
-                                .as_ref()
-                                .map(|worker| worker.id),
-                            waiting_worker: registration
-                                .waiting_worker
-                                .as_ref()
-                                .map(|worker| worker.id),
-                            active_worker: registration
-                                .active_worker
-                                .as_ref()
-                                .map(|worker| worker.id),
-                        },
-                    )),
-                ));
-
-                // Step 5.2.2: Invoke Finish Job with job and abort these steps.
-                // TODO: Finish Job.
-                return;
-            }
+    fn load_new_worker(
+        &mut self,
+        mut task: Task,
+        registration: WorkerRegistration,
+        old_key: Option<String>,
+    ) {
+        let worker = WorkerEntry {
+            id: ServiceWorkerId::new(),
+            key: Uuid::new_v4().to_string(),
+            script_url: task.script_url.clone(),
+            state: ServiceWorkerState::Parsed,
+            handles_fetch: false,
+        };
+        // A new registration counts as soon as its worker installs.
+        let id = registration.id;
+        self.start_worker(&worker, registration, true, old_key);
+        if self.running.contains_key(&worker.id) {
+            self.installation = Some(Installation {
+                task,
+                registration: id,
+                worker,
+            });
         } else {
-            // Step 6: Else
-            // Step 6.1: Invoke Set Registration algorithm with job’s storage key, job’s scope url, and job’s update via cache mode.
-            let new_registration = ServiceWorkerRegistration::new(job.client.clone());
-            self.registrations
-                .insert(job.scope_url.clone(), new_registration);
+            task.finish(Err(JobError::TypeError));
         }
-        // Step 7: Invoke Update algorithm passing job as the argument.
-        job.job_type = JobType::Update;
-        self.handle_update_job(job);
     }
 
-    /// <https://www.w3.org/TR/service-workers/#install>
-    fn install(&mut self, job: Job, mut new_worker: ServiceWorker) {
-        // Step 5: Run the Update Worker State algorithm
-        // passing registration’s installing worker and "installing" as the arguments.
-        // Note: running now so that the worker passed to the registration below is in the right state.
-        // TODO: review how workers are passed around and mutated in this module.
-        update_worker_state(
-            &mut new_worker,
-            ServiceWorkerState::Installing,
-            self.constellation_sender.clone(),
-        );
-
-        let (registration_id, installing_worker_id, waiting_worker_id, active_worker_id) = {
-            let Some(registration) = self.registrations.get_mut(&job.scope_url) else {
-                error!("Registration should exist when installing a worker.");
+    /// The script of a worker ran, or could not.
+    fn started(&mut self, id: ServiceWorkerId, result: ServiceWorkerStart) {
+        if let Some(worker) = self.running.get_mut(&id) {
+            worker.is_ready = true;
+            worker.last_use = Instant::now();
+        }
+        let is_new = self
+            .installation
+            .as_ref()
+            .is_some_and(|installation| installation.worker.id == id);
+        if !is_new {
+            if matches!(result, ServiceWorkerStart::Ready { .. }) {
                 return;
-            };
-
-            // Step 4: Run the Update Registration State algorithm passing registration, "installing" and worker as the arguments.
-            registration.update_registration_state(
-                RegistrationUpdateTarget::Installing,
-                Some(new_worker.clone()),
-            );
-            (
-                registration.id,
-                registration
-                    .installing_worker
-                    .as_ref()
-                    .map(|worker| worker.id),
-                registration.waiting_worker.as_ref().map(|worker| worker.id),
-                registration.active_worker.as_ref().map(|worker| worker.id),
-            )
-        };
-
-        // Step 7: Invoke Resolve Job Promise with job and registration
-        let client = job.client.clone();
-        if client
-            .send(ServiceWorkerAlgorithmResult::Job(
-                JobResult::ResolvePromise(JobResultValue::Register(
-                    ServiceWorkerRegistrationInfo {
-                        scope_url: job.scope_url.clone(),
-                        storage_key: job.storage_key.clone(),
-                        script_url: job.script_url.clone(),
-                        id: registration_id,
-                        installing_worker: installing_worker_id,
-                        waiting_worker: waiting_worker_id,
-                        active_worker: active_worker_id,
-                    },
-                )),
-            ))
-            .is_err()
-        {
-            warn!("Failed to send resolve job promise result to script.");
+            }
+            // The scripts of an installed worker are gone. A page registers it again.
+            self.stop_worker(id);
+            let scope = self.registrations.iter().find_map(|registration| {
+                [&registration.waiting, &registration.active]
+                    .into_iter()
+                    .flatten()
+                    .any(|worker| worker.id == id)
+                    .then(|| registration.scope.clone())
+            });
+            if let Some(scope) = scope {
+                warn!("The scripts of the service worker for {scope} are missing");
+                self.remove_registration(&scope);
+            }
+            return;
         }
 
-        // Step 19: Run the Update Worker State algorithm
-        // passing registration’s waiting worker and "installed" as the arguments.
-        // Note: running here so the worker passed to the registration below is in the right state.
-        update_worker_state(
-            &mut new_worker,
-            ServiceWorkerState::Installed,
-            self.constellation_sender.clone(),
-        );
+        let handles_fetch = match result {
+            ServiceWorkerStart::Ready { handles_fetch } => handles_fetch,
+            ServiceWorkerStart::Unchanged | ServiceWorkerStart::Failed(_) => {
+                self.stop_worker(id);
+                let Some(mut installation) = self.installation.take() else {
+                    return;
+                };
+                let answer = match result {
+                    ServiceWorkerStart::Failed(error) => Err(error),
+                    _ => Ok(self
+                        .registration(&installation.task.scope)
+                        .cloned()
+                        .map(Box::new)),
+                };
+                return installation.task.finish(answer);
+            },
+        };
 
-        let Some(registration) = self.registrations.get_mut(&job.scope_url) else {
-            error!("Registration should exist when installing a worker.");
+        // <https://w3c.github.io/ServiceWorker/#installation-algorithm>
+        let Some(installation) = &mut self.installation else {
             return;
         };
-
-        // Step 17: Run the Update Registration State algorithm passing registration,
-        // "waiting" and registration’s installing worker as the arguments.
-        registration.update_registration_state(RegistrationUpdateTarget::Waiting, Some(new_worker));
-
-        // Step 18: Run the Update Registration State algorithm passing registration, "installing" and null as the arguments.
-        // TODO: registration.update_registration_state(RegistrationUpdateTarget::Installing, None);
-        // Note: commenting out for now, because it causes errors in tests,
-        // probably because we are still lacking functionality elsewhere.
-
-        // Step 21: Wait for all the tasks queued by Update Worker State invoked in this algorithm to have executed.
-        // Note: the algorithm will continue in the handler for the ServiceWorkerMsg::FinishInstall message.
+        installation.worker.state = ServiceWorkerState::Installing;
+        installation.worker.handles_fetch = handles_fetch;
+        let scope = installation.task.scope.clone();
+        let at = self
+            .registrations
+            .iter()
+            .position(|registration| registration.scope == scope)
+            .unwrap_or_else(|| {
+                self.registrations.push(WorkerRegistration {
+                    id: installation.registration,
+                    scope,
+                    installing: None,
+                    waiting: None,
+                    active: None,
+                });
+                self.registrations.len() - 1
+            });
+        self.registrations[at].installing = Some(installation.worker.clone());
+        let registration = self.registrations[at].clone();
+        // The promise comes first, so that the page can listen for `updatefound`.
+        installation
+            .task
+            .finish(Ok(Some(Box::new(registration.clone()))));
+        self.publish(&registration, &[(id, ServiceWorkerState::Installing)]);
+        self.send_event(
+            id,
+            ServiceWorkerScriptMsg::Lifecycle(ServiceWorkerEvent::Install),
+        );
     }
 
-    /// <https://w3c.github.io/ServiceWorker/#update>
-    fn handle_update_job(&mut self, job: Job) {
-        // Step 1: Get registation
-        let (job, new_worker) =
-            if let Some(registration) = self.registrations.get_mut(&job.scope_url) {
-                // Step 3.
-                let newest_worker = registration.get_newest_worker();
-
-                // Step 4.
-                if let Some(worker) = newest_worker &&
-                    worker.script_url != job.script_url
-                {
-                    let _ = job.client.send(ServiceWorkerAlgorithmResult::Job(
-                        JobResult::RejectPromise(JobError::TypeError),
-                    ));
-                    return;
-                }
-
-                let scope_things = job
-                    .scope_things
-                    .clone()
-                    .expect("Update job should have scope things.");
-
-                // Very roughly steps 5 to 18.
-                // TODO: implement all steps precisely.
-                let (new_worker, join_handle, control_sender, context, closing) =
-                    update_serviceworker(
-                        registration.id,
-                        self.own_sender.clone(),
-                        job.scope_url.clone(),
-                        scope_things,
-                        self.font_context.clone(),
-                    );
-
-                // Since we've just started the worker thread, ensure we can shut it down later.
-                registration.note_worker_thread(join_handle, control_sender, context, closing);
-
-                (job, new_worker)
-            } else {
-                // Step 2
-                let _ =
-                    job.client
-                        .send(ServiceWorkerAlgorithmResult::Job(JobResult::RejectPromise(
-                            JobError::TypeError,
-                        )));
-                return;
-            };
-        // Step 17: Else, invoke Install algorithm with job, worker, and registration as its arguments.
-        self.install(job, new_worker);
-    }
-}
-
-/// <https://w3c.github.io/ServiceWorker/#update-worker-state>
-fn update_worker_state(
-    worker: &mut ServiceWorker,
-    state: ServiceWorkerState,
-    constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
-) {
-    // Step 1: Assert: state is not "parsed".
-    debug_assert!(!matches!(state, ServiceWorkerState::Parsed));
-
-    // Step 2: Set worker’s state to state.
-    worker.state = state.clone();
-
-    // Step 3: Let settingsObjects be all environment settings objects whose origin is worker’s script url’s origin.
-    // Step 4: For each settingsObject of settingsObjects, queue a task on settingsObject’s responsible event loop.
-    // Note: task will be queued to all pipelines for the script origin by the constellation.
-    let origin = worker.script_url.origin();
-    if constellation_sender
-        .send(ServiceWorkerManagerMsg::UpdateWorkerState {
-            worker_id: worker.id,
-            state,
-            origin,
-        })
-        .is_err()
-    {
-        error!("Failed to send UpdateWorkerState message to constellation.");
-    }
-}
-
-/// <https://w3c.github.io/ServiceWorker/#update-algorithm>
-fn update_serviceworker(
-    registration_id: ServiceWorkerRegistrationId,
-    own_sender: GenericSender<ServiceWorkerMsg>,
-    scope_url: ServoUrl,
-    mut scope_things: ScopeThings,
-    font_context: Arc<FontContext>,
-) -> (
-    ServiceWorker,
-    JoinHandle<()>,
-    Sender<ServiceWorkerControlMsg>,
-    ThreadSafeJSContext,
-    Arc<AtomicBool>,
-) {
-    let (sender, receiver) = unbounded();
-    #[cfg(feature = "devtools")]
-    let devtools_receiver = {
-        use devtools_traits::{DevtoolsPageInfo, ScriptToDevtoolsControlMsg};
-
-        let (devtools_sender, devtools_receiver) = generic_channel::channel().unwrap();
-
-        scope_things.init.from_devtools_sender = Some(devtools_sender);
-
-        if let Some(ref chan) = scope_things.devtools_chan &&
-            let Some(ref sender) = scope_things.init.from_devtools_sender
+    /// The steps of <https://w3c.github.io/ServiceWorker/#installation-algorithm> after the event.
+    fn installed(&mut self, id: ServiceWorkerId, succeeded: bool) {
+        if self
+            .installation
+            .as_ref()
+            .is_none_or(|installation| installation.worker.id != id)
         {
-            let page_info = DevtoolsPageInfo {
-                title: format!("Service Worker for {}", scope_things.script_url),
-                url: scope_things.script_url.clone(),
-                is_top_level_global: false,
-                is_service_worker: true,
-            };
-            let _ = chan.send(ScriptToDevtoolsControlMsg::NewGlobal(
-                (
-                    scope_things.browsing_context_id,
-                    scope_things.init.pipeline_id,
-                    Some(scope_things.worker_id),
-                    scope_things.webview_id,
-                ),
-                sender.clone(),
-                page_info,
-            ));
+            return;
         }
-
-        Some(devtools_receiver)
-    };
-
-    #[cfg(not(feature = "devtools"))]
-    let devtools_receiver = None;
-
-    let worker_id = ServiceWorkerId::new();
-
-    let (control_sender, control_receiver) = unbounded();
-    let (context_sender, context_receiver) = unbounded();
-    let closing = Arc::new(AtomicBool::new(false));
-
-    let join_handle = ServiceWorkerGlobalScope::run_serviceworker_scope(
-        registration_id,
-        scope_things.clone(),
-        sender.clone(),
-        receiver,
-        devtools_receiver,
-        own_sender,
-        scope_url,
-        control_receiver,
-        context_sender,
-        closing.clone(),
-        font_context,
-        worker_id,
-    );
-
-    let context = context_receiver
-        .recv()
-        .expect("Couldn't receive a context for worker.");
-
-    (
-        ServiceWorker::new(scope_things.script_url, sender, worker_id),
-        join_handle,
-        control_sender,
-        context,
-        closing,
-    )
-}
-
-impl ServiceWorkerManagerFactory for ServiceWorkerManager {
-    fn create(sw_senders: SWManagerSenders, origin: ImmutableOrigin) {
-        let (resource_chan, resource_port) = generic_channel::channel().unwrap();
-
-        let SWManagerSenders {
-            constellation_sender,
-            resource_threads,
-            own_sender,
-            receiver,
-            system_font_service_sender,
-            paint_api,
-        } = sw_senders;
-
-        let from_constellation = receiver.route_preserving_errors();
-        let resource_port = resource_port.route_preserving_errors();
-        let _ = resource_threads
-            .core_thread
-            .send(CoreResourceMsg::NetworkMediator(resource_chan, origin));
-
-        let font_context = Arc::new(FontContext::new(
-            SystemFontServiceProxy::new(&system_font_service_sender),
-            paint_api,
-            resource_threads,
-        ));
-
-        let swmanager_thread = move || {
-            ServiceWorkerManager::new(
-                own_sender,
-                constellation_sender,
-                from_constellation,
-                resource_port,
-                font_context,
-            )
-            .handle_message()
+        let Some(Installation { task, .. }) = self.installation.take() else {
+            return;
         };
-        if thread::Builder::new()
-            .name("SvcWorkerManager".to_owned())
-            .spawn(swmanager_thread)
-            .is_err()
-        {
-            warn!("ServiceWorkerManager thread spawning failed");
+        let scope = task.scope;
+        let Some(registration) = self.registration(&scope) else {
+            return self.stop_worker(id);
+        };
+        let Some(mut worker) = registration.installing.take() else {
+            return;
+        };
+        if !succeeded {
+            let registration = registration.clone();
+            self.publish(&registration, &[(id, ServiceWorkerState::Redundant)]);
+            if registration.newest().is_none() {
+                self.registrations.retain(|other| other.scope != scope);
+            }
+            self.skip_waiting.remove(&id);
+            self.delete_scripts(&worker);
+            return self.stop_worker(id);
+        }
+        worker.state = ServiceWorkerState::Installed;
+        let replaced = registration.waiting.replace(worker);
+        let registration = registration.clone();
+        let mut states = vec![(id, ServiceWorkerState::Installed)];
+        if let Some(replaced) = replaced {
+            states.push((replaced.id, ServiceWorkerState::Redundant));
+            self.skip_waiting.remove(&replaced.id);
+            self.delete_scripts(&replaced);
+            self.stop_worker(replaced.id);
+        }
+        self.publish(&registration, &states);
+        self.try_activate(&scope, false);
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#try-activate-algorithm>
+    fn try_activate(&mut self, scope: &ServoUrl, is_unused: bool) {
+        let Some(registration) = self.registration(scope).cloned() else {
+            return;
+        };
+        let Some(waiting) = &registration.waiting else {
+            return;
+        };
+        let may_activate = match &registration.active {
+            Some(active) if active.state == ServiceWorkerState::Activating => false,
+            Some(_) => {
+                is_unused ||
+                    self.skip_waiting.contains(&waiting.id) ||
+                    self.clients_of(scope).is_empty()
+            },
+            None => true,
+        };
+        if may_activate {
+            self.activate(registration);
         }
     }
-}
 
-pub(crate) fn serviceworker_enabled() -> bool {
-    pref!(dom_serviceworker_enabled)
+    /// <https://w3c.github.io/ServiceWorker/#activation-algorithm>
+    fn activate(&mut self, mut registration: WorkerRegistration) {
+        let Some(mut worker) = registration.waiting.take() else {
+            return;
+        };
+        let id = worker.id;
+        self.skip_waiting.remove(&id);
+        worker.state = ServiceWorkerState::Activating;
+        let mut states = vec![];
+        // The old worker finishes what it does, and ends when it has nothing more to do.
+        if let Some(old) = registration.active.replace(worker) {
+            states.push((old.id, ServiceWorkerState::Redundant));
+            self.delete_scripts(&old);
+        }
+        states.push((id, ServiceWorkerState::Activating));
+        if let Some(other) = self.registration(&registration.scope) {
+            *other = registration.clone();
+        }
+        self.publish(&registration, &states);
+        let pages = self.clients_of(&registration.scope);
+        self.tell_controlled(&registration, &pages);
+        self.send_event(
+            id,
+            ServiceWorkerScriptMsg::Lifecycle(ServiceWorkerEvent::Activate),
+        );
+    }
+
+    fn activated(&mut self, id: ServiceWorkerId) {
+        let found = self.registrations.iter_mut().find_map(|registration| {
+            let active = registration.active.as_mut()?;
+            if active.id != id || active.state != ServiceWorkerState::Activating {
+                return None;
+            }
+            active.state = ServiceWorkerState::Activated;
+            Some(registration.clone())
+        });
+        let Some(registration) = found else {
+            return;
+        };
+        self.publish(&registration, &[(id, ServiceWorkerState::Activated)]);
+        let (ready, others) = std::mem::take(&mut self.held_fetches)
+            .into_iter()
+            .partition(|fetch| fetch.scope == registration.scope);
+        self.held_fetches = others;
+        for fetch in ready {
+            self.fetch(fetch);
+        }
+        self.try_activate(&registration.scope, false);
+    }
+
+    /// Tells pages about their controller.
+    fn tell_controlled(&self, registration: &WorkerRegistration, pages: &[PipelineId]) {
+        for page in pages {
+            if let Some(client) = self.clients.get(page) {
+                let _ = client
+                    .callback
+                    .send(ServiceWorkerClientMsg::Controlled(Box::new(
+                        registration.clone(),
+                    )));
+            }
+        }
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#clients-claim>
+    fn claim(&self, id: ServiceWorkerId) -> bool {
+        let Some(registration) = self.registrations.iter().find(|registration| {
+            registration
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == id)
+        }) else {
+            return false;
+        };
+        let controlled = self.clients_of(&registration.scope);
+        let pages: Vec<_> = self
+            .clients
+            .values()
+            .filter(|client| {
+                !controlled.contains(&client.id) &&
+                    WorkerRegistration::matching(&self.registrations, &client.url)
+                        .is_some_and(|best| best.id == registration.id)
+            })
+            .map(|client| client.id)
+            .collect();
+        self.tell_network(WorkerRegistryMsg::Control(
+            registration.scope.clone(),
+            pages.clone(),
+        ));
+        self.tell_controlled(registration, &pages);
+        true
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#handle-fetch>. The network answers requests that
+    /// are dropped here.
+    fn fetch(&mut self, fetch: Box<WorkerFetch>) {
+        let Some(active) = self
+            .registration(&fetch.scope)
+            .and_then(|registration| registration.active.clone())
+        else {
+            return;
+        };
+        if fetch.is_navigation() {
+            let now = Instant::now();
+            let is_due = self
+                .checked
+                .get(&fetch.scope)
+                .is_none_or(|checked| *checked + UPDATE_INTERVAL <= now);
+            if is_due {
+                self.check_at
+                    .insert(fetch.scope.clone(), now + UPDATE_DELAY);
+            }
+        }
+        if active.state == ServiceWorkerState::Activating {
+            return self.held_fetches.push(fetch);
+        }
+        self.send_event(active.id, ServiceWorkerScriptMsg::Fetch(fetch));
+    }
 }

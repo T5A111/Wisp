@@ -300,6 +300,61 @@ fn window_restore() {
 }
 
 #[test]
+#[ignore = "requires a Windows desktop: dark colors for pages without a dark design"]
+fn dark_pages() {
+    use crate::ui::layout::Theme;
+    let port = serve(|_, _| {
+        respond(
+            "200 OK",
+            "",
+            &super::login::page(
+                "Dark",
+                r##"<style>div,svg{width:60px;height:40px;display:block}
+                @media (prefers-color-scheme:dark){#own{background:#00c000}}</style>
+                <div id="none"></div><div id="white" style="background:#fff"></div>
+                <div id="night" style="background:#101418"></div><div id="own"></div>
+                <div id="text" style="font:40px/40px sans-serif;color:#000">███</div>
+                <div id="pale" style="font:40px/40px sans-serif;color:#eee">███</div>
+                <svg id="icon" viewBox="0 0 9 9" preserveAspectRatio="none"><path d="M0 0H9V9H0z"/></svg>
+                <img id="photo" width=60 height=40 src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><rect width='99' height='99' fill='white'/></svg>">
+                <script>window.$=id=>document.getElementById(id)</script>"##,
+            ),
+        )
+    });
+    let mut b = Browser::open(&format!("http://127.0.0.1:{port}/"));
+    b.title("Dark");
+    b.host().chrome.layout.theme = Theme::Dark;
+    let light = |p: &image::Rgba<u8>| p.0[..3].iter().all(|c| *c > 200);
+    let dark = |p: &image::Rgba<u8>| p.0[..3].iter().all(|c| *c < 45);
+    let green = |p: &image::Rgba<u8>| near(p, [0, 192, 0]);
+    let mut check = |b: &mut Browser, mode: u64, expected: [f32; 8]| {
+        b.host().action(Action::DarkPages(mode));
+        settle(b);
+        settle(b);
+        let ids = ["none", "white", "night", "text", "pale", "icon", "photo"];
+        for (id, expected) in std::iter::zip(ids, expected) {
+            let part = share(&pixels(b, id), light);
+            println!("{mode} {id} {part}");
+            assert!((part - expected).abs() < 0.15, "{mode} {id}: {part}");
+        }
+        let own = share(&pixels(b, "own"), green);
+        assert!((own - expected[7]).abs() < 0.1, "{mode} own: {own}");
+    };
+    // A page never hears of the theme, decides itself, or becomes dark.
+    check(&mut b, 0, [1., 1., 0., 0., 1., 0., 1., 0.]);
+    check(&mut b, 1, [1., 1., 0., 0., 1., 0., 1., 1.]);
+    check(&mut b, 0, [1., 1., 0., 0., 1., 0., 1., 0.]);
+    check(&mut b, 1, [1., 1., 0., 0., 1., 0., 1., 1.]);
+    check(&mut b, 2, [0., 0., 0., 1., 1., 1., 1., 0.]);
+    assert!(share(&pixels(&mut b, "white"), dark) > 0.95);
+    // One site stays as it is.
+    b.host().action(Action::LightSite("127.0.0.1".into()));
+    check(&mut b, 2, [1., 1., 0., 0., 1., 0., 1., 0.]);
+    b.host().action(Action::LightSite("127.0.0.1".into()));
+    check(&mut b, 1, [1., 1., 0., 0., 1., 0., 1., 1.]);
+}
+
+#[test]
 #[ignore = "requires a Windows desktop: general causes found by the site check"]
 fn site_findings() {
     let port = serve(|line, _| match line {
@@ -376,6 +431,9 @@ fn site_findings() {
     assert_eq!(lengths, "70,63,60,0 30,20");
     let rules = b.js("[...document.styleSheets[0].cssRules].filter(r=>/Scope/.test(r.constructor.name)).map(r=>r.constructor.name+r.cssRules.length+r.start+r.end).join()");
     assert_eq!(rules, "CSSScopeRule1.outside.limit");
+    // Text without an element around it has no boxes.
+    let rects = b.js("(()=>{const f=document.createDocumentFragment();f.append('text');const r=new Range();r.selectNodeContents(f);const h=document.createElement('div');document.body.append(h);h.attachShadow({mode:'open'}).append('text');const q=new Range();q.selectNodeContents(h.shadowRoot);q.getClientRects();return r.getClientRects().length})()");
+    assert_eq!(rects, "0");
     println!("findings ok");
 }
 

@@ -90,6 +90,7 @@ use crate::dom::promise::RootedPromise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::serviceworker::cachestorage::CacheStorage;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
@@ -910,43 +911,49 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
 
         for url in urls {
             let global_scope = self.upcast::<GlobalScope>();
-            let request =
-                RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
-                    .destination(Destination::Script)
-                    .credentials_mode(CredentialsMode::Include)
-                    .parser_metadata(ParserMetadata::NotParserInserted)
-                    .use_url_credentials(true)
-                    .with_global_scope(global_scope);
+            let service_worker = self.downcast::<ServiceWorkerGlobalScope>();
+            let (url, bytes, muted_errors) = if let Some(service_worker) = service_worker {
+                // An installed service worker only runs the scripts that it was installed with.
+                service_worker.import_script(cx, url.url())?
+            } else {
+                let request =
+                    RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
+                        .destination(Destination::Script)
+                        .credentials_mode(CredentialsMode::Include)
+                        .parser_metadata(ParserMetadata::NotParserInserted)
+                        .use_url_credentials(true)
+                        .with_global_scope(global_scope);
 
-            // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
-            let (url, bytes, muted_errors) = match load_whole_resource(
-                request,
-                &global_scope.resource_threads().sender(),
-                global_scope,
-                &WorkerCspProcessor {
-                    global_scope: DomRoot::from_ref(global_scope),
-                },
-                cx,
-            ) {
-                Err(_) => return Err(Error::Network(None)),
-                Ok((metadata, bytes, muted_errors)) => {
-                    // Step 7: Check if response status is not an ok status
-                    if !metadata.status.is_success() {
-                        return Err(Error::Network(None));
-                    }
+                // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
+                match load_whole_resource(
+                    request,
+                    &global_scope.resource_threads().sender(),
+                    global_scope,
+                    &WorkerCspProcessor {
+                        global_scope: DomRoot::from_ref(global_scope),
+                    },
+                    cx,
+                ) {
+                    Err(_) => return Err(Error::Network(None)),
+                    Ok((metadata, bytes, muted_errors)) => {
+                        // Step 7: Check if response status is not an ok status
+                        if !metadata.status.is_success() {
+                            return Err(Error::Network(None));
+                        }
 
-                    // Step 7: Check if the MIME type is not a JavaScript MIME type
-                    let not_a_javascript_mime_type =
-                        !metadata.content_type.is_some_and(|content_type| {
-                            let mime: Mime = content_type.into_inner().into();
-                            SCRIPT_JS_MIMES.contains(&mime.essence_str())
-                        });
-                    if not_a_javascript_mime_type {
-                        return Err(Error::Network(None));
-                    }
+                        // Step 7: Check if the MIME type is not a JavaScript MIME type
+                        let not_a_javascript_mime_type =
+                            !metadata.content_type.is_some_and(|content_type| {
+                                let mime: Mime = content_type.into_inner().into();
+                                SCRIPT_JS_MIMES.contains(&mime.essence_str())
+                            });
+                        if not_a_javascript_mime_type {
+                            return Err(Error::Network(None));
+                        }
 
-                    (metadata.final_url, bytes, muted_errors)
-                },
+                        (metadata.final_url, bytes, muted_errors)
+                    },
+                }
             };
 
             // Step 8. Let sourceText be the result of UTF-8 decoding bodyBytes.
@@ -1285,14 +1292,6 @@ impl WorkerGlobalScope {
         self.upcast::<GlobalScope>()
             .task_manager()
             .cancel_all_tasks_and_ignore_future_tasks();
-
-        // From <https://w3c.github.io/IndexedDB/#database-connection>
-        // > The connection can be closed through several means. If the execution context where
-        // > the connection was created is destroyed (for example due to the user navigating away
-        // > from that page), the connection is closed.
-        if let Some(factory) = self.upcast::<GlobalScope>().indexeddb_factory() {
-            factory.abort_pending_upgrades_and_close_databases();
-        }
     }
 }
 

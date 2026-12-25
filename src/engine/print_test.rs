@@ -54,7 +54,9 @@ impl Picture {
 }
 
 fn target(name: &str) -> std::path::PathBuf {
-    let path = std::env::current_dir().unwrap().join("target").join(name);
+    // The test may run with and without the sandbox at the same time.
+    let name = format!("{}-{name}", std::process::id());
+    let path = std::env::temp_dir().join(name);
     let _ = std::fs::remove_file(&path);
     *TARGET.lock().unwrap() = Some(path.clone());
     path
@@ -69,6 +71,9 @@ fn printed(b: &mut Browser) {
 #[test]
 #[ignore = "Phase 14 desktop acceptance: printing"]
 fn phase14_print() {
+    // The printer of Windows mixes up two documents that come at the same time.
+    let turn = std::fs::File::create(std::env::temp_dir().join("wisp-print-test.lock")).unwrap();
+    turn.lock().unwrap();
     let port = serve(|line, _| match line {
         "GET /" => page("Print", PAGE),
         "GET /doc.pdf" => format!(
@@ -145,5 +150,9 @@ fn phase14_print() {
     b.host().action(Action::Print);
     printed(&mut b);
     println!("document ok");
+    // This also removes the files.
+    for name in ["phase14-page.pdf", "phase14-frame.pdf", "phase14-doc.pdf"] {
+        target(name);
+    }
     *TARGET.lock().unwrap() = None;
 }

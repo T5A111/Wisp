@@ -1,0 +1,49 @@
+[package]
+name = "servo-constellation-traits"
+version = "0.9.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "servo_constellation_traits"
+path = "lib.rs"
+doctest = false
+
+[features]
+bluetooth = []
+subtlecrypto = []
+devtools = ["dep:devtools_traits"]
+webgpu = ["dep:webgpu_traits"]
+webgl = []
+
+[dependencies]
+accesskit = { version = "0.25", features = ["serde"] }
+base64 = "0.23.0"
+content-security-policy = { version = "0.9", features = ["serde"] }
+devtools_traits = { package = "servo-devtools-traits", optional = true, git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+embedder_traits = { package = "servo-embedder-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+encoding_rs = { version = "0.8", features = ["serde"] }
+euclid = "0.22"
+fonts_traits = { package = "servo-fonts-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+http = "1.4"
+hyper_serde = { package = "servo-hyper-serde", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+log = "0.4.32"
+malloc_size_of = { package = "servo-malloc-size-of", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+malloc_size_of_derive = "0.1"
+net_traits = { package = "servo-net-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+paint_api = { package = "servo-paint-api", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+pixels = { package = "servo-pixels", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+profile_traits = { package = "servo-profile-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+rustc-hash = "2.1.2"
+serde = "1.0.228"
+servo-base = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-canvas-traits = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-config = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+servo-url = { git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+storage_traits = { package = "servo-storage-traits", git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+strum = { version = "0.28", features = ["derive"] }
+uuid = { version = "1.23.3", features = ["v4", "v5"] }
+webgpu_traits = { package = "servo-webgpu-traits", optional = true, git = "https://github.com/servo/servo.git", rev = "de9da00dea77dee45444a07f1091dc27a291379a" }
+webrender_api = "0.70"
+zeroize = "1.8"

@@ -71,6 +71,14 @@ impl Viewport {
 }
 
 impl Layout {
+    /// Whether the theme is a dark one now.
+    pub fn dark(&self, window: &winit::window::Window) -> bool {
+        match self.theme {
+            Theme::Light => false,
+            Theme::Dark | Theme::Obsidian => true,
+            Theme::System => window.theme() == Some(winit::window::Theme::Dark),
+        }
+    }
     pub fn viewport(self, size: PhysicalSize<u32>, scale: f32, immersive: bool) -> Viewport {
         if immersive {
             return Viewport { x: 0, y: 0, size };

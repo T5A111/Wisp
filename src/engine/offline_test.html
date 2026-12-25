@@ -1,0 +1,31 @@
+<!DOCTYPE html><meta charset="utf-8"><title>…</title><body>offline
+<script>
+const out=[],eq=(a,b,m)=>{a=JSON.stringify(a);b=JSON.stringify(b);if(a!==b)throw Error((m||'')+' '+a+' != '+b)};
+const text=u=>fetch(u).then(r=>r.text()),fails=p=>p.then(()=>'none',e=>e.name);
+const once=(t,n)=>new Promise(a=>t.addEventListener(n,a,{once:true}));
+const state=(w,s)=>new Promise(a=>{const f=()=>w.state===s&&a();w.addEventListener('statechange',f);f()});
+const sw=navigator.serviceWorker,T={};
+T.cache=async()=>{const c=await caches.open('x');await c.put('/a?q=1',new Response('one',{headers:{'x-h':'v'}}));await c.put(new Request('/b',{headers:{lang:'de'}}),new Response('two',{headers:{vary:'lang'}}));
+const m=await c.match('/a?q=1');eq([await m.text(),m.headers.get('x-h'),m.status],['one','v',200]);
+eq([!!await c.match('/a'),!!await c.match('/a',{ignoreSearch:true})],[false,true]);
+eq([!!await c.match('/b'),!!await c.match('/b',{ignoreVary:true}),!!await c.match(new Request('/b',{headers:{lang:'de'}}))],[false,true,true]);
+eq((await c.keys()).map(r=>new URL(r.url).pathname),['/a','/b']);eq((await c.matchAll()).length,2);
+eq([await c.delete('/a?q=1'),await c.delete('/a?q=1')],[true,false]);
+eq([await caches.has('x'),await caches.keys(),await caches.delete('x'),await caches.has('x')],[true,['x'],true,false])};
+T.cacheerrors=async()=>{const c=await caches.open('y');eq([await fails(c.add('/missing')),await fails(c.put(new Request('/p',{method:'POST',body:'a'}),new Response('')))],['TypeError','TypeError']);await caches.delete('y')};
+T.wrong=async()=>{eq(await fails(sw.register('/missing.js')),'TypeError','404');eq(await fails(sw.register('/data.json',{scope:'/w/'})),'SecurityError','type');eq(await fails(sw.register('/sub/sw.js',{scope:'/'})),'SecurityError','scope');eq(await fails(sw.register('/throws.js',{scope:'/w/'})),'TypeError','throws');eq((await sw.getRegistrations()).length,0)};
+T.register=async()=>{eq(sw.controller,null);const change=once(sw,'controllerchange');const r=await sw.register('/sw.js');eq([new URL(r.scope).pathname,!!(r.installing||r.waiting||r.active)],['/',true]);const ready=await sw.ready;eq(ready===r,true);await change;await state(r.active,'activated');eq([sw.controller===r.active,new URL(r.active.scriptURL).pathname,r.installing,r.waiting],[true,'/sw.js',null,null])};
+T.fetch=async()=>{const r=await fetch('/made');eq([await r.text(),r.status,r.headers.get('x-own')],['made by v1',201,'yes']);eq(await text('/stream'),'part0part1part2');eq(await text('/slow'),'late');eq(await fails(fetch('/error')),'TypeError');eq(await text('/pass'),'from the network');eq(await text('/other'),'from the network')};
+T.many=async()=>{const a=performance.now();const l=await Promise.all(Array.from({length:200},()=>text('/made')));eq(l.every(t=>t==='made by v1'),true);out.push('200 answers '+(performance.now()-a|0)+' ms')};
+T.message=async()=>{const answer=async(m,p)=>{const e=once(sw,'message');sw.controller.postMessage(m,p);return(await e).data};eq(await answer({a:new Map([[1,'map']])}),'echo map');eq(await answer('clients'),[1,'/',true,'yes']);const c=new MessageChannel();const e=new Promise(a=>c.port1.onmessage=a);sw.controller.postMessage('x',[c.port2]);eq((await e).data,'port x')};
+T.unchanged=async()=>{const r=await sw.ready;await r.update();eq([r.installing,r.waiting],[null,null])};
+T.update=async()=>{const r=await sw.ready,old=r.active;await text('/pass?next');const found=once(r,'updatefound');await r.update();await found;const n=r.installing;await state(n,'installed');eq([r.waiting===n,r.active===old,await text('/made')],[true,true,'made by v1']);const change=once(sw,'controllerchange');n.postMessage('skip');await change;await state(n,'activated');eq([sw.controller===n,old.state,await text('/made')],[true,'redundant','made by v2'])};
+T.unregister=async()=>{const r=await sw.register('/sw.js',{scope:'/sub/'});eq((await sw.getRegistrations()).length,2);eq([(await sw.getRegistration('/sub/x'))===r,(await sw.getRegistration('/x'))===r],[true,false]);await state(r.installing||r.waiting||r.active,'activated');eq([await r.unregister(),(await sw.getRegistrations()).length],[true,1])};
+T.frame=async()=>{const f=document.createElement('iframe');f.src='/made';const l=once(f,'load');document.body.append(f);await l;eq(f.contentDocument.body.textContent,'made by v2')};
+T.keep=async()=>{const r=indexedDB.open('keep');r.onupgradeneeded=()=>r.result.createObjectStore('s').put('kept',1);await once(r,'success');r.result.close()};
+const kept=async()=>{const r=indexedDB.open('keep');await once(r,'success');const q=r.result.transaction('s').objectStore('s').get(1);await once(q,'success');return q.result};
+const later={async offline(){eq([!!sw.controller,await text('/data.json'),await text('/made'),await fails(fetch('/pass')),await kept()],[true,'{"a":1}','made by v2','TypeError','kept'])}};
+(async()=>{let ok=0;const tests=sw&&sw.controller?later:T;
+for(const n in tests){try{await Promise.race([tests[n](),new Promise((a,b)=>setTimeout(()=>b(Error('timeout')),6000))]);ok++}catch(e){out.push('FAIL '+n+': '+(e&&(e.name+' '+e.message)||e))}document.title=ok+' ok, '+out.join(' | ')}
+document.title='END '+document.title})();
+</script>

@@ -125,8 +125,8 @@ mod from_script {
         fn log_target(&self) -> &'static str {
             match self {
                 Self::ConnectSharedWorker(..) => target!("ConnectSharedWorker"),
-                Self::ServiceWorkerStateUpdateDone(..) => target!("ServiceWorkerStateUpdateDone"),
-                Self::ServiceWorkerAlgorithm(..) => target!("ServiceWorkerAlgorithm"),
+                Self::ServiceWorkerJob(..) => target!("ServiceWorkerJob"),
+                Self::ServiceWorkerClient(..) => target!("ServiceWorkerClient"),
                 Self::CompleteMessagePortTransfer(..) => target!("CompleteMessagePortTransfer"),
                 Self::MessagePortTransferResult(..) => target!("MessagePortTransferResult"),
                 Self::NewMessagePort(..) => target!("NewMessagePort"),

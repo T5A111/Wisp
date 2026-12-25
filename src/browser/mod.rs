@@ -11,6 +11,7 @@ pub mod install;
 pub mod media_policy;
 pub mod permissions;
 pub mod private;
+pub mod scripts;
 pub mod site_registry;
 pub mod storage;
 #[cfg(windows)]

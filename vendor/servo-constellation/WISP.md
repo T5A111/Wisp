@@ -33,3 +33,6 @@ be visible before it is active.
 
 An address that the user enters takes the place of a page that is still loading, also of the first page of
 a WebView. Upstream ignored the new address until the server of the old one had answered.
+
+constellation.rs: starts the manager of the service workers of an origin when there is something for it to do, in a process
+of its own if pages have one, and ends it when it has been idle.

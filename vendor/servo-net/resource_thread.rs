@@ -26,7 +26,7 @@ use net_traits::request::{
 use net_traits::response::{Response, ResponseInit};
 use net_traits::{
     AsyncRuntime, ChannelFetchTaskTarget, CookieData, CookieSource, CoreResourceMsg,
-    CoreResourceThread, CustomResponseMediator, DiscardFetch, FetchChannels, FetchTaskTarget,
+    CoreResourceThread, DiscardFetch, FetchChannels, FetchTaskTarget,
     NetworkError, ResourceFetchTiming, ResourceThreads, ResourceTimingType, WebSocketDomAction,
     WebSocketNetworkEvent,
 };
@@ -69,6 +69,7 @@ use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
+use crate::service_workers::ServiceWorkers;
 use crate::websocket_loader::create_handshake_request;
 
 /// Load a file with CA certificate and produce a RootCertStore with the results.
@@ -232,6 +233,7 @@ fn create_http_states(
         )),
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
+        service_workers: ServiceWorkers::load(Some(storage_directory)),
     };
 
     let override_manager = CertificateErrorOverrideManager::new();
@@ -249,6 +251,7 @@ fn create_http_states(
         )),
         override_manager,
         embedder_proxy,
+        service_workers: ServiceWorkers::load(None),
     };
 
     (Arc::new(http_state), Arc::new(private_http_state))
@@ -490,6 +493,7 @@ impl ResourceChannelManager {
                     .cookie_jar
                     .write()
                     .delete_cookies_for_sites(&sites);
+                http_state.service_workers.clear_sites(Some(&sites));
                 #[cfg(windows)]
                 if _public {
                     crate::wisp_cookies::save(&self.storage_directory, &http_state.cookie_jar.read());
@@ -635,6 +639,7 @@ impl ResourceChannelManager {
             },
             CoreResourceMsg::EmbedderClearCookies(operation_id) => {
                 http_state.cookie_jar.write().clear_storage(None);
+                http_state.service_workers.clear_sites(None);
                 #[cfg(windows)]
                 if _public {
                     crate::wisp_cookies::save(&self.storage_directory, &http_state.cookie_jar.read());
@@ -665,10 +670,8 @@ impl ResourceChannelManager {
                     .write()
                     .remove_listener(cookie_store_id);
             },
-            CoreResourceMsg::NetworkMediator(mediator_chan, origin) => {
-                self.resource_manager
-                    .sw_managers
-                    .insert(origin, mediator_chan);
+            CoreResourceMsg::ServiceWorker(message) => {
+                http_state.service_workers.handle(message);
             },
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -773,7 +776,6 @@ type DevtoolsMessage = ();
 pub struct CoreResourceManager {
     #[cfg_attr(not(feature = "devtools"), expect(dead_code))]
     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
-    sw_managers: HashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>,
     filemanager: FileManager,
     request_interceptor: RequestInterceptor,
     ca_certificates: CACertificates<'static>,
@@ -794,7 +796,6 @@ impl CoreResourceManager {
     ) -> CoreResourceManager {
         CoreResourceManager {
             devtools_sender,
-            sw_managers: Default::default(),
             filemanager: FileManager::new(embedder_proxy.clone(), blob_token_communicator),
             request_interceptor: RequestInterceptor::new(embedder_proxy),
             ca_certificates,

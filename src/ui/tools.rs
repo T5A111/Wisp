@@ -516,3 +516,117 @@ pub(super) fn results(
     }
     out
 }
+
+/// The scripts of the user, and one that waits to be installed.
+pub(super) fn scripts(
+    ui: &mut Ui,
+    pal: &super::glass::Palette,
+    scripts: &crate::browser::scripts::Scripts,
+) -> Option<Action> {
+    use crate::browser::scripts::Command;
+    let mut command = None;
+    let line = |ui: &mut Ui, text: String| {
+        ui.add(egui::Label::new(text).wrap());
+    };
+    if let Some(offer) = &scripts.offer {
+        let about = &offer.about;
+        egui::Frame::new()
+            .fill(pal.card)
+            .stroke(egui::Stroke::new(1., pal.accent))
+            .corner_radius(10)
+            .inner_margin(16)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(&about.name).size(16.).strong());
+                ui.weak(format!(
+                    "{}　{}",
+                    about.version,
+                    offer.from.host_str().unwrap_or("")
+                ));
+                if !about.description.is_empty() {
+                    line(ui, about.description.clone());
+                }
+                ui.add_space(6.);
+                let mut pages = about
+                    .pages
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if about.pages.len() > 6 {
+                    pages.push_str(&format!("\n…共 {} 項", about.pages.len()));
+                }
+                line(ui, format!("在這些網頁執行：\n{pages}"));
+                if !about.missing.is_empty() {
+                    line(
+                        ui,
+                        format!(
+                            "Wisp 沒有它要求的功能，可能無法完整運作：{}",
+                            about.missing.join("、")
+                        ),
+                    );
+                }
+                ui.add_space(6.);
+                line(
+                    ui,
+                    "腳本能讀取和更改這些網頁的所有內容，包括你輸入的資料。只安裝你信任的腳本。"
+                        .into(),
+                );
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    let install = match scripts.installed(about) {
+                        Some(old) => format!("更新（目前 {old}）"),
+                        None => "安裝".into(),
+                    };
+                    if ui.button(install).clicked() {
+                        command = Some(Command::Install);
+                    }
+                    if ui.button("取消").clicked() {
+                        command = Some(Command::Refuse);
+                    }
+                });
+            });
+        ui.add_space(12.);
+    }
+    if !scripts.notice.is_empty() {
+        line(ui, scripts.notice.clone());
+        ui.add_space(8.);
+    }
+    if scripts.list.is_empty() && scripts.offer.is_none() {
+        line(
+            ui,
+            "還沒有腳本。開啟網址以 .user.js 結尾的檔案即可安裝。無痕視窗不執行腳本。".into(),
+        );
+    }
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (i, script) in scripts.list.iter().enumerate() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("移除").clicked() {
+                            command = Some(Command::Remove(i));
+                        }
+                        if ui.button(if script.on { "停用" } else { "啟用" }).clicked() {
+                            command = Some(Command::Toggle(i));
+                        }
+                        ui.weak(&script.about.version);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let mut name = egui::RichText::new(&script.about.name);
+                            if !script.on {
+                                name = name.weak();
+                            }
+                            ui.add(egui::Label::new(name).truncate())
+                                .on_hover_text(&script.about.description);
+                        });
+                    });
+                });
+            }
+            ui.separator();
+            if ui.button("開啟腳本資料夾").clicked() {
+                command = Some(Command::Folder);
+            }
+        });
+    command.map(Action::Scripts)
+}

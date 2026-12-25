@@ -260,8 +260,11 @@ fn library_pages() {
         place.to_str().unwrap()
     );
     capture_overlay(h, "settings-general");
+    // The row is below the visible part, but the search finds it.
+    write(h, "settings-search", "存放位置");
     press(h, setting("存放位置").with(2usize));
     assert_eq!(h.tabs.downloads.folder, None);
+    section(h, 1);
 
     let _ = h.window.request_inner_size(LogicalSize::new(560, 520));
     b.wait("small", |h| {
@@ -618,6 +621,207 @@ fn pages_together() {
     b.host().action(Action::Select(second));
     b.run(ask);
     b.expect("said", "ask 2");
+}
+
+#[test]
+#[ignore = "requires a Windows desktop: copies with their formats between two sites"]
+fn copied_formats() {
+    let port = serve(|line, _| match line {
+        "GET /from" => page(
+            "From",
+            "<h2>Head</h2><ul><li>one <b>bold</b><li><a href='/x' onclick='bad()'>link</a></ul>\
+             <p style='display:none'>hidden</p><p style='user-select:none'>button</p><script>1</script>\
+             <table><tr><td colspan=2>cell &amp; more</table>",
+        ),
+        _ => page(
+            "To",
+            "<div id=e contenteditable>.</div><script>got='';onpaste=e=>{got=e.clipboardData.getData('text/html')\
+             +'|'+e.clipboardData.getData('a/own')};oncopy=e=>{e.preventDefault();\
+             e.clipboardData.setData('text/plain','p');e.clipboardData.setData('text/html','<i>p</i>');\
+             e.clipboardData.setData('a/own','own')}</script>",
+        ),
+    });
+    let mut b = Browser::open(&format!("http://localhost:{port}/from"));
+    b.title("From");
+    b.control("a", KeyCode::KeyA);
+    b.control("c", KeyCode::KeyC);
+    let copied = |text: &'static str| {
+        move |_: &ServoHost| crate::engine::clipboard::MEMORY.with_borrow(|t| t.contains(text))
+    };
+    b.wait("copy", copied("cell & more"));
+    // Another site is in another process if pages are sandboxed.
+    let other = Url::parse(&format!("http://127.0.0.1:{port}/to")).unwrap();
+    b.host().open_tab(other, false);
+    b.title("To");
+    let focus = "document.getElementById('e').focus();got=''";
+    b.run(focus);
+    b.control("v", KeyCode::KeyV);
+    b.expect("got!=''", "true");
+    let html = b.js("got");
+    println!("{html}");
+    for part in [
+        "<h2>Head</h2>",
+        "<li>one <b>bold</b>",
+        "colspan=\"2\">cell &amp; more</td>",
+    ] {
+        assert!(html.contains(part), "{part}");
+    }
+    assert!(html.contains(&format!("<a href=\"http://localhost:{port}/x\">link</a>")));
+    for part in ["hidden", "button", "script", "bad"] {
+        assert!(!html.contains(part), "{part}");
+    }
+    // What an editor makes itself, in its own types.
+    b.control("a", KeyCode::KeyA);
+    b.control("c", KeyCode::KeyC);
+    b.wait("own copy", |_| {
+        crate::engine::clipboard::MEMORY.with_borrow(|t| t == "p")
+    });
+    b.run(focus);
+    b.control("v", KeyCode::KeyV);
+    b.expect("got", "<i>p</i>|own");
+}
+
+#[test]
+#[ignore = "requires a Windows desktop: installs and runs a script of the user"]
+fn user_scripts() {
+    use crate::browser::scripts::Command;
+    let root = tempfile::tempdir().unwrap();
+    // SAFETY: Set before other threads start.
+    unsafe { std::env::set_var("WISP_TEST_USERS", root.path()) };
+    let port = serve(|line, _| match line {
+        "GET /good.user.js" => {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nConnection: close\r\n\r\n\
+             // ==UserScript==\n// @name Good\n// @version 1.2\n// @match http://localhost/*\n\
+             // @exclude *no*\n// @grant GM_addStyle\n// @grant GM_xmlhttpRequest\n\
+             // @require /lib.js\n// ==/UserScript==\n\
+             GM_addStyle('body{color:rgb(1, 2, 3)}');GM_setValue('n',GM_getValue('n',0)+1);\
+             document.body.append('ran'+GM_getValue('n')+GM_info.script.name);return;"
+                .into()
+        }
+        _ => page("Page", "<p id=p>text </p>"),
+    });
+    let url = |path: &str| Url::parse(&format!("http://localhost:{port}/{path}")).unwrap();
+    let mut b = Browser::open(url("").as_str());
+    b.title("Page");
+    b.host().action(Action::Go(url("good.user.js")));
+    b.wait("the offer", |h| h.chrome.settings.scripts.offer.is_some());
+    capture_overlay(b.host(), "script-offer");
+    assert!(b.host().chrome.settings.scripts.list.is_empty());
+    b.host().action(Action::Scripts(Command::Install));
+    assert_eq!(b.host().chrome.settings.scripts.list.len(), 1);
+    capture_overlay(b.host(), "script-list");
+    let text = "document.body.innerText.trim().replace(/\\s+/g,' ')";
+    for (path, expected) in [
+        ("", "text ran1Good"),
+        ("no", "text"),
+        ("yes", "text ran2Good"),
+    ] {
+        b.host().open_tab(url(path), false);
+        b.title("Page");
+        b.expect("document.readyState", "complete");
+        b.expect(text, expected);
+    }
+    b.expect("getComputedStyle(document.body).color", "rgb(1, 2, 3)");
+    b.host().action(Action::Scripts(Command::Toggle(0)));
+    b.host().open_tab(url("off"), false);
+    b.title("Page");
+    b.expect("document.readyState", "complete");
+    b.expect(text, "text");
+    b.host().action(Action::Scripts(Command::Remove(0)));
+    let left = root.path().join("Scripts").read_dir().unwrap().count();
+    assert_eq!(left, 0);
+}
+
+/// The models are kept in target/translate, so only the first run needs the network.
+#[test]
+#[ignore = "requires a Windows desktop and once the network: translation of pages"]
+fn translation() {
+    let place = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/translate");
+    // SAFETY: Set before other threads start.
+    unsafe { std::env::set_var("WISP_TEST_TRANSLATE", &place) };
+    let port = serve(|line, _| match line {
+        "GET /simple" => page("简体", "<p id=p>这是一个<b>简单</b>的网页，没有问题。</p>"),
+        "GET /japanese" => page(
+            "日本語",
+            "<html lang=ja><p id=p>新しいブラウザーが公開されました。とても速いです。</p>",
+        ),
+        _ => page(
+            "Weather report",
+            "<html lang=en><style>#far{margin-top:9000px}</style>\
+             <h1 id=h>The weather is good today</h1>\
+             <p id=p>We went to the <a id=a href=/x>new market</a> and bought some apples.</p>\
+             <p id=n>Lonely words before <button id=b>Send the message</button></p>\
+             <pre id=c>let code = keep(this);</pre><p id=t translate=no>Do not touch this text</p>\
+             <input id=i placeholder='Search for books'>\
+             <p id=far>This text is far below.</p><p id=o hidden>Hidden words are here.</p>",
+        ),
+    });
+    let url = |path: &str| Url::parse(&format!("http://localhost:{port}/{path}")).unwrap();
+    let mut b = Browser::open(url("").as_str());
+    b.title("Weather report");
+    b.expect("document.readyState", "complete");
+    b.run("window.$=id=>document.getElementById(id);window.link=$('a');window.first=document.body.innerHTML");
+    let han = |id: &str| format!("/^[^a-z]*\\p{{sc=Han}}[^a-z]*$/iu.test($('{id}').textContent)");
+    let start = Instant::now();
+    b.host().action(Action::Translate);
+    b.expect_for(&han("h"), "true", 60);
+    println!("first text {:?}", start.elapsed());
+    for id in ["p", "n", "b"] {
+        b.expect(&han(id), "true");
+        println!("{}", b.js(&format!("$('{id}').innerHTML")));
+    }
+    b.expect(
+        "/\\p{sc=Han}/u.test($('i').placeholder)&&/\\p{sc=Han}/u.test(document.title)",
+        "true",
+    );
+    assert!(b.host().tabs.translated);
+    // The link is the same element and still has words.
+    assert_eq!(
+        b.js("$('a')===link&&link.textContent.trim().length>1"),
+        "true"
+    );
+    assert_eq!(
+        b.js("$('c').textContent+$('t').textContent"),
+        "let code = keep(this);Do not touch this text"
+    );
+    // What is far away or hidden waits until it is seen.
+    assert_eq!(
+        b.js("$('far').textContent+$('o').textContent"),
+        "This text is far below.Hidden words are here."
+    );
+    b.run("$('o').hidden=false;const p=document.createElement('p');p.id='later';p.textContent='New words arrived.';$('h').after(p);scrollTo(0,9000)");
+    for id in ["far", "o"] {
+        b.expect(&han(id), "true");
+    }
+    b.run("scrollTo(0,0)");
+    b.expect(&han("later"), "true");
+    b.run("$('later').remove();$('o').hidden=true");
+    b.host().action(Action::Translate);
+    b.expect("document.title", "Weather report");
+    b.expect(
+        "(document.body.normalize(),document.body.innerHTML===first)",
+        "true",
+    );
+    b.wait("the end", |h| !h.tabs.translated);
+
+    for (path, id) in [
+        ("simple", "這是一個<b>簡單</b>的網頁，沒有問題。"),
+        ("japanese", ""),
+    ] {
+        b.host().open_tab(url(path), false);
+        b.expect("location.pathname", &format!("/{path}"));
+        b.expect("document.readyState", "complete");
+        b.run("window.$=id=>document.getElementById(id);window.old=$('p').innerHTML");
+        b.host().action(Action::Translate);
+        b.expect_for("$('p').innerHTML!==old", "true", 60);
+        println!("{}", b.js("$('p').innerHTML"));
+        if !id.is_empty() {
+            assert_eq!(b.js("$('p').innerHTML"), id);
+        }
+    }
+    b.host().action(Action::Translate);
+    b.host().open_settings();
+    capture_overlay(b.host(), "translate-settings");
 }
 
 #[test]

@@ -40,6 +40,31 @@
 - 同一個網站可以儲存多個帳號。網址列的「填入帳密」在只有一組時直接填入，有多組時先選擇。
 - 原有的密碼不需要轉換。
 
+## 深色網頁
+
+- 設定的「使用深色主題時的網頁」可選「維持淺色」、「由網站決定」（預設）或「全部深色」。
+- 「全部深色」由引擎在繪製時替沒有深色設計的網頁換色，不改動網頁，照片與影片維持原色。可從 Wisp 選單讓個別網站維持原色。
+- 以 `<img>` 載入的 SVG 圖示與 canvas 不會換色，深色圖示在深色背景上可能不明顯。
+
+## 使用者腳本
+
+- 可安裝 `.user.js`，例如 Greasy Fork 提供的腳本。安裝前會顯示名稱、適用的網頁與缺少的功能。
+- 支援 `@match`、`@include`、`@exclude`、`@require`、`@run-at`、`@noframes`，以及 `GM_addStyle`、`GM_getValue` 系列、`GM_openInTab`、`GM_setClipboard`、`GM_log` 與 `unsafeWindow`。不支援 `GM_xmlhttpRequest`。
+
+## 翻譯
+
+- 把網頁翻成繁體中文或英文。翻譯在這台電腦上執行，網頁文字不會傳送。
+- 每種語言第一次使用時，從 Mozilla 下載模型，畫面會顯示大小，內容以 SHA-256 核對。
+- 翻譯時引擎約使用 300 MB 記憶體，停用 45 秒後釋放。
+- 使用 Mozilla 的 [Bergamot](https://github.com/browsermt/bergamot-translator) 引擎（MPL-2.0），檔案在 `src/engine/translate`。繁體中文由簡體模型轉換，用詞可能偏向中國大陸。
+
+## 離線功能
+
+- 支援 IndexedDB、Cache API 與 Service Worker，網站可以在沒有網路時開啟。只有 https 與本機網址能使用 Service Worker。
+- 網站的 worker 沒有工作 30 秒後結束，不會常駐。
+- 清除網站資料時一併刪除。無痕視窗的資料在關閉時刪除。
+- 尚未支援：推播通知、背景同步、module worker、`openWindow`、navigation preload。帶有內容的要求（例如送出表單）直接送往網路，不經過 worker。
+
 ## 回報網站問題
 
 - 主選單的「回報網站問題」把目前網頁的網址、畫面、錯誤訊息與相關設定存成一個資料夾，內有 `report.txt` 與 `page.png`。
@@ -52,6 +77,6 @@
     cargo test --release --locked --offline --bin wisp
     cargo test --release --locked --offline --bin wisp <名稱> -- --ignored --nocapture
 
-桌面測試名稱：`tab_sound`（需要音效裝置，實際量測輸出音量）、`library_pages`、`last_tabs`、`links_from_outside`、`paused_download`、`phase14_passwords`、`settings_page`、`site_report`、`users_and_backups`。每項使用各自的程序。
+桌面測試名稱：`copied_formats`、`dark_pages`、`tab_sound`（需要音效裝置，實際量測輸出音量）、`library_pages`、`last_tabs`、`links_from_outside`、`offline_pages`、`paused_download`、`phase14_passwords`、`settings_page`、`site_report`、`translation`、`user_scripts`、`users_and_backups`。每項使用各自的程序。
 
 測試不得讀取真實的瀏覽器設定檔，以 `WISP_TEST_BROWSERS` 指向暫存資料夾。登錄檔測試只寫入暫時的機碼，結束後刪除。

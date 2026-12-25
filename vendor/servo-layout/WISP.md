@@ -80,3 +80,5 @@ keep upstream behavior, and descendants are never masked.
   they had at their intrinsic height (nested column containers with `min-height`).
 - replaced.rs `from_css_image`: an SVG file with a `viewBox` and no size has only a ratio, so as a background or
   mask it fills its area. An `<img>` still uses the numbers of the `viewBox`.
+
+display_list/mod.rs and text_background.rs: colors go through `pixels::dark` if the page is to be drawn dark.

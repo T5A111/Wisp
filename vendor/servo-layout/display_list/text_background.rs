@@ -18,7 +18,7 @@ use webrender_api::{ColorF, CommonItemProperties, GlyphInstance};
 
 use super::background::{self, BackgroundPainter, TileLayout, get_cyclic};
 use super::gradient::{self, GradientLine, ResolvedGradient};
-use super::{BuilderForBoxFragment, DisplayListBuilder, rgba};
+use super::{BuilderForBoxFragment, DisplayListBuilder, ink};
 use crate::context::ResolvedImage;
 use crate::fragment_tree::BoxFragment;
 use crate::geom::PhysicalPoint;
@@ -68,7 +68,7 @@ impl TextBackground {
 
         let color = style.resolve_color(&background.background_color);
         if color.alpha > 0. && is_text(background.background_image.0.len() - 1) {
-            layers.push(Paint::Color(rgba(color)));
+            layers.push(Paint::Color(ink(color)));
         }
 
         let node = fragment.base.tag.map(|tag| tag.node);
@@ -95,7 +95,7 @@ impl TextBackground {
                     layers.push(Paint::Gradient(tiles, gradient));
                 },
                 Ok(ResolvedImage::Color(color)) => {
-                    layers.push(Paint::Color(rgba(style.resolve_color(color))));
+                    layers.push(Paint::Color(ink(style.resolve_color(color))));
                 },
                 // The colors of a picture are not known here. Readable text matters more.
                 Ok(ResolvedImage::Image { .. }) if layers.is_empty() => {

@@ -11,14 +11,15 @@ use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::jsapi::Heap;
 use js::jsval::{DoubleValue, JSVal, NullValue, ObjectValue, UndefinedValue};
-use js::rust::HandleValue;
+use js::rust::{HandleValue, MutableHandleValue};
 use profile_traits::generic_callback::GenericCallback;
 use script_bindings::reflector::{DomObject, reflect_dom_object};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericSend, SendError};
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
+    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, StoredValue,
+    SyncOperation,
 };
 use stylo_atoms::Atom;
 
@@ -31,7 +32,6 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
-use crate::dom::bindings::structuredclone;
 use crate::dom::domexception::DOMException;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
@@ -40,7 +40,7 @@ use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
-use crate::dom::indexeddb::key::key_type_to_jsval;
+use crate::dom::indexeddb::key::{key_type_to_jsval, map_backend_error_to_dom_error};
 use crate::realms::enter_auto_realm;
 
 #[derive(Clone)]
@@ -53,8 +53,8 @@ struct RequestListener {
 pub enum IdbResult {
     Key(IndexedDBKeyType),
     Keys(Vec<IndexedDBKeyType>),
-    Value(Vec<u8>),
-    Values(Vec<Vec<u8>>),
+    Value(StoredValue),
+    Values(Vec<StoredValue>),
     Count(u64),
     Iterate(Vec<IndexedDBRecord>),
     Error(Error),
@@ -73,14 +73,14 @@ impl From<Vec<IndexedDBKeyType>> for IdbResult {
     }
 }
 
-impl From<Vec<u8>> for IdbResult {
-    fn from(value: Vec<u8>) -> Self {
+impl From<StoredValue> for IdbResult {
+    fn from(value: StoredValue) -> Self {
         IdbResult::Value(value)
     }
 }
 
-impl From<Vec<Vec<u8>>> for IdbResult {
-    fn from(value: Vec<Vec<u8>>) -> Self {
+impl From<Vec<StoredValue>> for IdbResult {
+    fn from(value: Vec<StoredValue>) -> Self {
         IdbResult::Values(value)
     }
 }
@@ -166,8 +166,22 @@ impl RequestListener {
         let cx: &mut JSContext = &mut realm;
         rooted!(&in(cx) let mut answer = UndefinedValue());
 
-        if let Ok(data) = result {
-            match data {
+        // Only the source knows where the keys belong in the values.
+        let read_value = |cx: &mut JSContext, (value, key): StoredValue, out: MutableHandleValue| {
+            match request.source.get() {
+                Some(source) => source.read_value(cx, &global, &value, key.as_ref(), out),
+                None => Err(Error::Data(None)),
+            }
+        };
+
+        let result = result.unwrap_or_else(|error| {
+            IdbResult::Error(match error {
+                BackendError::DbErr(_) => Error::Data(None),
+                error => map_backend_error_to_dom_error(error),
+            })
+        });
+        {
+            match result {
                 IdbResult::Key(key) => key_type_to_jsval(cx, &key, answer.handle_mut()),
                 IdbResult::Keys(keys) => {
                     rooted!(&in(cx) let mut array = vec![JSVal::default(); keys.len()]);
@@ -177,11 +191,7 @@ impl RequestListener {
                     array.to_jsval(cx, answer.handle_mut());
                 },
                 IdbResult::Value(serialized_data) => {
-                    let result = postcard::from_bytes(&serialized_data)
-                        .map_err(|_| Error::Data(None))
-                        .and_then(|data| {
-                            structuredclone::read(cx, &global, data, answer.handle_mut())
-                        });
+                    let result = read_value(cx, serialized_data, answer.handle_mut());
                     if let Err(e) = result {
                         warn!("Error reading structuredclone data");
                         Self::handle_async_request_error(&global, cx, request, e, self.request_id);
@@ -191,11 +201,7 @@ impl RequestListener {
                 IdbResult::Values(serialized_values) => {
                     rooted!(&in(cx) let mut values = vec![JSVal::default(); serialized_values.len()]);
                     for (i, serialized_data) in serialized_values.into_iter().enumerate() {
-                        let result = postcard::from_bytes(&serialized_data)
-                            .map_err(|_| Error::Data(None))
-                            .and_then(|data| {
-                                structuredclone::read(cx, &global, data, values.handle_mut_at(i))
-                            });
+                        let result = read_value(cx, serialized_data, values.handle_mut_at(i));
                         if let Err(e) = result {
                             warn!("Error reading structuredclone data");
                             Self::handle_async_request_error(
@@ -217,7 +223,7 @@ impl RequestListener {
                     let param = self.iteration_param.as_ref().expect(
                         "iteration_param must be provided by IDBRequest::execute_async for Iterate",
                     );
-                    let cursor = match iterate_cursor(&global, cx, param, records) {
+                    let cursor = match iterate_cursor(&global, cx, param, records.into_iter().next()) {
                         Ok(cursor) => cursor,
                         Err(e) => {
                             warn!("Error reading structuredclone data");
@@ -304,16 +310,6 @@ impl RequestListener {
             transaction.request_finished();
 
             Self::send_request_handled(cx, &transaction, self.request_id);
-        } else {
-            // FIXME:(arihant2math) dispatch correct error
-            // Substep 2
-            Self::handle_async_request_error(
-                &global,
-                cx,
-                request,
-                Error::Data(None),
-                self.request_id,
-            );
         }
     }
 

@@ -73,14 +73,21 @@ impl GStreamerBackend {
         plugin_dir: PathBuf,
         plugins: &'a [T],
     ) -> Result<Box<dyn Backend>, ErrorLoadingPlugins<'a>> {
-        // Wisp: A sandboxed page only reads the list of plugins. The first time the browser
-        // may still be writing it.
+        // Wisp: Pages only read the list of plugins. The first time the browser may still be
+        // writing it.
         if std::env::var_os("GST_REGISTRY_UPDATE").is_some_and(|update| update == "no")
             && let Some(list) = std::env::var_os("GST_REGISTRY_1_0")
         {
             let begin = std::time::Instant::now();
             while std::fs::File::open(&list).is_err() && begin.elapsed().as_secs() < 20 {
                 thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if std::fs::File::open(&list).is_err() {
+                // SAFETY: Windows-only. Better slow than without any video.
+                #[cfg(target_os = "windows")]
+                unsafe {
+                    std::env::remove_var("GST_REGISTRY_UPDATE")
+                };
             }
         }
         gstreamer::init().unwrap();

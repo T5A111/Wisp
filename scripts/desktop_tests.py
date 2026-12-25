@@ -23,7 +23,7 @@ phase12_permissions phase12_certificates phase12_site_data phase13_media_mp4
 phase13_media_webm phase13_playlist phase14_network phase14_passwords phase14_pdf
 phase14_print streaming_mp4 streaming_webm streaming_support streaming_again_mp4
 streaming_again_webm profile_roundtrip_7b users_and_backups settings_page library_pages
-crashed_page replaced_load pages_together site_report last_tabs links_from_outside paused_download tab_sound icon_colors site_findings display_and_fonts
+crashed_page copied_formats system_clipboard replaced_load pages_together site_report last_tabs links_from_outside paused_download tab_sound icon_colors site_findings dark_pages user_scripts offline_pages translation display_and_fonts
 masks
 """.split()
 FOCUS = "phase13_fullscreen window_restore phase11c_input composition".split()
@@ -48,7 +48,7 @@ def run(name):
         env |= {"WISP_SANDBOX": "1", "WISP_TEST_PROGRAM": str(ROOT / "target/release/wisp.exe")}
     if part:
         env[part] = "1"
-    log = ROOT / f"target/test-{name}.log"
+    log = ROOT / f"target/test-{name}{'-sandbox' if SANDBOX else ''}.log"
     start = time.time()
     with log.open("wb") as out:
         child = subprocess.Popen(

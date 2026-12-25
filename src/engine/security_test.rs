@@ -99,6 +99,8 @@ fn phase12_permissions() {
     b.expect("window.first", "default");
     b.run("note()");
     b.prompt();
+    // The page goes on while the question is open.
+    b.expect("log.length+1", "1");
     b.answer(Reply::Block);
     b.expect("log.join()", "denied");
     b.host().view.reload();
@@ -259,7 +261,7 @@ fn phase12_site_data() {
     let url = format!("http://127.0.0.1:{port}/");
     let mut b = Browser::open(&url);
     b.title("Data");
-    b.run("localStorage.setItem('k','needle-value');window.done=0;caches.open('names').then(()=>{done=1},e=>{done=String(e)})");
+    b.run("localStorage.setItem('k','needle-value');window.done=0;const r=indexedDB.open('d');r.onupgradeneeded=()=>r.result.createObjectStore('s').put('needle-value',1);r.onsuccess=()=>caches.open('names').then(c=>c.put('/x',new Response('needle-value'))).then(()=>{done=1},e=>{done=String(e)})");
     b.expect("window.done", "1");
     assert_eq!(b.js("localStorage.k+document.cookie"), "needle-valuea=1");
     if private {
@@ -317,4 +319,93 @@ fn phase12_site_data() {
     b.host().action(Action::RemoveData(None));
     assert!(b.host().tabs.permissions.list().is_empty());
     println!("site data ok");
+}
+
+/// IndexedDB, caches and service workers, and a page that opens without its server.
+#[test]
+#[ignore = "requires desktop"]
+fn offline_pages() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    const PORT: &str = "WISP_TEST_OFFLINE_PORT";
+    let Ok(port) = std::env::var(PORT) else {
+        let version = std::sync::Arc::new(AtomicU8::new(1));
+        let state = version.clone();
+        let port = serve(move |line, _| {
+            let version = state.load(Ordering::Relaxed);
+            if version == 0 {
+                return String::new();
+            }
+            let script =
+                |text: &str| respond("200 OK", "", text).replace("text/html", "text/javascript");
+            match line {
+                "GET /" => respond("200 OK", "", include_str!("offline_test.html")),
+                "GET /idb" => respond("200 OK", "", include_str!("indexeddb_test.html")),
+                "GET /sw.js" | "GET /sub/sw.js" => script(
+                    &include_str!("offline_worker.js")
+                        .replace("V = 'v1'", &format!("V = 'v{version}'")),
+                ),
+                "GET /imported.js" => script("self.imported='yes'"),
+                "GET /throws.js" => script("throw Error('no')"),
+                "GET /data.json" => {
+                    respond("200 OK", "", "{\"a\":1}").replace("text/html", "application/json")
+                }
+                "GET /pass?next" => {
+                    state.store(2, Ordering::Relaxed);
+                    respond("200 OK", "", "")
+                }
+                "GET /pass" | "GET /other" => respond("200 OK", "", "from the network"),
+                _ => respond("404 Not Found", "", ""),
+            }
+        });
+        let profile = tempfile::tempdir().unwrap();
+        for (stage, state) in [("first", 1), ("offline", 0), ("private", 1)] {
+            version.store(state, Ordering::Relaxed);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["offline_pages", "--ignored", "--nocapture"])
+                .env(PORT, port.to_string())
+                .env("WISP_TEST_STAGE_12", stage)
+                .env("WISP_TEST_PROFILE_7B", profile.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{stage}");
+        }
+        return;
+    };
+    let stage = std::env::var("WISP_TEST_STAGE_12").unwrap();
+    // SAFETY: This process runs only this test, before any other thread.
+    let lock = (stage == "private").then(|| unsafe {
+        std::env::remove_var("WISP_TEST_PROFILE_7B");
+        crate::browser::private::enter()
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    let mut b = Browser::open(&url);
+    let finish = |b: &mut Browser, count: usize| {
+        b.wait("the page to finish", |h| {
+            h.view
+                .page_title()
+                .is_some_and(|title| title.starts_with("END"))
+        });
+        let title = b.host().view.page_title().unwrap();
+        println!("{title}");
+        assert!(title.starts_with(&format!("END {count} ok")), "{title}");
+    };
+    if stage != "offline" {
+        finish(&mut b, 12);
+        b.run("location='/idb'");
+        b.wait("the next page", |h| {
+            !h.view
+                .page_title()
+                .is_some_and(|title| title.contains("END 12"))
+        });
+        finish(&mut b, 31);
+        drop(b);
+        lock.map(crate::browser::private::leave);
+        return;
+    }
+    finish(&mut b, 1);
+    b.host().action(Action::RemoveData(None));
+    b.host().action(Action::Dismiss);
+    b.run("window.left='';(async()=>{left=[(await navigator.serviceWorker.getRegistrations()).length,(await caches.keys()).length,(await indexedDB.databases()).length].join()})()");
+    b.expect("left", "0,0,0");
+    println!("offline ok");
 }

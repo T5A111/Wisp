@@ -423,6 +423,8 @@ pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
             quota: None,
             requested: None,
         },
+        BackendError::Constraint => Error::Constraint(None),
+        BackendError::Abort => Error::Abort(None),
         BackendError::DbErr(details) => {
             Error::Operation(Some(format!("IndexedDB open failed: {details}")))
         },
@@ -827,7 +829,6 @@ pub(crate) fn extract_key(
     cx: &mut JSContext,
     value: HandleValue,
     key_path: &KeyPath,
-    multi_entry: Option<bool>,
 ) -> Result<ExtractionResult, Error> {
     // Step 1. Let r be the result of running the steps to evaluate a key path on a value with
     // value and keyPath. Rethrow any exceptions.
@@ -842,18 +843,62 @@ pub(crate) fn extract_key(
     // Step 3. Let key be the result of running the steps to convert a value to a key with r if the
     // multiEntry flag is unset, and the result of running the steps to convert a value to a
     // multiEntry key with r otherwise. Rethrow any exceptions.
-    let key = match multi_entry {
-        Some(true) => {
-            // TODO: implement convert_value_to_multientry_key
-            unimplemented!("multiEntry keys are not yet supported");
-        },
-        _ => match convert_value_to_key(cx, r.handle(), None)? {
-            ConversionResult::Valid(key) => key,
-            // Step 4. If key is invalid, return invalid.
-            ConversionResult::Invalid => return Ok(ExtractionResult::Invalid),
-        },
-    };
+    // Note: `extract_index_keys` is for indexes, the only ones with that flag.
+    match convert_value_to_key(cx, r.handle(), None)? {
+        // Step 5. Return key.
+        ConversionResult::Valid(key) => Ok(ExtractionResult::Key(key)),
+        // Step 4. If key is invalid, return invalid.
+        ConversionResult::Invalid => Ok(ExtractionResult::Invalid),
+    }
+}
 
-    // Step 5. Return key.
-    Ok(ExtractionResult::Key(key))
+/// The keys of a record in an index, none if its value has no valid key there.
+///
+/// <https://www.w3.org/TR/IndexedDB-3/#store-a-record-into-an-object-store> step 5.1, with
+/// <https://www.w3.org/TR/IndexedDB-3/#convert-a-value-to-a-multientry-key>
+#[expect(unsafe_code)]
+pub(crate) fn extract_index_keys(
+    cx: &mut JSContext,
+    value: HandleValue,
+    key_path: &KeyPath,
+    multi_entry: bool,
+) -> Result<Vec<IndexedDBKeyType>, Error> {
+    rooted!(&in(cx) let mut r = UndefinedValue());
+    if let EvaluationResult::Failure =
+        evaluate_key_path_on_value(cx, value, key_path, r.handle_mut())?
+    {
+        return Ok(vec![]);
+    }
+
+    let mut is_array = false;
+    if multi_entry && !unsafe { IsArrayObject(cx, r.handle(), &mut is_array) } {
+        return Err(Error::JSFailed);
+    }
+    if !is_array {
+        return Ok(match convert_value_to_key(cx, r.handle(), None)? {
+            ConversionResult::Valid(key) => vec![key],
+            ConversionResult::Invalid => vec![],
+        });
+    }
+
+    rooted!(&in(cx) let object = r.to_object());
+    let mut len = 0;
+    if !unsafe { GetArrayLength(cx, object.handle(), &mut len) } {
+        return Err(Error::JSFailed);
+    }
+    let mut keys = vec![];
+    for index in 0..len {
+        rooted!(&in(cx) let mut id: PropertyKey);
+        rooted!(&in(cx) let mut entry = UndefinedValue());
+        if !unsafe { JS_IndexToId(cx, index, id.handle_mut()) } ||
+            !JS_GetPropertyById(cx, object.handle(), id.handle(), entry.handle_mut())
+        {
+            return Err(Error::JSFailed);
+        }
+        // Entries that are no keys do not count. The database drops keys that are there twice.
+        if let ConversionResult::Valid(key) = convert_value_to_key(cx, entry.handle(), None)? {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
 }

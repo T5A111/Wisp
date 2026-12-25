@@ -39,6 +39,7 @@ use crate::dom::cookiechangeevent::CookieChangeEvent;
 use crate::dom::document::get_registrable_domain_suffix_of_or_is_equal_to;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::extendableevent::ExtendableEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
 use crate::dom::serviceworker::extendablecookiechangeevent::ExtendableCookieChangeEvent;
@@ -1085,6 +1086,8 @@ impl CookieStore {
             &changed,
             &deleted,
         );
-        event.upcast::<Event>().fire(cx, global_scope.upcast());
+        event
+            .upcast::<ExtendableEvent>()
+            .run_as_other(cx, global_scope);
     }
 }

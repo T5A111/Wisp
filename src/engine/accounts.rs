@@ -281,6 +281,7 @@ impl ServoHost {
         filter.enabled.set(filter.easylist.get() && block);
         filter.set_sites(&db.text_option("allow-ads").unwrap_or_default());
         self.tabs.permissions.reload(db);
+        self.dark.load(db);
         let delay = db.option("delay").unwrap_or(300).clamp(1, 86400);
         self.tabs.set_delay(delay);
         self.sync_grants();

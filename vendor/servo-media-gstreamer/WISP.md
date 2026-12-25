@@ -22,3 +22,5 @@ Run `cargo test --release --locked --bin wisp streaming -- --ignored --nocapture
 
 Sandboxed pages only read the list of plugins (`GST_REGISTRY_UPDATE=no`). `lib.rs` waits up to 20 seconds
 for the browser to write it the first time.
+
+lib.rs: a page that finds no list of plugins after 20 seconds looks at the plugins itself. That is slow, but better than no video.

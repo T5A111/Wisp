@@ -308,6 +308,21 @@ impl Navigator {
     }
 }
 
+impl Navigator {
+    pub(crate) fn clean_up(&self) {
+        if let Some(container) = self.service_worker.get() {
+            container.clean_up();
+        }
+    }
+
+    /// Lets the messages of service workers through, if the page uses these at all.
+    pub(crate) fn start_service_worker_messages(&self) {
+        if let Some(container) = self.service_worker.get() {
+            container.start_messages();
+        }
+    }
+}
+
 impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-product>
     fn Product(&self) -> DOMString {

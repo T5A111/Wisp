@@ -17,6 +17,7 @@ use layout_api::SVGElementData;
 use script_bindings::cell::DomRefCell;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
+use style::color::AbsoluteColor;
 use style::parser::ParserContext;
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::str::char_is_whitespace;
@@ -62,23 +63,35 @@ pub(crate) struct SVGSVGElement {
 }
 
 /// Wisp: What the serialized copy cannot inherit from the surrounding document.
-fn paint_attributes(style: &ComputedValues) -> [(&'static str, Option<String>, &'static str); 7] {
+fn paint_attributes(
+    style: &ComputedValues,
+    is_dark: bool,
+) -> [(&'static str, Option<String>, &'static str); 7] {
     let color = style.get_inherited_text().color.clone();
+    let css = |color: AbsoluteColor| {
+        let mut color = color.into_srgb_legacy();
+        // As layout does it with text.
+        if is_dark && pixels::dark::on() {
+            let [r, g, b] = pixels::dark::ink([color.components.0, color.components.1, color.components.2]);
+            color = AbsoluteColor::srgb_legacy(
+                (r * 255.).round() as u8,
+                (g * 255.).round() as u8,
+                (b * 255.).round() as u8,
+                color.alpha,
+            );
+        }
+        color.to_css_string()
+    };
     let paint = |paint: &SVGPaint| match &paint.kind {
         SVGPaintKind::None => Some("none".to_owned()),
-        SVGPaintKind::Color(value) => Some(
-            value
-                .resolve_to_absolute(&color)
-                .into_srgb_legacy()
-                .to_css_string(),
-        ),
+        SVGPaintKind::Color(value) => Some(css(value.resolve_to_absolute(&color))),
         // The copy finds gradients by the original attribute.
         _ => None,
     };
     let text = |id| Some(style.computed_value_to_string(PropertyDeclarationId::Longhand(id)));
     let svg = style.get_inherited_svg();
     [
-        ("color", Some(color.into_srgb_legacy().to_css_string()), "rgb(0, 0, 0)"),
+        ("color", Some(css(color)), "rgb(0, 0, 0)"),
         ("fill", paint(&svg.fill), "rgb(0, 0, 0)"),
         ("stroke", paint(&svg.stroke), "none"),
         ("stroke-width", text(LonghandId::StrokeWidth), "1px"),
@@ -126,10 +139,11 @@ impl SVGSVGElement {
     /// Wisp: Drop the serialized copy when the colors differ from the last time. Returns
     /// whether they do.
     pub(crate) fn update_paint(&self, no_gc: &NoGC) -> bool {
+        let is_dark = self.owner_window().is_dark();
         let mut paint = String::new();
         let mut add = |element: &Element| {
             if let Some(style) = element.style_without_reflow() {
-                for (_, value, _) in paint_attributes(&style) {
+                for (_, value, _) in paint_attributes(&style, is_dark) {
                     paint.push_str(value.as_deref().unwrap_or("-"));
                     paint.push(';');
                 }
@@ -151,10 +165,11 @@ impl SVGSVGElement {
 
     /// Wisp: Give the copy the computed colors of this element.
     fn copy_paint(&self, cx: &mut JSContext, copy: &Element) {
+        let is_dark = self.owner_window().is_dark();
         let Some(style) = self.upcast::<Element>().style_without_reflow() else {
             return;
         };
-        for (name, value, initial) in paint_attributes(&style) {
+        for (name, value, initial) in paint_attributes(&style, is_dark) {
             let Some(value) = value else { continue };
             let name = LocalName::from(name);
             let author = copy
@@ -178,7 +193,8 @@ impl SVGSVGElement {
         let Some(own) = self.upcast::<Element>().style_without_reflow() else {
             return;
         };
-        let inherited = paint_attributes(&own);
+        let is_dark = self.owner_window().is_dark();
+        let inherited = paint_attributes(&own, is_dark);
         let children: Vec<_> = std::iter::zip(self.upcast::<Node>().children(), copy.children())
             .filter_map(|(child, copy)| {
                 Some((
@@ -197,7 +213,7 @@ impl SVGSVGElement {
                 continue;
             }
             for ((name, value, _), (_, inherited, _)) in
-                std::iter::zip(paint_attributes(&style), &inherited)
+                std::iter::zip(paint_attributes(&style, is_dark), &inherited)
             {
                 let name = LocalName::from(name);
                 let is_variable = || {

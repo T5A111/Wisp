@@ -11,6 +11,7 @@ mod tag {
     pub const FONTS: u8 = 16;
     pub const SILENCE: u8 = 17;
     pub const INTERRUPT: u8 = 18;
+    pub const DARK: u8 = 20;
     /// From a page.
     pub const SOUND: u8 = 19;
 }
@@ -24,6 +25,15 @@ pub fn on() -> bool {
     return ipc_channel::sandbox::keeping();
     #[cfg(not(windows))]
     false
+}
+
+/// Whether they should, from the next start on. The user can turn it off.
+pub fn wanted(db: &crate::browser::storage::Storage) -> bool {
+    match std::env::var("WISP_SANDBOX") {
+        Ok(value) => value != "0",
+        // The desktop tests run in both ways.
+        Err(_) => cfg!(windows) && db.option("isolate").map_or(!cfg!(test), |on| on == 1),
+    }
 }
 
 fn tell(tag: u8, message: &impl serde::Serialize) {
@@ -43,6 +53,11 @@ pub fn set_fonts(fonts: fonts::UserFonts) {
         &(&fonts.text, &fonts.monospace, fonts.everywhere),
     );
     fonts::set_user_fonts(fonts);
+}
+/// Whether pages without a dark design are drawn in dark colors.
+pub fn set_dark(on: bool) {
+    pixels::dark::set(on);
+    tell(tag::DARK, &on);
 }
 pub fn silence(view: WebViewId, on: bool) {
     let mut list = SILENCED.lock().unwrap_or_else(|e| e.into_inner());
@@ -71,9 +86,15 @@ fn program() -> std::io::Result<std::path::PathBuf> {
 
 /// The list of the media plugins. It takes some seconds to make, so it is kept, and all
 /// pages share it. They only read it: a page that could change it could reach the others.
+/// Without it the first video would wait for it.
 #[cfg(windows)]
-fn list_plugins(program: &std::path::Path, plugins: &std::path::Path) {
+pub fn list_plugins() {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    let Ok(program) = program() else { return };
+    let plugins = program.with_file_name("gst-plugins");
+    if !plugins.is_dir() {
+        return;
+    }
     let mut files: Vec<_> = plugins
         .read_dir()
         .into_iter()
@@ -104,7 +125,6 @@ fn list_plugins(program: &std::path::Path, plugins: &std::path::Path) {
     if list.exists() {
         return;
     }
-    let program = program.to_owned();
     std::thread::spawn(move || {
         use std::os::windows::process::CommandExt;
         // Several windows may start at the same time.
@@ -160,7 +180,7 @@ pub fn prepare(
     for file in files.iter().filter(|file| file.exists()) {
         sandbox::allow(file).map_err(|e| format!("{}: {e}", file.display()))?;
     }
-    list_plugins(&program, &plugins);
+    list_plugins();
     sandbox::listen(move |tag, data| {
         if tag == tag::SOUND
             && let Ok((view, on)) = serde_json::from_slice(data)
@@ -173,7 +193,9 @@ pub fn prepare(
         let fonts = serde_json::to_vec(&(fonts.text, fonts.monospace, fonts.everywhere));
         let list = SILENCED.lock().unwrap_or_else(|e| e.into_inner());
         let silenced = list.iter().map(|view| serde_json::to_vec(&(view, true)));
-        std::iter::once((tag::FONTS, fonts))
+        let dark = serde_json::to_vec(&pixels::dark::on());
+        [(tag::FONTS, fonts), (tag::DARK, dark)]
+            .into_iter()
             .chain(silenced.map(|text| (tag::SILENCE, text)))
             .filter_map(|(tag, text)| Some((tag, text.ok()?)))
             .collect()
@@ -202,6 +224,11 @@ pub fn run(token: &str) {
                     monospace,
                     everywhere,
                 });
+            }
+        }
+        tag::DARK => {
+            if let Ok(on) = serde_json::from_slice(data) {
+                pixels::dark::set(on);
             }
         }
         tag::SILENCE => {

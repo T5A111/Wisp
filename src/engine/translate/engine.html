@@ -1,0 +1,78 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>loading</title>
+<script src="bergamot.js"></script>
+<script>
+// Runs the translation models. No page of a site can reach this one.
+const ALIGN = {model: 256, lex: 64, vocab: 64, srcvocab: 64, trgvocab: 64};
+const OPTIONS = `
+            beam-size: 1
+            normalize: 1.0
+            word-penalty: 0
+            max-length-break: 128
+            mini-batch-words: 1024
+            workspace: 128
+            max-length-factor: 2.0
+            skip-cost: true
+            cpu-threads: 0
+            quiet: true
+            quiet-translation: true
+            gemm-precision: PRECISION
+            alignment: soft
+            `;
+const get = async name => {
+    const response = await fetch(name);
+    if (!response.ok) throw Error(name);
+    return new Uint8Array(await response.arrayBuffer());
+};
+let state = 'loading';
+let translate;
+(async () => {
+    const wasmBinary = await get('engine.wasm');
+    const engine = await new Promise((resolve, reject) => {
+        const engine = loadBergamot({
+            INITIAL_MEMORY: 41943040,
+            print() {},
+            wasmBinary,
+            onAbort: reject,
+            onRuntimeInitialized: () => setTimeout(() => resolve(engine)),
+        });
+    });
+    const models = [];
+    // One model, or two with English between them.
+    for (const {pair, from, to, files, precision} of await (await fetch('models')).json()) {
+        const memory = {};
+        for (const kind of files) {
+            const data = await get(`model/${pair}/${kind}`);
+            memory[kind] = new engine.AlignedMemory(data.length, ALIGN[kind]);
+            memory[kind].getByteArrayView().set(data);
+        }
+        const words = new engine.AlignedMemoryList();
+        for (const kind of ['vocab', 'srcvocab', 'trgvocab']) if (memory[kind]) words.push_back(memory[kind]);
+        models.push(new engine.TranslationModel(from, to, OPTIONS.replace('PRECISION', precision),
+            memory.model, memory.lex, words, null));
+    }
+    const service = new engine.BlockingService({cacheSize: 0});
+    const run = texts => {
+        const list = new engine.VectorString();
+        const options = new engine.VectorResponseOptions();
+        try {
+            for (const text of texts) {
+                list.push_back(text);
+                options.push_back({qualityScores: false, alignment: true, html: true});
+            }
+            const found = models.length === 1
+                ? service.translate(models[0], list, options)
+                : service.translateViaPivoting(models[0], models[1], list, options);
+            const out = texts.map((_, i) => found.get(i).getTranslatedText());
+            found.delete();
+            return out;
+        } finally {
+            list.delete();
+            options.delete();
+        }
+    };
+    translate = items => JSON.stringify(run(items.map(item => item[1])).map((text, i) => [items[i][0], text]));
+    state = 'ready';
+})().catch(error => { state = 'failed ' + error; });
+</script>

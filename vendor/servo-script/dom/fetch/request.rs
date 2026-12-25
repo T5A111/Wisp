@@ -8,7 +8,7 @@ use std::str::FromStr;
 use bytes::Bytes;
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
-use http::Method as HttpMethod;
+use http::{HeaderMap, Method as HttpMethod};
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::method::InvalidMethod;
 use js::context::JSContext;
@@ -20,11 +20,14 @@ use net_traits::request::{
     Request as NetTraitsRequest, RequestBuilder, RequestMode as NetTraitsRequestMode,
     TraversableForUserPrompts,
 };
+use net_traits::service_worker::WorkerRequest;
 use net_traits::{FetchMetadata, NetworkError, ReferrerPolicy as MsgReferrerPolicy};
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use servo_url::ServoUrl;
+use storage_traits::cache_storage::StoredRequest;
+use url::Position;
 
 use crate::conversions::Convert;
 use crate::dom::RootedPromise;
@@ -38,6 +41,7 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{ByteString, DOMString, USVString};
+use crate::dom::fetch::response::{from_stored_headers, to_stored_headers};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::headers::{Guard, Headers};
 use crate::dom::stream::readablestream::ReadableStream;
@@ -105,6 +109,72 @@ impl Request {
         let request = Request::new(cx, global, proto, net_request.current_url(), state);
         *request.request.borrow_mut() = net_request;
         request
+    }
+
+    /// The parts for a cache.
+    pub(crate) fn to_stored(&self, cx: &mut JSContext) -> StoredRequest {
+        let headers = self.Headers(cx).get_headers_list();
+        let request = self.request.borrow();
+        StoredRequest {
+            method: request.method.as_str().to_owned(),
+            url: request
+                .url_list
+                .first()
+                .map(|url| url[..Position::AfterQuery].to_owned())
+                .unwrap_or_default(),
+            headers: to_stored_headers(&headers),
+        }
+    }
+
+    /// Creates a request that script did not make.
+    fn from_parts(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        mut net_request: NetTraitsRequest,
+        headers: HeaderMap,
+    ) -> DomRoot<Request> {
+        net_request.headers = headers.clone();
+        let request = Request::from_net_request(cx, global, None, net_request, None);
+        let list = request.Headers(cx);
+        list.set_headers(headers);
+        list.set_guard(Guard::Immutable);
+        let signal = AbortSignal::create_dependent_abort_signal(cx, vec![], global);
+        request.signal.set(Some(&signal));
+        request
+    }
+
+    /// Creates a request from an entry of a cache.
+    pub(crate) fn from_stored(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        stored: &StoredRequest,
+    ) -> Option<DomRoot<Request>> {
+        let url = ServoUrl::parse(&stored.url).ok()?;
+        let mut request = net_request_from_global(global, url);
+        request.method = HttpMethod::from_str(&stored.method).ok()?;
+        let headers = from_stored_headers(&stored.headers);
+        Some(Self::from_parts(cx, global, request, headers))
+    }
+
+    /// Creates the request of a page for its service worker.
+    pub(crate) fn from_worker_request(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        page: WorkerRequest,
+    ) -> DomRoot<Request> {
+        let mut request = net_request_from_global(global, page.url);
+        request.method = page.method;
+        request.mode = page.mode;
+        request.credentials_mode = page.credentials_mode;
+        request.cache_mode = page.cache_mode;
+        request.redirect_mode = page.redirect_mode;
+        request.destination = page.destination;
+        request.referrer = page.referrer;
+        request.referrer_policy = page.referrer_policy;
+        request.integrity_metadata = page.integrity;
+        request.reload_navigation = page.reload_navigation;
+        request.history_navigation = page.history_navigation;
+        Self::from_parts(cx, global, request, page.headers)
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-request>

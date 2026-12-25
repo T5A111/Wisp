@@ -96,6 +96,10 @@ impl IDBDatabase {
         self.global().storage_threads().sender()
     }
 
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
+
     pub fn get_name(&self) -> DOMString {
         self.name.clone().root()
     }
@@ -265,7 +269,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
         // stores named in scope.
         let durability = options.durability;
         let scope = DOMStringList::new(cx, &self.global(), scope);
-        let transaction = IDBTransaction::new(cx, &self.global(), self, mode, durability, &scope);
+        let transaction = IDBTransaction::new(cx, &self.global(), self, mode, durability, &scope)?;
 
         // Step 8. Set transaction’s cleanup event loop to the current event loop.
         transaction.set_cleanup_event_loop();
@@ -353,7 +357,6 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             IDBObjectStoreAbortState {
                 newly_created_during_transaction: true,
                 rollback_indexes_on_abort: vec![],
-                key_generator_current_number: if auto_increment { Some(1_i64) } else { None },
             },
             &transaction,
         );

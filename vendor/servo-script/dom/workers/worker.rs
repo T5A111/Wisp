@@ -364,6 +364,9 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         if let Some(cx) = self.context_for_interrupt.borrow().as_ref() {
             cx.request_interrupt_callback()
         }
+
+        // An idle worker waits for messages and would not look at its closing flag.
+        self.global().wake_terminated_worker(&self.closing);
     }
 
     // https://html.spec.whatwg.org/multipage/#handler-worker-onmessage

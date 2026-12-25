@@ -25,6 +25,7 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use servo_base::generic_channel::GenericCallback;
 
+use crate::clipboard_forms;
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
 use crate::dom::inputevent::HitTestResult;
@@ -88,10 +89,6 @@ impl MouseButtonSelectionAction {
     }
 }
 
-/// What a page has last copied: the plain text, and its other forms with their types.
-type CopiedForms = Option<(String, Vec<(String, String)>)>;
-static COPIED_FORMS: std::sync::Mutex<CopiedForms> = std::sync::Mutex::new(None);
-
 impl Document {
     pub(crate) fn editing_context(&self, no_gc: &NoGC, node: &Node) -> EditingContext {
         if let Ok(editing_context) = EditingContext::try_from(node) {
@@ -148,7 +145,7 @@ impl Document {
                     // Implementations should create alternate text/html and text/plain
                     // clipboard formats when content in a web page is selected.
                     if let Some(selection) = editing_context.selection_content(cx) {
-                        COPIED_FORMS.lock().unwrap().take();
+                        let selection = editing_context.with_html(cx, selection);
                         self.send_to_embedder(EmbedderMsg::SetClipboardText(
                             self.webview_id(),
                             selection,
@@ -174,6 +171,7 @@ impl Document {
                         // Step 3.1.1. Copy the selected contents, if any, to the clipboard.
                         // Implementations should create alternate text/html and text/plain
                         // clipboard formats when content in a web page is selected.
+                        let selection = editing_context.with_html(cx, selection);
                         self.send_to_embedder(EmbedderMsg::SetClipboardText(
                             self.webview_id(),
                             selection,
@@ -308,13 +306,11 @@ impl Document {
                     // Step 7.1.2.1 For each clipboard-part on the OS clipboard:
 
                     // Step 7.1.2.1.1 If clipboard-part contains plain text, then
-                    let forms = COPIED_FORMS.lock().unwrap().clone().filter(|(plain, _)| {
-                        !plain.is_empty() && *plain == text_contents.replace("\r\n", "\n")
-                    });
-                    let data = DOMString::from(text_contents);
+                    let (plain, forms) = clipboard_forms::split(&text_contents);
+                    let data = DOMString::from(plain);
                     let type_ = DOMString::from_static("text/plain");
                     let _ = drag_data_store.add(Kind::Text { data, type_ });
-                    for (kind, text) in forms.into_iter().flat_map(|(_, forms)| forms) {
+                    for (kind, text) in forms {
                         let _ = drag_data_store.add(Kind::Text {
                             data: DOMString::from(text),
                             type_: DOMString::from(kind),
@@ -322,7 +318,7 @@ impl Document {
                     }
 
                     // Step 7.1.2.1.2 TODO If clipboard-part represents file references, then for each file reference
-                    // Step 7.1.2.1.3 TODO If clipboard-part contains HTML- or XHTML-formatted text then
+                    // Step 7.1.2.1.3 (above) If clipboard-part contains HTML- or XHTML-formatted text then
 
                     // Step 7.1.3 Update clipboard-event-data’s files to match clipboard-event-data’s items
                     // Step 7.1.4 Update clipboard-event-data’s types to match clipboard-event-data’s items
@@ -360,8 +356,6 @@ impl Document {
         if drag_data_store.list_len() > 0 {
             // Step 1.1 Clear the clipboard.
             self.send_to_embedder(EmbedderMsg::ClearClipboard(self.webview_id()));
-            // Wisp: the clipboard of the system gets the plain text. The other forms of it are
-            // kept for pages here.
             let forms: Vec<_> = drag_data_store
                 .iter_item_list()
                 .filter(|item| !item.is_file())
@@ -370,30 +364,17 @@ impl Document {
             let is_plain = |kind: &str| kind == "text/plain";
             let plain = forms.iter().find(|(kind, _)| is_plain(kind));
             let plain = plain.map(|(_, text)| text.replace("\r\n", "\n"));
-            let has_plain = plain.is_some();
-            COPIED_FORMS.lock().unwrap().replace((
-                plain.unwrap_or_default(),
-                forms.into_iter().filter(|(kind, _)| !is_plain(kind)).collect(),
-            ));
-            // Step 1.2
-            for item in drag_data_store.iter_item_list() {
-                match item {
-                    Kind::Text { type_, .. } if has_plain && !is_plain(&type_.to_string()) => {},
-                    Kind::Text { data, .. } => {
-                        // Step 1.2.1.1 Ensure encoding is correct per OS and locale conventions
-                        // Step 1.2.1.2 Normalize line endings according to platform conventions
-                        // Step 1.2.1.3
-                        self.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.webview_id(),
-                            data.to_string(),
-                        ));
-                    },
-                    Kind::File { .. } => {
-                        // Step 1.2.2 If data is of a type listed in the mandatory data types list, then
-                        // Step 1.2.2.1 Place part on clipboard with the appropriate OS clipboard format description
-                        // Step 1.2.3 Else this is left to the implementation
-                    },
-                }
+            let others: Vec<_> = forms
+                .iter()
+                .filter(|(kind, _)| !is_plain(kind))
+                .cloned()
+                .collect();
+            // Step 1.2. TODO: files. Wisp: one message with all forms.
+            if plain.is_some() || !others.is_empty() {
+                self.send_to_embedder(EmbedderMsg::SetClipboardText(
+                    self.webview_id(),
+                    clipboard_forms::join(&plain.unwrap_or_default(), &others),
+                ));
             }
         } else {
             // Step 2.1
@@ -572,6 +553,17 @@ impl EditingContext {
                 .text_input()
                 .selection_content(),
             EditingContext::Document(document) => document.copied_text(cx),
+        }
+    }
+
+    /// Wisp: The copied text with its HTML, if it is not of a text control.
+    fn with_html(&self, cx: &mut JSContext, text: String) -> String {
+        match self {
+            EditingContext::TextControl(..) => text,
+            EditingContext::Document(document) => {
+                let html = document.copied_html(cx).map(|html| ("text/html".into(), html));
+                clipboard_forms::join(&text, html.as_slice())
+            },
         }
     }
 

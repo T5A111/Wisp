@@ -13,6 +13,7 @@ use crate::browser::{
     tab_manager::Tabs,
     users::{self, User},
 };
+use crate::engine::dark;
 use egui::{Color32 as Color, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 const SECTIONS: [(Icon, &str); 10] = [
@@ -75,6 +76,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 3] = [
 enum Sub {
     Font(bool),
     Allowed,
+    Scripts,
     Permissions,
     Data,
     User(Page),
@@ -92,6 +94,7 @@ enum Key {
     Sidebar,
     Downloads,
     Icons,
+    Dark,
     Font(bool),
     Everywhere,
     Rules,
@@ -103,6 +106,9 @@ enum Key {
     Isolate,
     IsolateNow,
     Allowed,
+    Scripts,
+    TranslateTo,
+    TranslateData,
     Permissions,
     Data,
     Clear,
@@ -156,14 +162,39 @@ fn button(name: &str) -> Control {
 }
 
 #[cfg(windows)]
+fn translation(tabs: &Tabs, models: u64) -> Vec<Row> {
+    let targets = crate::engine::translate::TARGETS.map(|(_, name)| name);
+    let chosen = tabs.db.option("translate-to").unwrap_or(0) as usize;
+    let mut rows = vec![row(
+        Key::TranslateTo,
+        "將網頁翻譯成",
+        "從 Wisp 選單選擇「翻譯此網頁」。網頁內容只在這台電腦處理",
+        choice(&targets, Some(chosen)),
+    )];
+    if models > 0 {
+        rows.push(row(
+            Key::TranslateData,
+            "翻譯資料",
+            "第一次翻譯某種語言時從 Mozilla 下載",
+            button(&format!("刪除　{} MB", models.div_ceil(1_000_000))),
+        ));
+    }
+    rows
+}
+#[cfg(not(windows))]
+fn translation(_: &Tabs, _: u64) -> Vec<Row> {
+    vec![]
+}
+
+#[cfg(windows)]
 fn isolation(tabs: &Tabs) -> Vec<Row> {
-    let wanted = tabs.db.option("isolate") == Some(1);
+    let wanted = crate::engine::sandbox::wanted(&tabs.db);
     let mut rows = vec![Row {
         enabled: !crate::browser::private::on(),
         ..row(
             Key::Isolate,
-            "在沙箱中執行網頁（實驗）",
-            "惡意網頁較難接觸你的檔案，但會使用較多記憶體",
+            "在沙箱中執行網頁",
+            "惡意網頁較難接觸你的檔案，每頁多用約 6 MB 記憶體",
             Control::Switch(wanted),
         )
     }];
@@ -195,6 +226,9 @@ pub(crate) struct Settings {
     pub users: Vec<User>,
     form: Form,
     pub library: Library,
+    pub scripts: crate::browser::scripts::Scripts,
+    /// How much the models of the translation take.
+    models: u64,
     /// Why the ad rules could not be fetched.
     pub rules: Option<String>,
     #[cfg(windows)]
@@ -345,6 +379,7 @@ impl Settings {
         #[cfg(windows)]
         {
             self.saved = None;
+            self.models = crate::engine::translate::stored();
         }
     }
 
@@ -360,6 +395,12 @@ impl Settings {
         self.address.clear();
         self.address_error = false;
         self.refresh();
+    }
+
+    /// Right at the page about scripts, where one waits for a decision.
+    pub fn show_scripts(&mut self, ctx: &egui::Context) {
+        self.open(1, ctx);
+        self.sub = Some(Sub::Scripts);
     }
 
     fn groups(&self, section: usize, tabs: &Tabs, layout: &Layout, engine: usize) -> Vec<Group> {
@@ -449,6 +490,19 @@ impl Settings {
                         ],
                     ),
                     group(
+                        "擴充",
+                        vec![row(
+                            Key::Scripts,
+                            "使用者腳本",
+                            "從 Greasy Fork 等網站開啟 .user.js 即可安裝",
+                            button(&match self.scripts.list.len() {
+                                0 => "管理".to_owned(),
+                                n => format!("管理　{n}"),
+                            }),
+                        )],
+                    ),
+                    group("翻譯", translation(tabs, self.models)),
+                    group(
                         "下載",
                         vec![
                             row(
@@ -483,6 +537,18 @@ impl Settings {
                             "網站圖示保留原色",
                             "關閉後圖示改為單色",
                             Control::Switch(layout.color_icons),
+                        )],
+                    ),
+                    group(
+                        "網頁",
+                        vec![row(
+                            Key::Dark,
+                            "使用深色主題時的網頁",
+                            "全部深色時，可從 Wisp 選單讓個別網站維持原色",
+                            choice(
+                                &["維持淺色", "由網站決定", "全部深色"],
+                                Some(dark::mode(&tabs.db) as usize),
+                            ),
                         )],
                     ),
                     group(
@@ -821,6 +887,7 @@ impl Settings {
         }
         match key {
             Key::Engine => return Some(Action::Engine(value)),
+            Key::Dark => return Some(Action::DarkPages(value as u64)),
             Key::Spotlight => layout.spotlight = !layout.spotlight,
             Key::Position => {
                 return (layout.horizontal != (value == 1)).then_some(Action::Switch);
@@ -838,6 +905,12 @@ impl Settings {
             }
             Key::Block => return Some(Action::Filter),
             Key::Allowed => self.sub = Some(Sub::Allowed),
+            Key::Scripts => self.sub = Some(Sub::Scripts),
+            Key::TranslateTo => return Some(Action::TranslateTo(value as u64)),
+            #[cfg(windows)]
+            Key::TranslateData => return Some(Action::ClearTranslate),
+            #[cfg(not(windows))]
+            Key::TranslateData => {}
             Key::Permissions => self.sub = Some(Sub::Permissions),
             Key::Data => {
                 self.sub = Some(Sub::Data);
@@ -1158,6 +1231,7 @@ impl Settings {
             Sub::Font(false) => "一般文字的字型",
             Sub::Font(true) => "等寬文字的字型",
             Sub::Allowed => "允許清單",
+            Sub::Scripts => "使用者腳本",
             Sub::Permissions => "網站權限",
             Sub::Data => "網站資料",
             Sub::User(Page::Edit(None)) => "新增使用者",
@@ -1200,6 +1274,7 @@ impl Settings {
             Sub::User(Page::Sync) => self.form.sync(ui, pal, &self.sync),
             Sub::User(page) => self.form.show(ui, pal, page, &self.users),
             Sub::Permissions => tools::permissions(ui, tabs),
+            Sub::Scripts => tools::scripts(ui, pal, &self.scripts),
             Sub::Allowed => {
                 let sites = tabs.filter.sites();
                 ui.label("這些網站不會攔截廣告。在網站上打開 Wisp 選單即可加入。");

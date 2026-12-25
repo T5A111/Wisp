@@ -44,6 +44,7 @@ use net_traits::request::{
     InsecureRequestsPolicy, Origin as RequestOrigin, Referrer, RequestBuilder, RequestClient,
     UpgradeInsecureNavigations,
 };
+use net_traits::service_worker::{WorkerEntry, WorkerRegistration};
 use net_traits::{CoreResourceMsg, CoreResourceThread, ReferrerPolicy, ResourceThreads};
 use profile_traits::{
     generic_callback as profile_generic_callback, generic_channel as profile_generic_channel,
@@ -358,7 +359,24 @@ impl GlobalScope {
         {
             cookie_store.clean_up();
         }
+        if let Some(window) = self.downcast::<Window>() &&
+            let Some(navigator) = window.existing_navigator()
+        {
+            navigator.clean_up();
+        }
+        if let Some(worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+            worker.clean_up();
+        }
         self.with_module_map(|module_map| std::mem::take(&mut *module_map.borrow_mut()));
+
+        // Every way a worker ends comes here, also `terminate()` of its owner. From
+        // <https://w3c.github.io/IndexedDB/#database-connection>: if the execution context where
+        // the connection was created is destroyed, the connection is closed.
+        if self.is::<WorkerGlobalScope>() &&
+            let Some(factory) = self.indexeddb_factory()
+        {
+            factory.abort_pending_upgrades_and_close_databases();
+        }
 
         // Dedicated and shared workers have their own font context (service workers share one),
         // so free the WebRender font resources it created.
@@ -548,117 +566,114 @@ impl GlobalScope {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-registration-object>
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn get_serviceworker_registration(
+    pub(crate) fn service_worker_registration(
         &self,
         cx: &mut JSContext,
-        script_url: &ServoUrl,
-        scope: &ServoUrl,
-        registration_id: ServiceWorkerRegistrationId,
-        installing_worker: Option<ServiceWorkerId>,
-        _waiting_worker: Option<ServiceWorkerId>,
-        _active_worker: Option<ServiceWorkerId>,
+        state: &WorkerRegistration,
     ) -> DomRoot<ServiceWorkerRegistration> {
-        // Step 1
-        {
-            let registrations = self.registration_map.borrow_mut();
+        let known = self
+            .registration_map
+            .borrow()
+            .get(&state.id)
+            .map(|registration| DomRoot::from_ref(&**registration));
+        let registration = known.unwrap_or_else(|| {
+            let registration =
+                ServiceWorkerRegistration::new(cx, self, state.scope.clone(), state.id);
+            self.registration_map
+                .borrow_mut()
+                .insert(state.id, Dom::from_ref(&*registration));
+            registration
+        });
+        let mut object = |worker: &Option<WorkerEntry>| {
+            worker
+                .as_ref()
+                .map(|worker| self.service_worker(cx, worker))
+        };
+        let installing = object(&state.installing);
+        let waiting = object(&state.waiting);
+        let active = object(&state.active);
+        registration.set_workers(installing.as_deref(), waiting.as_deref(), active.as_deref());
+        registration
+    }
 
-            if let Some(registration) = registrations.get(&registration_id) {
-                // Step 3
-                return DomRoot::from_ref(&**registration);
+    /// <https://w3c.github.io/ServiceWorker/#update-registration-state> and
+    /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
+    pub(crate) fn change_service_workers(
+        &self,
+        cx: &mut JSContext,
+        registration: &WorkerRegistration,
+        states: &[(ServiceWorkerId, ServiceWorkerState)],
+    ) {
+        if self
+            .registration_map
+            .borrow()
+            .contains_key(&registration.id)
+        {
+            let object = self.service_worker_registration(cx, registration);
+            // Only a new worker comes with this state.
+            let is_new = registration.installing.as_ref().is_some_and(|installing| {
+                states.contains(&(installing.id, ServiceWorkerState::Installing))
+            });
+            if is_new {
+                object
+                    .upcast::<EventTarget>()
+                    .fire_event(cx, stylo_atoms::Atom::from("updatefound"));
             }
         }
-
-        // Step 2.1 -> 2.5
-        let new_registration =
-            ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
-
-        // Step 2.6
-        if let Some(worker_id) = installing_worker {
-            let worker = self.get_serviceworker(cx, script_url, scope, worker_id);
-            new_registration.set_installing(&worker);
+        for (id, state) in states {
+            let worker = self
+                .worker_map
+                .borrow()
+                .get(id)
+                .map(|worker| DomRoot::from_ref(&**worker));
+            if let Some(worker) = worker &&
+                worker.set_state(*state)
+            {
+                worker
+                    .upcast::<EventTarget>()
+                    .fire_event(cx, atom!("statechange"));
+            }
         }
-
-        // TODO: 2.7 (waiting worker)
-
-        // TODO: 2.8 (active worker)
-
-        // Step 2.9
-        self.registration_map
-            .borrow_mut()
-            .insert(registration_id, Dom::from_ref(&*new_registration));
-
-        // Step 3
-        new_registration
-    }
-
-    fn send_service_worker_state_update_done(&self, worker_id: ServiceWorkerId) {
-        let res = self.script_to_constellation_chan().send(
-            ScriptToConstellationMessage::ServiceWorkerStateUpdateDone(
-                worker_id,
-                self.pipeline_id(),
-            ),
-        );
-        if res.is_err() {
-            error!("Sending ServiceWorkerStateUpdateDone failed");
-        }
-    }
-
-    /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
-    pub(crate) fn update_service_worker_state(
-        &self,
-        cx: &mut js::context::JSContext,
-        state: ServiceWorkerState,
-        worker_id: ServiceWorkerId,
-    ) {
-        // Step 4.1: Let objectMap be settingsObject’s service worker object map.
-        let object_map = self.worker_map.borrow();
-
-        // Step 4.3: Let workerObj be objectMap[worker].
-        let Some(worker) = object_map.get(&worker_id) else {
-            // Step 4.2: If objectMap[worker] does not exist, then abort these steps.
-            self.send_service_worker_state_update_done(worker_id);
-            return;
-        };
-
-        // Step 4.4: Set workerObj’s state to state.
-        worker.set_state(state);
-
-        // Step 4.5: Fire an event named statechange at workerObj.
-        worker.upcast().fire_event(cx, atom!("statechange"));
-
-        self.send_service_worker_state_update_done(worker_id);
     }
 
     /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-object>
-    pub(crate) fn get_serviceworker(
+    pub(crate) fn service_worker(
         &self,
         cx: &mut JSContext,
-        script_url: &ServoUrl,
-        scope: &ServoUrl,
-        worker_id: ServiceWorkerId,
+        entry: &WorkerEntry,
     ) -> DomRoot<ServiceWorker> {
-        // Step 1
-        {
-            let workers = self.worker_map.borrow_mut();
+        let known = self
+            .worker_map
+            .borrow()
+            .get(&entry.id)
+            .map(|worker| DomRoot::from_ref(&**worker));
+        known.unwrap_or_else(|| {
+            let worker =
+                ServiceWorker::new(cx, self, entry.script_url.clone(), entry.id, entry.state);
+            self.worker_map
+                .borrow_mut()
+                .insert(entry.id, Dom::from_ref(&*worker));
+            worker
+        })
+    }
 
-            if let Some(worker) = workers.get(&worker_id) {
-                // Step 3
-                return DomRoot::from_ref(&**worker);
-            }
-        }
-
-        // Step 2.1
-        // TODO: step 2.2, worker state.
-        let new_worker = ServiceWorker::new(cx, self, script_url.clone(), scope.clone(), worker_id);
-
-        // Step 2.3
-        self.worker_map
-            .borrow_mut()
-            .insert(worker_id, Dom::from_ref(&*new_worker));
-
-        // Step 3
-        new_worker
+    /// The object of a worker that sent a message.
+    pub(crate) fn service_worker_with_id(
+        &self,
+        cx: &mut JSContext,
+        id: ServiceWorkerId,
+        script_url: &ServoUrl,
+    ) -> DomRoot<ServiceWorker> {
+        self.service_worker(
+            cx,
+            &WorkerEntry {
+                id,
+                key: String::new(),
+                script_url: script_url.clone(),
+                state: ServiceWorkerState::Activated,
+                handles_fetch: false,
+            },
+        )
     }
 
     /// Complete the transfer of a message-port.
@@ -2056,18 +2071,32 @@ impl GlobalScope {
         control_sender: Sender<DedicatedWorkerControlMsg>,
         context: ThreadSafeJSContext,
     ) {
-        self.list_auto_close_worker
-            .borrow_mut()
-            .push(AutoCloseWorker {
-                closing,
-                animation_frame_provider_supported,
-                join_handle: Some(join_handle),
-                control_sender,
-                context,
-                shared_worker_control: self
-                    .downcast::<WorkerGlobalScope>()
-                    .and_then(WorkerGlobalScope::shared_worker_control),
-            });
+        let mut workers = self.list_auto_close_worker.borrow_mut();
+        workers.retain(|worker| {
+            !worker
+                .join_handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_finished())
+        });
+        workers.push(AutoCloseWorker {
+            closing,
+            animation_frame_provider_supported,
+            join_handle: Some(join_handle),
+            control_sender,
+            context,
+            shared_worker_control: self
+                .downcast::<WorkerGlobalScope>()
+                .and_then(WorkerGlobalScope::shared_worker_control),
+        });
+    }
+
+    /// Lets a worker that `terminate()` was called for end its thread and free its memory.
+    pub(crate) fn wake_terminated_worker(&self, closing: &Arc<AtomicBool>) {
+        for worker in &*self.list_auto_close_worker.borrow() {
+            if Arc::ptr_eq(&worker.closing, closing) {
+                let _ = worker.control_sender.send(DedicatedWorkerControlMsg::Exit);
+            }
+        }
     }
 
     pub(crate) fn disable_owned_worker_animation_frame_providers(&self) {

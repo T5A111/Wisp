@@ -44,6 +44,7 @@ mod realms;
 mod routed_promise;
 mod runtime;
 mod scripting;
+pub mod clipboard_forms;
 mod sharedworker_host;
 mod sharedworker_manager;
 pub mod test;

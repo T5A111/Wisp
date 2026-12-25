@@ -1217,7 +1217,8 @@ impl Document {
 
         // Set the document's activity level, reflow if necessary, and suspend or resume timers.
         self.activity.set(activity);
-        let media = ServoMedia::get();
+        // Wisp: A page without media does not wait for GStreamer.
+        let media = ServoMedia::started();
         let pipeline_id = self.window().pipeline_id();
         let client_context_id =
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
@@ -1226,7 +1227,9 @@ impl Document {
             if !self.window_detached() {
                 self.window().suspend(cx);
             }
-            media.suspend(&client_context_id);
+            if let Some(media) = &media {
+                media.suspend(&client_context_id);
+            }
             return;
         }
 
@@ -1238,7 +1241,9 @@ impl Document {
         self.notify_embedder_favicon();
         self.dirty_all_nodes(cx.no_gc());
         self.window().resume(cx);
-        media.resume(&client_context_id);
+        if let Some(media) = &media {
+            media.resume(&client_context_id);
+        }
 
         if self.ready_state.get() != DocumentReadyState::Complete {
             return;
@@ -2965,7 +2970,9 @@ impl Document {
                 update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_end);
                 // Step 6.4. Enable the client message queue of the ServiceWorkerContainer object
                 // whose associated service worker client is the Document object's relevant settings object.
-                // TODO
+                if let Some(navigator) = document.window().existing_navigator() {
+                    navigator.start_service_worker_messages();
+                }
 
                 // Step 6.5. Invoke WebDriver BiDi DOM content loaded with the Document's browsing context,
                 // and a new WebDriver BiDi navigation status whose id is the Document object's during-loading

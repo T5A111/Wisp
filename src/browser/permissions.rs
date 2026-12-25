@@ -113,21 +113,16 @@ impl Permissions {
             }
         }
     }
-    /// Servo asks again in every document, and pages expect to find an earlier
-    /// permission without asking. Requests from this script are answered at once.
-    pub fn script(&self) -> Option<String> {
+    /// The sites that may show notifications. Servo asks again in every document, and pages
+    /// expect to find an earlier permission without asking, so the engine gets this list.
+    pub fn notifying(&self) -> Option<String> {
         let sites: Vec<String> = self
             .list()
             .into_iter()
             .filter(|(_, feature, allow)| *feature == Feature::Notifications && *allow)
-            .map(|(origin, ..)| format!("'{}'", origin.replace(['\'', '\\'], "")))
+            .map(|(origin, ..)| origin)
             .collect();
-        (!sites.is_empty()).then(|| {
-            format!(
-                "(()=>{{if(window.top===window&&typeof Notification==='function'&&Notification.permission==='default'&&[{}].includes(location.origin))Notification.requestPermission()}})()",
-                sites.join(",")
-            )
-        })
+        (!sites.is_empty()).then(|| sites.join(" "))
     }
 }
 
@@ -151,7 +146,7 @@ fn decisions_are_kept_per_origin() {
     assert_eq!(site, "https://mail.example.com");
     assert_eq!(page("data:text/html,x"), None);
     let saved = Permissions::load(&db);
-    assert!(saved.script().is_none());
+    assert!(saved.notifying().is_none());
     saved.set(&db, &site, Feature::Notifications, Some(true));
     saved.set(&db, "https://other.org", Feature::Location, Some(false));
     let again = Permissions::load(&db);
@@ -161,7 +156,7 @@ fn decisions_are_kept_per_origin() {
         again.get("http://mail.example.com", Feature::Notifications),
         None
     );
-    assert!(again.script().unwrap().contains(&site));
+    assert!(again.notifying().unwrap().contains(&site));
     again.forget(&db, Some("example.com"));
     assert_eq!(Permissions::load(&db).list().len(), 1);
     again.forget(&db, None);

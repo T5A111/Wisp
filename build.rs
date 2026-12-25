@@ -47,6 +47,22 @@ fn main() {
         resources(&manifest.with_file_name("app.svg"), "Wisp");
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+        // Loaded with the first video or sound. GIO reads the registry entries of all
+        // installed programs as soon as it is loaded, two seconds of CPU in every process.
+        println!("cargo:rustc-link-lib=delayimp");
+        for lib in [
+            "gstplay-1.0-0",
+            "gstapp-1.0-0",
+            "gstaudio-1.0-0",
+            "gstvideo-1.0-0",
+            "gstbase-1.0-0",
+            "gstreamer-1.0-0",
+            "gio-2.0-0",
+            "gobject-2.0-0",
+            "glib-2.0-0",
+        ] {
+            println!("cargo:rustc-link-arg=/DELAYLOAD:{lib}.dll");
+        }
     }
     let sources = [
         ("Layout", "assets/line/layout.svg"),
@@ -81,6 +97,7 @@ fn main() {
         ("Keyboard", "assets/line/keyboard.svg"),
         ("Info", "assets/line/info.svg"),
         ("Palette", "assets/line/palette.svg"),
+        ("Translate", "assets/line/translate.svg"),
         ("Play", "assets/line/play.svg"),
         ("Down", "assets/line/down.svg"),
         ("Sound", "assets/line/sound.svg"),

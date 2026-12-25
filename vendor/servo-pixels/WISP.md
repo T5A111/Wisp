@@ -18,3 +18,5 @@ upstream can decode the static fixture and preserve fallback selection.
 
 `ImageMetadata::only_ratio` marks an SVG file that has a `viewBox` and no size. vendor/servo-net sets it and
 vendor/servo-layout reads it.
+
+dark.rs: the colors of pages without a dark design, see ../../src/engine/dark.rs. ../servo-layout calls it while it draws.

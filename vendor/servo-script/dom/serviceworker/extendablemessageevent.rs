@@ -23,7 +23,6 @@ use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::client::Client;
 use crate::dom::event::Event;
-use crate::dom::eventtarget::EventTarget;
 use crate::dom::extendableevent::ExtendableEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageport::MessagePort;
@@ -172,31 +171,33 @@ impl ExtendableMessageEvent {
 
     pub(crate) fn dispatch_jsval(
         cx: &mut JSContext,
-        target: &EventTarget,
-        scope: &GlobalScope,
+        worker: &ServiceWorkerGlobalScope,
         message: HandleValue,
         source: Option<&ClientOrServiceWorkerOrMessagePort>,
         ports: Vec<DomRoot<MessagePort>>,
     ) {
+        let origin = worker.upcast::<GlobalScope>().origin();
         let Extendablemessageevent = ExtendableMessageEvent::new(
             cx,
-            scope,
+            worker.upcast(),
             atom!("message"),
             false,
             false,
             message,
-            DOMString::new(),
+            DOMString::from(origin.immutable().ascii_serialization().into_owned()),
             DOMString::new(),
             source,
             ports,
         );
-        Extendablemessageevent.upcast::<Event>().fire(cx, target);
+        Extendablemessageevent
+            .upcast::<ExtendableEvent>()
+            .run_as_other(cx, worker);
     }
 
-    pub(crate) fn dispatch_error(cx: &mut JSContext, target: &EventTarget, scope: &GlobalScope) {
+    pub(crate) fn dispatch_error(cx: &mut JSContext, worker: &ServiceWorkerGlobalScope) {
         let ExtendableMsgEvent = ExtendableMessageEvent::new(
             cx,
-            scope,
+            worker.upcast(),
             atom!("messageerror"),
             false,
             false,
@@ -206,7 +207,9 @@ impl ExtendableMessageEvent {
             None,
             Vec::new(),
         );
-        ExtendableMsgEvent.upcast::<Event>().fire(cx, target);
+        ExtendableMsgEvent
+            .upcast::<ExtendableEvent>()
+            .run_as_other(cx, worker);
     }
 }
 

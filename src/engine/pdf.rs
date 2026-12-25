@@ -209,7 +209,7 @@ fn same(a: &Url, b: &Url) -> bool {
     a[..url::Position::AfterQuery] == b[..url::Position::AfterQuery]
 }
 
-fn secret() -> Option<String> {
+pub(super) fn secret() -> Option<String> {
     let mut bytes = [0; 16];
     let random = rustls::crypto::aws_lc_rs::default_provider().secure_random;
     random.fill(&mut bytes).ok()?;
@@ -537,7 +537,7 @@ impl Doc {
     }
 }
 
-fn reply(
+pub(super) fn reply(
     url: servo_url::ServoUrl,
     timing: ResourceFetchTiming,
     status: u16,

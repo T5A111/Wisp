@@ -34,6 +34,12 @@ pub enum Event {
     Updated,
     /// A report was kept in this folder, or why not.
     Reported(Result<std::path::PathBuf, String>),
+    /// The user opened a script to install, and what was fetched.
+    ScriptFound(url::Url),
+    ScriptFetched(Result<Box<crate::browser::scripts::Offer>, String>),
+    /// Something about the translation of pages.
+    #[cfg(windows)]
+    Translate(super::translate::Step),
     /// The ad rules were fetched, or why not.
     Rules(Result<(), String>),
     /// This version has run for a while.
@@ -218,6 +224,18 @@ impl WebViewDelegate for Delegate {
             {
                 load.intercept(libservo::WebResourceResponse::new(url))
                     .cancel();
+                return;
+            }
+        }
+        if request.is_for_main_frame
+            && request.method.as_str() == "GET"
+            && crate::browser::scripts::is_script(request.url.as_url())
+        {
+            let url = request.url.as_url().clone();
+            let found = Event::ScriptFound(url.clone());
+            if self.waker.proxy.send_event(found).is_ok() {
+                let response = libservo::WebResourceResponse::new(url);
+                load.intercept(response).cancel();
                 return;
             }
         }

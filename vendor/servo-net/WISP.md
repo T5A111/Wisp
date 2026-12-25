@@ -97,3 +97,6 @@ page in another process does not know. The host now comes from the warning inste
 
 image_cache.rs sets `ImageMetadata::only_ratio` for a root element with a `viewBox` whose `width` and `height` are
 missing, `auto` or percentages.
+
+service_workers.rs: the registrations of service workers, on disk and for each page, and the requests that a worker answers.
+A worker that does not answer for a minute is passed over. Without registrations a request costs one look at an empty list.

@@ -80,6 +80,7 @@ pub struct ServoHost {
     fine_timers: bool,
     mount_token: u64,
     secondary: Option<Secondary>,
+    dark: super::dark::Dark,
     capture_side: bool,
     skip_release: bool,
     film: Option<Film>,
@@ -87,6 +88,9 @@ pub struct ServoHost {
     logins: super::logins::Logins,
     #[cfg(windows)]
     shelf: super::pdf::Shelf,
+    /// Only taken while it works.
+    #[cfg(windows)]
+    translator: Option<super::translate::Translator>,
     #[cfg(windows)]
     print: Option<super::print::Job>,
     #[cfg(windows)]
@@ -152,6 +156,12 @@ pub struct ServoHost {
 /// uses the computer.
 fn in_front(window: &Window) -> bool {
     window.has_focus() || (cfg!(test) && std::env::var_os("WISP_TEST_FOCUS").is_some())
+}
+
+/// See `GRANTED` in the engine (vendor/servo-script/dom/userscripts.rs).
+fn granted(sites: String) -> Rc<libservo::UserScript> {
+    let name = std::path::PathBuf::from("wisp-notifications");
+    Rc::new(libservo::UserScript::new(sites, Some(name)))
 }
 
 impl ServoHost {
@@ -385,7 +395,7 @@ impl ServoHost {
                 })
                 .unwrap_or_else(|| prefs.user_agent.clone()),
             dom_fontface_enabled: true,
-            // Servo also gates the secure-context CacheStorage API on this pref.
+            dom_indexeddb_enabled: true,
             dom_serviceworker_enabled: true,
             // Reading the clipboard and every feature below ask the user first.
             dom_async_clipboard_enabled: true,
@@ -435,12 +445,21 @@ impl ServoHost {
         // By default the program ends with the first page that fails, for automated tests.
         opts.hard_fail = false;
         #[cfg(windows)]
-        if tabs.db.option("isolate") == Some(1) || std::env::var_os("WISP_SANDBOX").is_some() {
+        if crate::engine::sandbox::wanted(&tabs.db) {
             let proxy = waker.proxy.clone();
-            crate::engine::sandbox::prepare(move |view, on| {
+            let ready = crate::engine::sandbox::prepare(move |view, on| {
                 let _ = proxy.send_event(Event::Sound(view, on));
-            })?;
-            opts.multiprocess = true;
+            });
+            opts.multiprocess = ready.is_ok();
+            // A browser that does not open helps nobody. The settings show it as well.
+            if let Err(error) = ready {
+                eprintln!("Sandbox: {error}");
+                let text = "無法啟用網頁沙箱，這次不使用沙箱".into();
+                chrome.note = Some((Instant::now(), text));
+            }
+        } else {
+            #[cfg(not(test))]
+            crate::engine::sandbox::list_plugins();
         }
         let mut profile_lock = None;
         #[cfg(test)]
@@ -470,24 +489,33 @@ impl ServoHost {
         let _ = servo_constellation::WISP_INTERRUPT_SCRIPT.set(crate::engine::sandbox::interrupt);
         let builder = ServoBuilder::default().opts(opts).preferences(prefs);
         #[cfg(windows)]
+        let desk = super::translate::Desk::default();
+        #[cfg(windows)]
         let builder = {
             let mut protocols = libservo::protocol_handler::ProtocolRegistry::default();
             protocols
                 .register(super::pdf::SCHEME, shelf.clone())
                 .map_err(|error| format!("{error:?}"))?;
+            protocols
+                .register(super::translate::SCHEME, desk.clone())
+                .map_err(|error| format!("{error:?}"))?;
             builder.protocol_registry(protocols)
         };
+        #[cfg(windows)]
+        let translator = Some(super::translate::Translator::new(
+            delegate.waker.proxy.clone(),
+            desk,
+        ));
         let servo = builder.event_loop_waker(Box::new(waker)).build();
         servo.set_delegate(delegate.clone());
         let site_content = Rc::new(libservo::UserContentManager::new(&servo));
-        let grants = tabs.permissions.script().map(|js| Rc::new(js.into()));
+        let grants = tabs.permissions.notifying().map(granted);
         if let Some(script) = &grants {
             site_content.add_script(Rc::clone(script));
         }
         site_content.add_script(Rc::new(include_str!("notifications.js").into()));
         #[cfg(windows)]
         site_content.add_script(Rc::new(include_str!("print_page.js").into()));
-        site_content.add_script(Rc::new(include_str!("cache_read.js").into()));
         site_content.add_script(Rc::new(include_str!("tab_guard.js").into()));
         site_content.add_script(Rc::new(include_str!("files.js").into()));
         site_content.add_script(Rc::new(include_str!("select_focus.js").into()));
@@ -567,6 +595,8 @@ impl ServoHost {
                 .into(),
             ));
         }
+        chrome.settings.scripts.load(&tabs.db);
+        chrome.settings.scripts.mount(&site_content);
         let native = tabs.drm.get() && super::router::eligible(&url);
         let view = WebViewBuilder::new(&servo, content.clone())
             .user_content_manager(site_content.clone())
@@ -593,6 +623,7 @@ impl ServoHost {
         view.set_focused(!native && !chrome.modal() && in_front(&window));
         servo.spin_event_loop();
         window.request_redraw();
+        let dark = super::dark::Dark::new(&tabs.db);
         let mut host = Self {
             native: None,
             resting: Vec::new(),
@@ -603,6 +634,7 @@ impl ServoHost {
             #[cfg(test)]
             direct_copy: std::env::var("WISP_TEST_9E").as_deref() == Ok("direct"),
             secondary: None,
+            dark,
             capture_side: false,
             skip_release: false,
             film: None,
@@ -610,6 +642,8 @@ impl ServoHost {
             logins: Default::default(),
             #[cfg(windows)]
             shelf,
+            #[cfg(windows)]
+            translator,
             #[cfg(windows)]
             print: None,
             #[cfg(windows)]
@@ -829,6 +863,10 @@ impl ServoHost {
         };
         #[cfg(not(windows))]
         let login_due: Option<Instant> = None;
+        #[cfg(windows)]
+        let translate_due = self.translate();
+        #[cfg(not(windows))]
+        let translate_due: Option<Instant> = None;
         let rest_due = self.keep_resting();
         let pages = self.tabs.items.iter().filter(|t| t.live().is_some());
         let sound = self.tabs.items.iter().any(|t| t.audible);
@@ -836,6 +874,7 @@ impl ServoHost {
         let copy_due = copy_due
             .into_iter()
             .chain(login_due)
+            .chain(translate_due)
             .chain(rest_due)
             .chain(heap_due)
             .min();
@@ -1481,6 +1520,41 @@ impl ServoHost {
                 crate::browser::install::proven();
                 return false;
             }
+            Event::ScriptFound(url) => {
+                let proxy = self.delegate.waker.proxy.clone();
+                self.tabs.runtime.spawn(async move {
+                    let offer = crate::browser::scripts::fetch(url).await.map(Box::new);
+                    let _ = proxy.send_event(Event::ScriptFetched(offer));
+                });
+                return false;
+            }
+            Event::ScriptFetched(result) => {
+                match result {
+                    // Nothing covers the one the user looks at.
+                    Ok(_) if self.chrome.settings.scripts.offer.is_some() => return false,
+                    Ok(offer) => {
+                        self.chrome.settings.scripts.offer = Some(*offer);
+                        self.open_settings();
+                        let ctx = self.chrome.gui.egui_ctx.clone();
+                        self.chrome.settings.show_scripts(&ctx);
+                    }
+                    Err(error) => {
+                        let text = format!("無法讀取腳本：{error}");
+                        self.chrome.note = Some((Instant::now(), text));
+                    }
+                }
+                self.window.request_redraw();
+            }
+            #[cfg(windows)]
+            Event::Translate(step) => {
+                let translator = self.translator.as_mut();
+                let note = translator.and_then(|t| t.step(step, &self.tabs.runtime));
+                let Some(note) = note else {
+                    return false;
+                };
+                self.chrome.note = Some((Instant::now(), note));
+                self.window.request_redraw();
+            }
             Event::Reported(result) => {
                 let text = match result {
                     Ok(_) => "已儲存。可在「設定 → 關於」開啟回報資料夾".into(),
@@ -1547,8 +1621,8 @@ impl ServoHost {
         if let Some(script) = self.grants.take() {
             self.site_content.remove_script(script);
         }
-        if let Some(js) = self.tabs.permissions.script() {
-            let script = Rc::new(js.into());
+        if let Some(sites) = self.tabs.permissions.notifying() {
+            let script = granted(sites);
             self.site_content.add_script(Rc::clone(&script));
             self.grants = Some(script);
         }
@@ -1894,7 +1968,7 @@ impl ServoHost {
                     .then_some(winit::window::Fullscreen::Borderless(None)),
             ),
             Action::Isolate => {
-                let on = self.tabs.db.option("isolate") == Some(1);
+                let on = crate::engine::sandbox::wanted(&self.tabs.db);
                 self.tabs.db.set_option("isolate", u64::from(!on));
             }
             Action::Drm => {
@@ -1918,6 +1992,44 @@ impl ServoHost {
                 self.tabs.filter.enabled.set(enabled);
                 self.tabs.db.set_option("block", u64::from(enabled));
             }
+            Action::Scripts(command) => {
+                let scripts = &mut self.chrome.settings.scripts;
+                if scripts.act(command, &self.tabs.db) {
+                    scripts.mount(&self.site_content);
+                }
+            }
+            #[cfg(windows)]
+            Action::Translate => {
+                let to = usize::try_from(self.tabs.db.option("translate-to").unwrap_or(0));
+                let targets = super::translate::TARGETS;
+                let to = to
+                    .ok()
+                    .and_then(|i| targets.get(i))
+                    .unwrap_or(&targets[0])
+                    .0;
+                if let Some(translator) = &mut self.translator {
+                    translator.toggle(&self.view, to);
+                }
+            }
+            Action::TranslateTo(i) => self.tabs.db.set_option("translate-to", i),
+            #[cfg(windows)]
+            Action::ClearTranslate => {
+                let cleared = self
+                    .translator
+                    .as_mut()
+                    .map(super::translate::Translator::clear);
+                let text = match cleared {
+                    Some(Err(error)) => format!("無法刪除：{error}"),
+                    _ => "已刪除翻譯資料".into(),
+                };
+                self.chrome.note = Some((Instant::now(), text));
+                self.chrome.settings.refresh();
+            }
+            Action::DarkPages(mode) => {
+                super::dark::set_mode(&self.tabs.db, mode);
+                self.dark.load(&self.tabs.db);
+            }
+            Action::LightSite(host) => self.dark.toggle_site(&self.tabs.db, &host),
             Action::AllowAds(host) => {
                 self.tabs.filter.toggle_site(&host);
                 self.tabs
@@ -2378,6 +2490,44 @@ impl ServoHost {
         action.is_some_and(|a| self.action(a))
     }
 
+    /// Tell the pages which theme they have.
+    fn tell_theme(&mut self) {
+        let dark = self.chrome.layout.dark(&self.window);
+        if let Some(all) = self.dark.switched(dark) {
+            crate::engine::sandbox::set_dark(all);
+            let [r, g, b] = if all { pixels::dark::CANVAS } else { [1.; 3] };
+            let color = [r, g, b, 1.].map(f64::from);
+            self.servo.set_preference(
+                "shell_background_color_rgba",
+                libservo::PrefValue::from(color),
+            );
+        }
+        let printed = self
+            .print
+            .as_ref()
+            .and_then(|job| job.view())
+            .map(WebView::id);
+        for tab in &self.tabs.items {
+            if let Some(view) = tab.live() {
+                // Paper is white.
+                let dark = dark && printed != Some(view.id());
+                self.dark.tell(view, &tab.url, dark);
+            }
+        }
+        if let Some(side) = &self.secondary {
+            let url = side.view.url();
+            let blank = || Url::parse("about:blank").unwrap();
+            self.dark.tell(&side.view, &url.unwrap_or_else(blank), dark);
+        }
+        let ids: Vec<_> = self
+            .tabs
+            .items
+            .iter()
+            .filter_map(|t| Some(t.live()?.id()))
+            .collect();
+        self.dark.keep(|id| ids.contains(&id));
+    }
+
     fn draw(&mut self) -> bool {
         if self.suspended {
             return false;
@@ -2388,6 +2538,7 @@ impl ServoHost {
         if !self.shelf.is_empty() {
             self.shelf.keep(|id| self.page(id).is_some());
         }
+        self.tell_theme();
         let close = self.compose();
         self.window.pre_present_notify();
         self.context.present();
@@ -2498,6 +2649,27 @@ impl ServoHost {
         }
     }
     /// An open page, in a tab or in the other pane.
+    /// Go on with the translation of pages.
+    #[cfg(windows)]
+    fn translate(&mut self) -> Option<Instant> {
+        let mut translator = self.translator.take()?;
+        let due = translator.poll(
+            |id| self.page(id),
+            |id| !self.suspended && self.delegate.shows(id),
+            |url| {
+                let size = PhysicalSize::new(16, 16);
+                let content = Rc::new(self.context.offscreen_context(size));
+                let quiet = super::translate::Quiet(self.delegate.waker.proxy.clone());
+                WebViewBuilder::new(&self.servo, content)
+                    .url(url)
+                    .delegate(Rc::new(quiet))
+                    .build()
+            },
+        );
+        self.tabs.translated = translator.translates(self.view.id());
+        self.translator = Some(translator);
+        due
+    }
     fn page(&self, id: libservo::WebViewId) -> Option<&WebView> {
         match self.tabs.find(id) {
             Some(i) => self.tabs.items[i].live(),

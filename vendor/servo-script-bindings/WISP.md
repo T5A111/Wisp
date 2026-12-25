@@ -17,3 +17,6 @@ settings_stack.rs: a panic that waits below the script engine goes on when the o
 webidls/SVGGeometryElement.webidl has `getTotalLength` and `getPointAtLength`.
 
 webidls/CSSScopeRule.webidl is new.
+
+The WebIDL of IndexedDB, Cache, CacheStorage and service workers belongs to ../servo-script. codegen.py: a method that is
+named like a keyword of Rust (`match`) and returns a promise.

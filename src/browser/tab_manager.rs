@@ -137,6 +137,8 @@ pub struct Tabs {
     pub downloads: super::downloads::Downloads,
     pub drm: std::rc::Rc<std::cell::Cell<bool>>,
     pub filter: std::rc::Rc<crate::engine::net_interceptor::Filter>,
+    /// The current page is shown in another language.
+    pub translated: bool,
     pub space: usize,
     pub last: [u64; 3],
     pub collapsed: [std::collections::HashSet<String>; SPACES.len()],
@@ -179,6 +181,7 @@ impl Tabs {
             permissions,
             downloads: Default::default(),
             drm: std::rc::Rc::new(std::cell::Cell::new(db.option("drm").unwrap_or(1) != 0)),
+            translated: false,
             filter: std::rc::Rc::new(crate::engine::net_interceptor::Filter::load(
                 db.option("block").unwrap_or(1) != 0,
                 &db.text_option("allow-ads").unwrap_or_default(),

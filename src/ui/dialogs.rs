@@ -5,6 +5,7 @@ use super::{
     layout::Layout,
 };
 use crate::browser::tab_manager::Tabs;
+use crate::engine::dark;
 use egui::{Align2, Color32 as Color, FontId, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use url::Url;
 fn menu(
@@ -79,6 +80,31 @@ fn menu(
                 Action::AllowAds(host.into()),
             ),
         );
+    }
+    if dark::mode(&tabs.db) == dark::Mode::All
+        && pal.dark
+        && !site.home
+        && matches!(site.url.scheme(), "http" | "https")
+        && let Some(host) = site.url.host_str()
+    {
+        let label = if dark::light_sites(&tabs.db).contains(host) {
+            "此網站也使用深色"
+        } else {
+            "此網站維持原色"
+        };
+        rows.insert(
+            8,
+            (Icon::Palette, label, "", Action::LightSite(host.into())),
+        );
+    }
+    #[cfg(windows)]
+    if !site.home && !site.settings && !site.native() && site.url.scheme() != "about" {
+        let label = if tabs.translated {
+            "顯示原文"
+        } else {
+            "翻譯此網頁"
+        };
+        rows.insert(8, (Icon::Translate, label, "", Action::Translate));
     }
     let split = 8;
     // Low windows show every row too.

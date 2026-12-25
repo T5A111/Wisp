@@ -218,6 +218,8 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
+
+    is_iframe: bool,
 }
 
 struct InspectorHighlight {
@@ -272,6 +274,8 @@ impl DisplayListBuilder<'_> {
         frame_focused: bool,
         empty_line_caret: Option<EmptyLineCaret>,
         caret_at_line_end: bool,
+        is_iframe: bool,
+        is_dark: bool,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -321,7 +325,9 @@ impl DisplayListBuilder<'_> {
             empty_line_caret,
             caret_at_line_end,
             glyph_buffer: Vec::new(),
+            is_iframe,
         };
+        DARK.set(is_dark && pixels::dark::on());
 
         // Clear any caret color from previous display list constructions.
         builder.paint_info.caret_property_binding = None;
@@ -358,7 +364,7 @@ impl DisplayListBuilder<'_> {
         };
         let common = self.common_properties(state, caret_rect, style);
 
-        let caret_color = rgba(caret_color);
+        let caret_color = ink(caret_color);
         let property_binding = if prefs::get().editing_caret_blink_time().is_some() {
             // It's okay to always use the same property binding key for this pipeline, as
             // there is currently only a single thing that animates in this way (the caret).
@@ -1302,7 +1308,9 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
 
         // This can happen if the root fragment does not have a `<body>` child (either because it is
         // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
-        if source_style.background_is_transparent() {
+        // Wisp: With dark pages the window behind them is dark, also for a page that stays light.
+        let is_transparent = source_style.background_is_transparent();
+        if is_transparent && (!pixels::dark::on() || self.is_iframe) {
             return;
         }
 
@@ -1320,6 +1328,14 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
 
         let background_color =
             source_style.resolve_color(&source_style.get_background().background_color);
+        if pixels::dark::on() && !self.is_iframe && background_color.alpha < 1.0 {
+            let common = self.common_properties(state, painting_area, &source_style);
+            self.wr()
+                .push_rect(&common, painting_area, rgba(AbsoluteColor::WHITE));
+            if is_transparent {
+                return;
+            }
+        }
         if background_color.alpha > 0.0 {
             let common = self.common_properties(state, painting_area, &source_style);
             let color = rgba(background_color);
@@ -1561,7 +1577,7 @@ impl Fragment {
             glyph_bounds,
             &builder.glyph_buffer,
             fragment.font_key,
-            rgba(glyph_fill_color),
+            ink(glyph_fill_color),
             None,
         );
 
@@ -2949,14 +2965,30 @@ impl<'a> BuilderForBoxFragment<'a> {
     }
 }
 
-fn rgba(color: AbsoluteColor) -> wr::ColorF {
+thread_local! {
+    /// Wisp: Whether the display list being built gets the colors of [`pixels::dark`].
+    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn mapped(color: AbsoluteColor, map: fn([f32; 3]) -> [f32; 3]) -> wr::ColorF {
     let rgba = color.to_color_space(ColorSpace::Srgb);
-    wr::ColorF::new(
-        rgba.components.0.clamp(0.0, 1.0),
-        rgba.components.1.clamp(0.0, 1.0),
-        rgba.components.2.clamp(0.0, 1.0),
-        rgba.alpha.clamp(0.0, 1.0),
-    )
+    let components = [rgba.components.0, rgba.components.1, rgba.components.2];
+    let mut components = components.map(|value| value.clamp(0.0, 1.0));
+    if DARK.get() && rgba.alpha > 0.0 {
+        components = map(components);
+    }
+    let [r, g, b] = components;
+    wr::ColorF::new(r, g, b, rgba.alpha.clamp(0.0, 1.0))
+}
+
+/// The color of an area.
+fn rgba(color: AbsoluteColor) -> wr::ColorF {
+    mapped(color, pixels::dark::surface)
+}
+
+/// The color of text and what belongs to it.
+fn ink(color: AbsoluteColor) -> wr::ColorF {
+    mapped(color, pixels::dark::ink)
 }
 
 /// Clear `glyphs` and fill it with a [`GlyphInstance`] for every glyph in the given
@@ -3505,7 +3537,7 @@ impl TextFragment {
                 &line_rect,
                 wavy_line_thickness,
                 line_orientation,
-                &rgba(color),
+                &ink(color),
                 text_decoration_style.to_webrender(),
             );
 
@@ -3533,7 +3565,7 @@ impl TextFragment {
                     &line_rect,
                     wavy_line_thickness,
                     line_orientation,
-                    &rgba(color),
+                    &ink(color),
                     text_decoration_style.to_webrender(),
                 );
             }

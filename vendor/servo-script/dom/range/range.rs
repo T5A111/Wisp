@@ -428,6 +428,10 @@ impl Range {
                 }
                 continue;
             }
+            // Wisp: Layout knows no comments.
+            if !node.is::<Element>() {
+                continue;
+            }
             let no_gc = cx.no_gc();
             let is_selected = self.contains(no_gc, &node) &&
                 node.GetParentNode()

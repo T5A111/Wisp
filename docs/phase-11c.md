@@ -17,6 +17,8 @@
 
 ## Service Worker 與 CacheStorage
 
+以下是當時的狀態。2026-12-24 起兩者都已支援，見 [日常功能](daily-features.md#離線功能)。
+
 - 註冊必定失敗。Servo 要求啟用 IndexedDB 才能取得儲存金鑰，Wisp 維持關閉，因此沒有背景 worker 需要回收。ready 與 getRegistrations 也不存在。主文件現在隱藏 navigator.serviceWorker，網站可正確改走一般網路。
 - CacheStorage 只保存快取名稱，不保存回應。不同來源互相隔離，重啟後為空。
 - 名稱與來源仍寫入設定檔的 client-storage-v1/reg.sqlite，網站資料清除不涵蓋此檔。列入 Phase 12。

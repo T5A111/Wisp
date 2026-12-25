@@ -296,6 +296,8 @@ impl Layout for LayoutThread {
         }
 
         device.set_color_scheme(theme);
+        // Wisp: Also the pages whose style does not ask for it may be drawn in dark colors.
+        self.need_new_display_list.set(true);
         self.device_has_changed = true;
         true
     }
@@ -1693,6 +1695,8 @@ impl LayoutThread {
             reflow_request.frame_focused,
             unsafe { ServoLayoutNode::new(&reflow_request.document) }.empty_line_caret(),
             unsafe { ServoLayoutNode::new(&reflow_request.document) }.caret_at_line_end(),
+            self.is_iframe,
+            self.device().color_scheme() == PrefersColorScheme::Dark,
         );
 
         if self.track_rasters {

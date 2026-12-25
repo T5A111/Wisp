@@ -113,7 +113,7 @@ use embedder_traits::resources::{self, Resource};
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
     AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderProxy, FocusSequenceNumber,
-    GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
+    GenericEmbedderProxy, ScriptToEmbedderChan, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
     NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
@@ -129,7 +129,8 @@ use media::WindowGLContext;
 use net::image_cache::ImageCacheFactoryImpl;
 use net_traits::pub_domains::registered_domain_name;
 use net_traits::request::UpgradeInsecureNavigations;
-use net_traits::{self, AsyncRuntime, FetchThread, ResourceThreads};
+use net_traits::service_worker::{WorkerCall, WorkerRegistryMsg};
+use net_traits::{self, AsyncRuntime, CoreResourceMsg, FetchThread, ResourceThreads};
 use paint_api::{
     PaintMessage, PaintProxy, PinchZoomInfos, PipelineExitSource, SendableFrameTree,
     WebRenderExternalImageIdManager,
@@ -147,13 +148,12 @@ use script_traits::{
 use servo_background_hang_monitor::HangMonitorRegister;
 use servo_base::generic_channel;
 use servo_base::generic_channel::{
-    GenericCallback, GenericSend, GenericSender, RoutedReceiver, SendError,
+    GenericCallback, GenericSend, GenericSender, RoutedReceiver, SendError, SendResult,
 };
 use servo_base::id::{
     BrowsingContextId, CONSTELLATION_PIPELINE_NAMESPACE_ID, FIRST_CONTENT_PIPELINE_NAMESPACE_ID,
     HistoryStateId, MessagePortId, MessagePortRouterId, PainterId, PipelineId, PipelineNamespace,
-    PipelineNamespaceId, PipelineNamespaceRequest, ScriptEventLoopId, ServiceWorkerId, WebViewId,
-    WorkerId,
+    PipelineNamespaceId, PipelineNamespaceRequest, ScriptEventLoopId, WebViewId, WorkerId,
 };
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 #[cfg(feature = "bluetooth")]
@@ -168,10 +168,11 @@ use servo_constellation_traits::{
     IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
     PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
-    ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+    ServiceWorkerClient, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
     SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
     UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
+    WorkerGlobalScopeInit,
 };
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
@@ -179,6 +180,7 @@ use storage_traits::cache_storage::CacheStorageThreadMessage;
 use storage_traits::client_storage::ClientStorageThreadMessage;
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
+use uuid::Uuid;
 #[cfg(feature = "webgpu")]
 use webgpu::canvas_context::WebGpuExternalImageMap;
 #[cfg(feature = "webgpu")]
@@ -295,11 +297,20 @@ struct WorkerAnimationFrameProvider {
     tick_pending: bool,
 }
 
-/// Information about service workers that are pending a state update script task,
-/// on which we have to wait at step 21 of <https://w3c.github.io/ServiceWorker/#installation-algorithm>.
-struct ServiceWorkerPendingUpdate {
-    pipelines: HashMap<PipelineId, usize>,
-    origin: ImmutableOrigin,
+/// The manager of the service workers of an origin.
+struct ServiceWorkerManagerHandle {
+    sender: GenericSender<ServiceWorkerMsg>,
+    /// The number of messages sent to it.
+    sent: Cell<u64>,
+    /// Stands for the workers in messages of script, as they do not belong to a page.
+    pipeline_id: PipelineId,
+}
+
+impl ServiceWorkerManagerHandle {
+    fn send(&self, message: ServiceWorkerMsg) -> SendResult {
+        self.sent.set(self.sent.get() + 1);
+        self.sender.send(message)
+    }
 }
 
 /// The `Constellation` itself. In the servo browser, there is one
@@ -364,9 +375,8 @@ pub struct Constellation<STF, SWF> {
     /// which broadcast messages to multiple pipelines.
     sw_manager_sender: GenericSender<ServiceWorkerManagerMsg>,
 
-    /// Service workers waiting for their state update tasks to complete at step 21 of
-    /// <https://w3c.github.io/ServiceWorker/#installation-algorithm>.
-    service_workers_pending_update: HashMap<ServiceWorkerId, ServiceWorkerPendingUpdate>,
+    /// The pages that use the API of service workers.
+    sw_clients: HashMap<PipelineId, ServiceWorkerClient>,
 
     /// A factory for creating layouts. This allows customizing the kind
     /// of layout created for a [`Constellation`] and prevents a circular crate
@@ -433,7 +443,7 @@ pub struct Constellation<STF, SWF> {
     pub(crate) bluetooth_ipc_sender: GenericSender<BluetoothRequest>,
 
     /// A map of origin to sender to a Service worker manager.
-    sw_managers: HashMap<ImmutableOrigin, GenericSender<ServiceWorkerMsg>>,
+    sw_managers: HashMap<ImmutableOrigin, ServiceWorkerManagerHandle>,
 
     /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
     shared_worker_managers: HashMap<
@@ -727,7 +737,7 @@ where
                     shared_worker_exit_receiver,
                     shared_worker_owner_activity: Default::default(),
                     shared_worker_has_loading_document: false,
-                    service_workers_pending_update: Default::default(),
+                    sw_clients: Default::default(),
                     namespace_receiver,
                     namespace_ipc_sender,
                     script_sender: script_ipc_sender,
@@ -806,6 +816,7 @@ where
                     online: true,
                 };
 
+                constellation.connect_service_workers();
                 constellation.run();
             })
             .expect("Thread spawning failed");
@@ -1350,59 +1361,149 @@ where
 
     fn handle_request_from_service_worker_manager(&mut self, message: ServiceWorkerManagerMsg) {
         match message {
-            ServiceWorkerManagerMsg::UpdateWorkerState {
-                worker_id,
-                state,
-                origin,
-            } => {
-                // Continuation of <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
-                // Step 4: For each settingsObject of settingsObjects, queue a task on settingsObject’s responsible event loop
-
-                // Note: we need to track queued tasks per worker because of the "Wait for all the tasks queued"
-                // happening at Step 21 of <https://w3c.github.io/ServiceWorker/#installation-algorithm>.
-                let pending_update = self
-                    .service_workers_pending_update
-                    .entry(worker_id)
-                    .or_insert_with(|| ServiceWorkerPendingUpdate {
-                        origin: origin.clone(),
-                        pipelines: Default::default(),
-                    });
-                self.pipelines
-                    .values()
-                    .filter(|pipeline| pipeline.url.origin() == origin)
-                    .for_each(|pipeline| {
-                        if pipeline
-                            .event_loop
-                            .send(ScriptThreadMessage::UpdateServiceWorkerState {
-                                pipeline_id: pipeline.id,
-                                worker_id,
-                                state: state.clone(),
-                            })
-                            .is_err()
-                        {
-                            error!(
-                                "Failed to send UpdateServiceWorkerState to pipeline {}",
-                                pipeline.id
-                            );
-                        } else {
-                            let entry = pending_update.pipelines.entry(pipeline.id).or_insert(0);
-                            *entry = entry.checked_add(1).unwrap_or(*entry);
-                        }
-                    });
-                if pending_update.pipelines.is_empty() {
-                    if let Some(manager) = self.sw_managers.get(&origin) {
-                        if manager
-                            .send(ServiceWorkerMsg::FinishInstall(worker_id))
-                            .is_err()
-                        {
-                            error!("Failed to send FinishInstall for worker {}", worker_id);
-                        }
-                    } else {
-                        warn!("Unable to send FinishInstall for worker {}", worker_id);
-                    }
+            ServiceWorkerManagerMsg::Fetch(fetch) => {
+                // If there is no manager, dropping the question lets the network answer.
+                self.send_to_service_workers(fetch.scope.origin(), ServiceWorkerMsg::Fetch(fetch));
+            },
+            ServiceWorkerManagerMsg::Unused(scope) => {
+                self.send_to_service_workers(scope.origin(), ServiceWorkerMsg::Unused(scope));
+            },
+            ServiceWorkerManagerMsg::Idle(origin, received) => {
+                if self
+                    .sw_managers
+                    .get(&origin)
+                    .is_some_and(|manager| manager.sent.get() == received) &&
+                    let Some(manager) = self.sw_managers.remove(&origin)
+                {
+                    let _ = manager.send(ServiceWorkerMsg::Exit);
                 }
             },
         }
+    }
+
+    /// The threads for the storage and the network of the window, which is private as a whole.
+    fn threads_of_service_workers(&self) -> (&ResourceThreads, &StorageThreads) {
+        if crate::WISP_PRIVATE.load(std::sync::atomic::Ordering::Relaxed) {
+            (&self.private_resource_threads, &self.private_storage_threads)
+        } else {
+            (&self.public_resource_threads, &self.public_storage_threads)
+        }
+    }
+
+    /// Sends a message to the service workers of an origin and starts their manager if it does
+    /// not run. A manager whose process ended unexpectedly is replaced with the next message.
+    fn send_to_service_workers(&mut self, origin: ImmutableOrigin, message: ServiceWorkerMsg) {
+        if self.shutting_down {
+            return;
+        }
+        if !self.sw_managers.contains_key(&origin) &&
+            let Some(manager) = self.start_service_worker_manager(&origin)
+        {
+            self.sw_managers.insert(origin.clone(), manager);
+        }
+        let Some(manager) = self.sw_managers.get(&origin) else {
+            return;
+        };
+        if let Err(error) = manager.send(message) {
+            warn!("Failed to send a message to service workers: {error:?}");
+            self.sw_managers.remove(&origin);
+        }
+    }
+
+    /// Tells the network where requests for service workers go to.
+    fn connect_service_workers(&self) {
+        let sender = self.sw_manager_sender.clone();
+        let connection = GenericCallback::new(move |call| {
+            let _ = match call {
+                Ok(WorkerCall::Fetch(fetch)) => sender.send(ServiceWorkerManagerMsg::Fetch(fetch)),
+                Ok(WorkerCall::Unused(scope)) => {
+                    sender.send(ServiceWorkerManagerMsg::Unused(scope))
+                },
+                Err(_) => return,
+            };
+        });
+        if let Ok(connection) = connection {
+            let _ = self.threads_of_service_workers().0.core_thread.send(
+                CoreResourceMsg::ServiceWorker(WorkerRegistryMsg::Connect(connection)),
+            );
+        }
+    }
+
+    fn start_service_worker_manager(
+        &mut self,
+        origin: &ImmutableOrigin,
+    ) -> Option<ServiceWorkerManagerHandle> {
+        let (own_sender, receiver) = generic_channel::channel()?;
+        let (resource_threads, storage_threads) = self.threads_of_service_workers();
+        let pipeline_id = PipelineId::new();
+        let init = WorkerGlobalScopeInit {
+            resource_threads: resource_threads.clone(),
+            storage_threads: storage_threads.clone(),
+            mem_profiler_chan: self.mem_profiler_chan.clone(),
+            time_profiler_chan: self.time_profiler_chan.clone(),
+            #[cfg(feature = "devtools")]
+            to_devtools_sender: None,
+            #[cfg(feature = "devtools")]
+            from_devtools_sender: None,
+            script_to_constellation_chan: self.script_sender.clone(),
+            script_to_embedder_chan: ScriptToEmbedderChan::new(
+                self.embedder_proxy.sender.clone(),
+                self.embedder_proxy.event_loop_waker.clone(),
+            ),
+            worker_id: WorkerId(Uuid::new_v4()),
+            animation_frame_provider_supported: false,
+            pipeline_id,
+            origin: origin.clone(),
+            inherited_secure_context: Some(true),
+            inherited_upgrade_insecure_navigations_set: Default::default(),
+            unminify_js: false,
+            #[cfg(feature = "webgl")]
+            webgl_chan: self.webgl_threads.as_ref().map(|threads| threads.pipeline().channel()),
+            online: self.online(),
+        };
+        let senders = SWManagerSenders {
+            constellation_sender: self.sw_manager_sender.clone(),
+            init,
+            paint_api: self.paint_proxy.cross_process_paint_api.clone(),
+            system_font_service_sender: self.system_font_service.to_sender(),
+            namespace_request_sender: self.namespace_ipc_sender.clone(),
+            own_sender: own_sender.clone(),
+            receiver,
+            clients: self
+                .sw_clients
+                .values()
+                .filter(|client| client.url.origin() == *origin)
+                .cloned()
+                .collect(),
+        };
+
+        #[cfg(feature = "multiprocess")]
+        if opts::get().multiprocess {
+            let (sender, receiver) = generic_channel::channel()?;
+            let content =
+                ServiceWorkerUnprivilegedContent::new(senders, origin.clone(), Some(sender));
+            match content.spawn_multiprocess() {
+                Ok(process) => {
+                    self.process_manager
+                        .add(receiver.route_preserving_errors(), process);
+                },
+                Err(error) => {
+                    warn!("Failed to start a process for service workers: {error}");
+                    return None;
+                },
+            }
+            return Some(ServiceWorkerManagerHandle {
+                sender: own_sender,
+                sent: Cell::new(0),
+                pipeline_id,
+            });
+        }
+        ServiceWorkerUnprivilegedContent::new(senders, origin.clone(), None).start::<SWF>();
+        Some(ServiceWorkerManagerHandle {
+            sender: own_sender,
+            sent: Cell::new(0),
+            pipeline_id,
+        })
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -2073,18 +2174,39 @@ where
                     "Document ancestor origin details retrieval after closure",
                 );
             },
-            ScriptToConstellationMessage::ServiceWorkerStateUpdateDone(worker_id, pipeline_id) => {
-                self.handle_service_worker_state_update_done(worker_id, pipeline_id);
-            },
-            ScriptToConstellationMessage::ServiceWorkerAlgorithm(algorithm) => {
-                self.handle_serviceworker_algorithm(source_pipeline_id, algorithm);
-            },
-            ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, scope_url) => {
-                if let Some(mgr) = self.sw_managers.get(&scope_url.origin()) {
-                    let _ = mgr.send(ServiceWorkerMsg::ForwardDOMMessage(msg_vec, scope_url));
-                } else {
-                    warn!("Unable to forward DOMMessage for postMessage call");
+            ScriptToConstellationMessage::ServiceWorkerJob(job, origin) => {
+                if self
+                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
+                    .is_err()
+                {
+                    return warn!("Job for service workers of another origin");
                 }
+                self.send_to_service_workers(origin, ServiceWorkerMsg::HandleJob(job));
+            },
+            ScriptToConstellationMessage::ServiceWorkerClient(client) => {
+                let origin = client.url.origin();
+                if client.id != source_pipeline_id ||
+                    self.check_origin_against_pipeline(&source_pipeline_id, &origin)
+                        .is_err()
+                {
+                    return warn!("Service worker client of another origin");
+                }
+                if let Some(manager) = self.sw_managers.get(&origin) {
+                    let _ = manager.send(ServiceWorkerMsg::AddClient(client.clone()));
+                }
+                self.sw_clients.insert(source_pipeline_id, client);
+            },
+            ScriptToConstellationMessage::ForwardDOMMessage(message, worker, origin) => {
+                if self
+                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
+                    .is_err()
+                {
+                    return warn!("Message for a service worker of another origin");
+                }
+                self.send_to_service_workers(
+                    origin,
+                    ServiceWorkerMsg::ForwardDOMMessage(message, worker),
+                );
             },
             ScriptToConstellationMessage::RegisterInterest(interest) => {
                 self.pipeline_interests
@@ -2253,6 +2375,13 @@ where
         let pipeline_origin = match self.pipelines.get(pipeline_id) {
             Some(pipeline) => pipeline.load_data.url.origin(),
             None => {
+                if self
+                    .sw_managers
+                    .get(origin)
+                    .is_some_and(|manager| manager.pipeline_id == *pipeline_id)
+                {
+                    return Ok(());
+                }
                 warn!("Received message from closed or unknown pipeline.");
                 return Err(());
             },
@@ -2830,113 +2959,6 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn handle_service_worker_state_update_done(
-        &mut self,
-        worker_id: ServiceWorkerId,
-        pipeline_id: PipelineId,
-    ) {
-        let (is_empty, origin) = {
-            let Some(pending) = self.service_workers_pending_update.get_mut(&worker_id) else {
-                return;
-            };
-            if let Some(count) = pending.pipelines.get_mut(&pipeline_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    pending.pipelines.remove(&pipeline_id);
-                }
-            }
-            (pending.pipelines.is_empty(), pending.origin.clone())
-        };
-
-        if is_empty {
-            self.service_workers_pending_update.remove(&worker_id);
-            let Some(manager) = self.sw_managers.get(&origin) else {
-                error!("No service worker manager found for origin {:?}", origin);
-                return;
-            };
-            if manager
-                .send(ServiceWorkerMsg::FinishInstall(worker_id))
-                .is_err()
-            {
-                warn!("Failed to send FinishInstall message to service worker manager");
-            }
-        }
-    }
-
-    /// <https://www.w3.org/TR/service-workers/#algorithms>
-    /// Algorithms invoked from in-parallel steps run on the service worker mananager,
-    /// per origin and routed by the constellation.
-    #[servo_tracing::instrument(skip_all)]
-    fn handle_serviceworker_algorithm(
-        &mut self,
-        pipeline_id: PipelineId,
-        algorithm: ServiceWorkerAlgorithm,
-    ) {
-        let origin = match &algorithm {
-            ServiceWorkerAlgorithm::StartRegister(job) => job.storage_key.clone(),
-            ServiceWorkerAlgorithm::Unregister(job) => job.storage_key.clone(),
-            ServiceWorkerAlgorithm::MatchServiceWorkerRegistration { storage_key, .. } => {
-                storage_key.clone()
-            },
-        };
-
-        if self
-            .check_origin_against_pipeline(&pipeline_id, &origin)
-            .is_err()
-        {
-            return warn!(
-                "Attempt to schedule a serviceworker job from an origin not matching the origin of the job."
-            );
-        }
-
-        // This match is equivalent to Entry.or_insert_with but allows for early return.
-        let sw_manager = match self.sw_managers.entry(origin.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let (own_sender, receiver) =
-                    generic_channel::channel().expect("Failed to create IPC channel!");
-
-                let sw_senders = SWManagerSenders {
-                    constellation_sender: self.sw_manager_sender.clone(),
-                    resource_threads: self.public_resource_threads.clone(),
-                    own_sender: own_sender.clone(),
-                    receiver,
-                    paint_api: self.paint_proxy.cross_process_paint_api.clone(),
-                    system_font_service_sender: self.system_font_service.to_sender(),
-                };
-
-                #[cfg(feature = "multiprocess")]
-                if opts::get().multiprocess {
-                    let (sender, receiver) = generic_channel::channel()
-                        .expect("Failed to create lifeline channel for sw");
-                    let content =
-                        ServiceWorkerUnprivilegedContent::new(sw_senders, origin, Some(sender));
-
-                    if let Ok(process) = content.spawn_multiprocess() {
-                        let crossbeam_receiver = receiver.route_preserving_errors();
-                        self.process_manager.add(crossbeam_receiver, process);
-                    } else {
-                        return warn!("Failed to spawn process for SW manager.");
-                    }
-                } else {
-                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
-                    content.start::<SWF>();
-                }
-                #[cfg(not(feature = "multiprocess"))]
-                {
-                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
-                    content.start::<SWF>();
-                }
-
-                entry.insert(own_sender)
-            },
-        };
-        if let Err(err) = sw_manager.send(ServiceWorkerMsg::HandleAlgorithm(algorithm)) {
-            warn!("Failed to send algorithm to SW manager: {:?}", err);
-        }
-    }
-
-    #[servo_tracing::instrument(skip_all)]
     fn handle_broadcast_storage_event(
         &self,
         pipeline_id: PipelineId,
@@ -3305,30 +3327,15 @@ where
         self.async_runtime.shutdown();
     }
 
-    /// Stops waiting for all pending service worker state updates for the given pipeline.
-    fn stop_waiting_for_pending_service_worker_state_update(&mut self, pipeline_id: &PipelineId) {
-        // loop over all service_workers_pending_update and remove the pipeline,
-        // message the sw manager if no pipelines are left.
-        self.service_workers_pending_update
-            .retain(|worker_id, pending| {
-                pending.pipelines.remove(pipeline_id);
-                if pending.pipelines.is_empty() {
-                    // message sw manager
-                    if let Some(manager) = self.sw_managers.get(&pending.origin) {
-                        if manager
-                            .send(ServiceWorkerMsg::FinishInstall(*worker_id))
-                            .is_err()
-                        {
-                            error!("Failed to send FinishInstall for worker {}", worker_id);
-                        } else {
-                            warn!("Unable to send FinishInstall for worker {}", worker_id);
-                        }
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
+    /// Tells the network and the service workers that a page is gone.
+    fn remove_service_worker_client(&mut self, pipeline: &Pipeline) {
+        self.sw_clients.remove(&pipeline.id);
+        let _ = self.threads_of_service_workers().0.core_thread.send(
+            CoreResourceMsg::ServiceWorker(WorkerRegistryMsg::ClientGone(pipeline.id)),
+        );
+        if let Some(manager) = self.sw_managers.get(&pipeline.url.origin()) {
+            let _ = manager.send(ServiceWorkerMsg::RemoveClient(pipeline.id));
+        }
     }
 
     fn handle_pipeline_exited(&mut self, pipeline_id: PipelineId, exit_source: PipelineExitSource) {
@@ -3344,7 +3351,7 @@ where
             return;
         };
 
-        self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
+        self.remove_service_worker_client(&pipeline);
 
         // Let the embedding layer release resources it is holding on this pipeline's behalf.
         self.constellation_to_embedder_proxy

@@ -7,15 +7,19 @@ use std::str::FromStr;
 
 use bytes::Bytes;
 use dom_struct::dom_struct;
-use http::header::HeaderMap as HyperHeaders;
+use http::header::{HeaderMap as HyperHeaders, HeaderName, HeaderValue};
 use hyper_serde::Serde;
 use js::rust::{HandleObject, HandleValue};
 use net_traits::http_status::HttpStatus;
+use net_traits::response::ResponseType;
+use net_traits::service_worker::WorkerResponse;
+use net_traits::{Metadata, NetworkError};
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use script_bindings::str::DOMString;
 use servo_url::ServoUrl;
+use storage_traits::cache_storage::{StoredHead, StoredHeaders, StoredKind, StoredResponse};
 use url::Position;
 
 use crate::dom::RootedPromise;
@@ -31,6 +35,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{ByteString, USVString, serialize_jsval_to_json_utf8};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::headers::{Guard, Headers, is_obs_text, is_vchar};
+use crate::dom::serviceworker::cache::stored_status;
 use crate::dom::stream::readablestream::ReadableStream;
 use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
 use crate::fetch::body::{
@@ -59,6 +64,20 @@ pub(crate) struct Response {
     fetch_body_stream: MutNullableDom<ReadableStream>,
     /// FIXME: This should be removed.
     redirected: Cell<bool>,
+    /// What an opaque response hides from the page, for a cache or a service worker.
+    /// <https://fetch.spec.whatwg.org/#concept-internal-response>
+    #[no_trace]
+    #[ignore_malloc_size_of = "Defined in hyper"]
+    internal: DomRefCell<Option<InternalResponse>>,
+    internal_body: MutNullableDom<ReadableStream>,
+}
+
+/// The hidden parts of an opaque response, except for its body.
+#[derive(Clone)]
+struct InternalResponse {
+    status: HttpStatus,
+    headers: HyperHeaders,
+    url: ServoUrl,
 }
 
 impl Response {
@@ -73,6 +92,8 @@ impl Response {
             body_stream: MutNullableDom::new(body_stream),
             fetch_body_stream: MutNullableDom::new(body_stream),
             redirected: Cell::new(false),
+            internal: Default::default(),
+            internal_body: Default::default(),
         }
     }
 
@@ -139,8 +160,7 @@ impl BodyMixin for Response {
     }
 
     fn is_unusable(&self) -> bool {
-        self.body_stream
-            .get()
+        self.internal_body()
             .is_some_and(|stream| stream.is_disturbed() || stream.is_locked())
     }
 
@@ -358,8 +378,11 @@ impl ResponseMethods<crate::DomTypeHolder> for Response {
         // Step 3. Return the result of creating a Response object,
         // given clonedResponse, this’s headers’s guard, and this’s relevant realm.
         clone_body_stream_for_dom_body(cx, &self.body_stream, &new_response.body_stream)?;
+        clone_body_stream_for_dom_body(cx, &self.internal_body, &new_response.internal_body)?;
         // The cloned response must not receive network chunks directly; it is fed via the tee branch.
         new_response.fetch_body_stream.set(None);
+        new_response.redirected.set(self.redirected.get());
+        *new_response.internal.borrow_mut() = self.internal.borrow().clone();
 
         Ok(new_response)
     }
@@ -529,19 +552,138 @@ impl Response {
                 *self.url_list.borrow_mut() = vec![];
                 *self.status.borrow_mut() = HttpStatus::new_error();
                 self.set_headers(cx, None);
-                self.body_stream.set(None);
-                self.fetch_body_stream.set(None);
+                self.hide_body();
             },
             DOMResponseType::Opaqueredirect => {
                 *self.status.borrow_mut() = HttpStatus::new_error();
                 self.set_headers(cx, None);
-                self.body_stream.set(None);
-                self.fetch_body_stream.set(None);
+                self.hide_body();
             },
             DOMResponseType::Default => {},
             DOMResponseType::Basic => {},
             DOMResponseType::Cors => {},
         }
+    }
+
+    /// Leaves the body only to [`Self::internal_body`], where it still arrives.
+    fn hide_body(&self) {
+        if let Some(body) = self.body_stream.get() {
+            self.internal_body.set(Some(&*body));
+            self.body_stream.set(None);
+        }
+    }
+
+    /// Keeps what the page does not see of an opaque response.
+    pub(crate) fn set_internal(&self, metadata: Metadata) {
+        *self.internal.borrow_mut() = Some(InternalResponse {
+            status: metadata.status,
+            headers: metadata
+                .headers
+                .map(Serde::into_inner)
+                .unwrap_or_default(),
+            url: metadata.final_url,
+        });
+    }
+
+    /// The body, also if the page does not see it.
+    pub(crate) fn internal_body(&self) -> Option<DomRoot<ReadableStream>> {
+        self.internal_body.get().or_else(|| self.body_stream.get())
+    }
+
+    pub(crate) fn is_ok(&self) -> bool {
+        self.status.borrow().is_success()
+    }
+
+    /// The parts before the body for the network, which gets the answer of a service worker.
+    pub(crate) fn to_worker_response(&self, cx: &mut js::context::JSContext) -> WorkerResponse {
+        let kind = match *self.response_type.borrow() {
+            DOMResponseType::Basic => ResponseType::Basic,
+            DOMResponseType::Cors => ResponseType::Cors,
+            DOMResponseType::Default => ResponseType::Default,
+            DOMResponseType::Error => ResponseType::Error(NetworkError::ResourceLoadError(
+                "The service worker answered with an error".to_owned(),
+            )),
+            DOMResponseType::Opaque => ResponseType::Opaque,
+            DOMResponseType::Opaqueredirect => ResponseType::OpaqueRedirect,
+        };
+        let internal = self.internal.borrow().clone();
+        let (status, headers, url) = match internal {
+            Some(internal) => (internal.status, internal.headers, Some(internal.url)),
+            None => (
+                self.status.borrow().clone(),
+                self.Headers(cx).get_headers_list(),
+                self.url.borrow().clone(),
+            ),
+        };
+        WorkerResponse {
+            kind,
+            url,
+            redirected: self.redirected.get(),
+            status,
+            headers,
+        }
+    }
+
+    /// The parts before the body for a cache. `None` if the response cannot be in one.
+    pub(crate) fn to_stored_head(&self, cx: &mut js::context::JSContext) -> Option<StoredHead> {
+        let response = self.to_worker_response(cx);
+        let kind = match response.kind {
+            ResponseType::Basic => StoredKind::Basic,
+            ResponseType::Cors => StoredKind::Cors,
+            ResponseType::Default => StoredKind::Default,
+            ResponseType::Opaque => StoredKind::Opaque,
+            ResponseType::Error(_) | ResponseType::OpaqueRedirect => return None,
+        };
+        Some(StoredHead {
+            kind,
+            url: response.url.map(|url| url.into_string()),
+            redirected: response.redirected,
+            status: response.status.raw_code(),
+            status_text: response.status.message().to_vec(),
+            headers: to_stored_headers(&response.headers),
+        })
+    }
+
+    /// Creates a response from an entry of a cache.
+    pub(crate) fn from_stored(
+        cx: &mut js::context::JSContext,
+        global: &GlobalScope,
+        stored: StoredResponse,
+    ) -> DomRoot<Response> {
+        let StoredResponse { head, body } = stored;
+        let response = Response::new(cx, global);
+        let has_body = !is_null_body_status(head.status);
+        if has_body &&
+            let Ok(stream) =
+                ReadableStream::new_from_bytes_with_byte_reading_support(cx, global, body)
+        {
+            response.body_stream.set(Some(&*stream));
+        }
+        let headers = from_stored_headers(&head.headers);
+        let status = stored_status(head.status, &head.status_text);
+        let url = head.url.and_then(|url| ServoUrl::parse(&url).ok());
+        response.redirected.set(head.redirected);
+        if head.kind == StoredKind::Opaque {
+            if let Some(url) = url {
+                *response.internal.borrow_mut() = Some(InternalResponse {
+                    status,
+                    headers,
+                    url,
+                });
+            }
+            response.set_type(cx, DOMResponseType::Opaque);
+        } else {
+            *response.status.borrow_mut() = status;
+            *response.url.borrow_mut() = url;
+            response.Headers(cx).set_headers(headers);
+            *response.response_type.borrow_mut() = match head.kind {
+                StoredKind::Basic => DOMResponseType::Basic,
+                StoredKind::Cors => DOMResponseType::Cors,
+                _ => DOMResponseType::Default,
+            };
+        }
+        response.Headers(cx).set_guard(Guard::Immutable);
+        response
     }
 
     pub(crate) fn stream_chunk(&self, cx: &mut js::context::JSContext, chunk: Bytes) {
@@ -555,4 +697,24 @@ impl Response {
             body.controller_close_native(cx);
         }
     }
+}
+
+pub(crate) fn to_stored_headers(headers: &HyperHeaders) -> StoredHeaders {
+    headers
+        .iter()
+        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+        .collect()
+}
+
+pub(crate) fn from_stored_headers(stored: &StoredHeaders) -> HyperHeaders {
+    let mut headers = HyperHeaders::new();
+    for (name, value) in stored {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_bytes(value),
+        ) {
+            headers.append(name, value);
+        }
+    }
+    headers
 }
